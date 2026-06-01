@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
@@ -42,6 +43,9 @@ _STYLE = """
 #detailKanji { color:#ffd9a0; font-size:13px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
 #detailLlm { color:#b7f5c8; font-size:14px; }
 #hint { color:#9aa0ad; font-size:12px; }
+#addBtn { background: rgba(60,120,90,235); color:#eaffea; border:1px solid rgba(120,200,150,150); border-radius:6px; padding:4px 12px; font-size:12px; }
+#addBtn:hover { background: rgba(74,150,110,240); }
+#addBtn:disabled { background: rgba(50,55,65,170); color:#8a9aa0; border:1px solid rgba(90,100,120,90); }
 """
 
 
@@ -68,8 +72,8 @@ class Overlay(QWidget):
         self._vocab = vocab
         self._sentence = ""
         self._llm_cache: dict[str, str] = {}
-        self._saved_by_key: dict[str, Saved] = {}
         self._active_key = ""
+        self._current_saved: Saved | None = None  # 현재 패널에 표시된 단어(추가 후보)
 
         self._llm_sig = _LlmSignal()
         self._llm_sig.done.connect(self._on_llm_done)
@@ -123,6 +127,19 @@ class Overlay(QWidget):
         self._d_llm = QLabel(); self._d_llm.setObjectName("detailLlm"); self._d_llm.setWordWrap(True)
         for w in (self._d_title, self._d_gloss, self._d_kanji, self._d_llm):
             pv.addWidget(w)
+        # 직접 추가 버튼 (클릭만으론 저장 안 됨 — 명시적으로 추가)
+        addrow = QHBoxLayout()
+        addrow.setContentsMargins(0, 2, 0, 0)
+        self._add_btn = QPushButton("＋ 단어장 추가")
+        self._add_btn.setObjectName("addBtn")
+        self._add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._add_btn.clicked.connect(self._on_add_clicked)
+        self._add_status = QLabel("")
+        self._add_status.setObjectName("hint")
+        addrow.addWidget(self._add_btn)
+        addrow.addWidget(self._add_status)
+        addrow.addStretch()
+        pv.addLayout(addrow)
         self._panel.hide()
         v.addWidget(self._panel)
 
@@ -186,17 +203,14 @@ class Overlay(QWidget):
         key = f"{m.lemma}|{self._sentence}"
         self._active_key = key
 
-        # 단어장 자동 저장 (설명은 나중에 LLM 결과로 보충)
-        saved = Saved(
+        # 추가 후보만 준비 — 저장은 사용자가 '＋ 단어장 추가' 누를 때만 (직접 선택)
+        self._current_saved = Saved(
             lemma=m.lemma, surface=m.surface, reading=m.reading, pos=m.pos,
             gloss=gloss, explanation="", context=self._sentence,
         )
-        self._saved_by_key[key] = saved
-        if self._vocab is not None:
-            try:
-                self._vocab.save(saved)
-            except Exception:
-                pass
+        self._add_btn.setEnabled(self._vocab is not None)
+        self._add_btn.setText("＋ 단어장 추가")
+        self._add_status.setText("" if self._vocab is not None else "(단어장 비활성)")
 
         # LLM 한국어 설명
         if key in self._llm_cache:
@@ -234,16 +248,25 @@ class Overlay(QWidget):
 
     def _on_llm_done(self, key, text):
         self._llm_cache[key] = text
-        saved = self._saved_by_key.get(key)
-        if saved is not None and self._vocab is not None:
-            saved.explanation = text
-            try:
-                self._vocab.save(saved)  # UPSERT → explanation 보충
-            except Exception:
-                pass
         if key == self._active_key:
             self._d_llm.setText(text)
+            if self._current_saved is not None:
+                self._current_saved.explanation = text  # 추가 시 설명 포함되게
             self._relayout()
+
+    def _on_add_clicked(self):
+        if self._vocab is None or self._current_saved is None:
+            return
+        cached = self._llm_cache.get(self._active_key)
+        if cached:
+            self._current_saved.explanation = cached
+        try:
+            self._vocab.save(self._current_saved)
+            self._add_btn.setText("✓ 추가됨")
+            self._add_btn.setEnabled(False)
+            self._add_status.setText(f"단어장 {self._vocab.count()}개")
+        except Exception as e:  # noqa: BLE001
+            self._add_status.setText(f"저장 실패: {e}")
 
     # ---------- 배치 ----------
     def _relayout(self):
