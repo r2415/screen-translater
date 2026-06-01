@@ -1,0 +1,7 @@
+# Phase 0~1 런타임 의존성 (Windows, Python 3.11)
+manga-ocr
+fugashi[unidic-lite]
+PySide6
+pynput
+mss
+Pillow
