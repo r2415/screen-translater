@@ -13,22 +13,17 @@ class MangaOcrEngine(OcrEngine):
         self._mocr = MangaOcr()  # 모델 다운로드 + 로드 (최초 1회 느림)
 
     def ocr(self, image) -> str:
-        import os
-
         from PIL import Image as PILImage
 
         from .preprocess import enhance
+        from .segment import chunk_wide
 
         # MangaOcr.__call__ 은 파일 경로(str) 또는 PIL.Image 를 받는다.
         if isinstance(image, str):
             image = PILImage.open(image)
         img = enhance(image)
-        # 줄 분할은 기본 OFF — 합성 테스트에서 정사각 리사이즈 왜곡으로 오히려 악화됨.
-        # 실 캡처에서 실험하려면 OCR_SEGMENT=1 (env). 여러 줄일 때만 분할 인식.
-        if os.environ.get("OCR_SEGMENT") == "1":
-            from .segment import segment_lines
-
-            lines = segment_lines(img)
-            if len(lines) > 1:
-                return "".join(self._mocr(ln) for ln in lines)
+        # 가로로 긴 캡처는 글자 사이에서 폭 분할 후 조각별 인식(긴 줄 한자 정확도 ↑)
+        chunks = chunk_wide(img)
+        if len(chunks) > 1:
+            return "".join(self._mocr(c) for c in chunks)
         return self._mocr(img)
