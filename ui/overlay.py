@@ -74,6 +74,7 @@ class Overlay(QWidget):
         self._active_key = ""
         self._current_saved: Saved | None = None  # 현재 패널에 표시된 단어(추가 후보)
         self._pending: dict[str, Saved] = {}       # 설명 대기 중인 추가 요청 (key -> Saved)
+        self._drag_off = None                       # 창 드래그 이동용 오프셋
 
         self._llm_sig = _LlmSignal()
         self._llm_sig.done.connect(self._on_llm_done)
@@ -311,6 +312,20 @@ class Overlay(QWidget):
         x = max(sg.left(), min(x, sg.right() - self.width()))
         y = max(sg.top(), y)
         self.move(x, y)
+
+    # ---------- 창 드래그 이동 (칩 외 배경/문장/여백에서) ----------
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._drag_off = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if self._drag_off is not None and (e.buttons() & Qt.MouseButton.LeftButton):
+            self.move(e.globalPosition().toPoint() - self._drag_off)
+            e.accept()
+
+    def mouseReleaseEvent(self, e):
+        self._drag_off = None
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape:
