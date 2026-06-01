@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-_COLS = ["단어", "읽기", "품사", "뜻", "한국어 설명", "횟수", "최근", "★", "삭제"]
+_COLS = ["단어", "읽기", "품사", "한국어 설명", "횟수", "최근", "★", "삭제"]
 
 
 class ReviewWindow(QWidget):
@@ -58,8 +58,7 @@ class ReviewWindow(QWidget):
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.verticalHeader().setVisible(False)
         hh = self._table.horizontalHeader()
-        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)      # 뜻
-        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)      # 설명
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)      # 한국어 설명
         root.addWidget(self._table)
 
     def showEvent(self, e):
@@ -87,24 +86,24 @@ class ReviewWindow(QWidget):
         last = (r["last_seen"] or "")[:10]
         cells = [
             word, r["reading"] or "", r["pos"] or "",
-            r["gloss"] or "", r["explanation"] or "",
+            r["explanation"] or "",
             str(r["seen_count"]), last,
         ]
         for c, text in enumerate(cells):
             item = QTableWidgetItem(text)
-            if c in (3, 4):  # 뜻/설명은 툴팁으로 전체 보이게
+            if c == 3:  # 한국어 설명은 툴팁으로 전체 보이게
                 item.setToolTip(text)
             self._table.setItem(i, c, item)
 
         star = QPushButton("★" if r["starred"] else "☆")
         star.setFlat(True)
         star.clicked.connect(partial(self._toggle_star, r["id"], not r["starred"]))
-        self._table.setCellWidget(i, 7, star)
+        self._table.setCellWidget(i, 6, star)
 
         dele = QPushButton("✕")
         dele.setFlat(True)
         dele.clicked.connect(partial(self._delete, r["id"]))
-        self._table.setCellWidget(i, 8, dele)
+        self._table.setCellWidget(i, 7, dele)
 
     # ---------- 동작 ----------
     def _toggle_star(self, row_id, value):

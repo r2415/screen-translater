@@ -104,7 +104,7 @@ class VocabStore:
     def export_csv(self, path: Path | str) -> int:
         rows = self.all(order="first_seen ASC")
         cols = [
-            "lemma", "surface", "reading", "pos", "gloss",
+            "lemma", "surface", "reading", "pos",
             "explanation", "context", "seen_count", "first_seen", "last_seen", "starred",
         ]
         with open(path, "w", newline="", encoding="utf-8-sig") as f:  # utf-8-sig: Excel 호환

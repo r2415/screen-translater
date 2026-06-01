@@ -184,7 +184,6 @@ class Overlay(QWidget):
 
     # ---------- 칩 클릭 → 상세 + 저장 + LLM ----------
     def _on_chip_clicked(self, m):
-        gloss = self._dict.word_gloss(m.lemma) if self._dict else ""  # 단어장 저장용(영어), UI엔 안 보임
         self._d_title.setText(
             f"{m.surface}　<span style='color:#8fb6ff'>{m.reading}</span>"
             f"　<span style='color:#9aa0ad;font-size:16px'>{m.lemma} · {m.pos}</span>"
@@ -195,10 +194,11 @@ class Overlay(QWidget):
         key = f"{m.lemma}|{self._sentence}"
         self._active_key = key
 
-        # 추가 후보만 준비 — 저장은 사용자가 '＋ 단어장 추가' 누를 때만 (직접 선택)
+        # 추가 후보만 준비 — 저장은 사용자가 '＋ 단어장 추가' 누를 때만 (직접 선택).
+        # 영어 뜻(gloss)은 저장 안 함 — 한국어 설명(explanation)만.
         self._current_saved = Saved(
             lemma=m.lemma, surface=m.surface, reading=m.reading, pos=m.pos,
-            gloss=gloss, explanation="", context=self._sentence,
+            gloss="", explanation="", context=self._sentence,
         )
         self._add_btn.setEnabled(self._vocab is not None)
         self._add_btn.setText("＋ 단어장 추가")
