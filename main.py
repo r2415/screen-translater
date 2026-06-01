@@ -7,7 +7,6 @@
     Ctrl+Shift+Q  종료
 """
 
-import ctypes
 import sys
 
 # 한국어 Windows 콘솔(cp949) 대비
@@ -29,17 +28,6 @@ from review.view import ReviewWindow
 from ui.overlay import Overlay
 
 
-def set_dpi_aware() -> None:
-    """QApplication 생성 전에 Per-Monitor DPI 인식 설정 (좌표 정확도)."""
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
 class Bridge(QObject):
     """핫키 리스너 스레드 → GUI 스레드로 안전하게 넘기는 시그널 다리."""
 
@@ -49,7 +37,7 @@ class Bridge(QObject):
 
 
 def main() -> int:
-    set_dpi_aware()
+    # DPI 인식은 Qt6 가 자동(Per-Monitor v2)으로 처리 — 수동 설정 시 Qt 와 충돌 경고 발생
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)  # 오버레이 닫아도 앱 유지
     app.setFont(QFont("Yu Gothic UI", 10))

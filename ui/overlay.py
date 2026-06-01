@@ -84,7 +84,7 @@ class Overlay(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setMaximumWidth(1500)
+        self._max_w = 1500  # 폭 상한 (setFixedWidth 가 maximumWidth 를 덮으므로 상수로 보관)
 
         self._card = QFrame(self)
         self._card.setObjectName("card")
@@ -279,12 +279,30 @@ class Overlay(QWidget):
             self._add_status.setText(f"저장 실패: {e}")
 
     # ---------- 배치 ----------
+    def _chips_width(self) -> int:
+        """칩들의 sizeHint 폭 합 + 간격 + 여백 (스크롤영역 sizeHint 보다 정확)."""
+        total = 0
+        n = 0
+        for i in range(self._chip_row.count()):
+            w = self._chip_row.itemAt(i).widget()
+            if w is not None:
+                total += w.sizeHint().width()
+                n += 1
+        total += self._chip_row.spacing() * max(0, n - 1)
+        m = self._chip_row.contentsMargins()
+        return total + m.left() + m.right()
+
     def _relayout(self):
         self.adjustSize()
 
     def _place(self, rect):
         screen = QGuiApplication.screenAt(rect.center()) or QGuiApplication.primaryScreen()
         sg = screen.geometry()
+        # 창 폭을 칩 내용에 맞춤 — 짧은 문장인데 가로 스크롤 생기던 문제 해결
+        # (QScrollArea 안의 sizeHint 가 부정확해서 칩 폭을 직접 합산)
+        need = self._chips_width() + 56  # 카드/스크롤 좌우 여백
+        w = max(480, min(need, self._max_w, sg.width() - 40))
+        self.setFixedWidth(w)
         self.adjustSize()
         x = rect.left()
         y = rect.bottom() + 8
