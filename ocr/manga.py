@@ -13,5 +13,11 @@ class MangaOcrEngine(OcrEngine):
         self._mocr = MangaOcr()  # 모델 다운로드 + 로드 (최초 1회 느림)
 
     def ocr(self, image) -> str:
+        from PIL import Image as PILImage
+
+        from .preprocess import enhance
+
         # MangaOcr.__call__ 은 파일 경로(str) 또는 PIL.Image 를 받는다.
-        return self._mocr(image)
+        if isinstance(image, str):
+            image = PILImage.open(image)
+        return self._mocr(enhance(image))
