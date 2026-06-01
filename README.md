@@ -26,22 +26,38 @@
 - **Windows 10/11**
 - **Python 3.11** (python.org 64bit — Microsoft Store 빌드는 PyTorch DLL 로드 실패)
 
-## 설치 (Phase 0 스파이크)
+## 설치
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements-phase0.txt
-python spike.py <이미지경로>
+pip install -r requirements.txt
+
+# 사전 DB(JMdict+KANJIDIC2 ~325MB) 1회 설치 (jamdict-data 가 Windows 빌드 실패해서 별도 스크립트)
+python tools\setup_jamdict_db.py
+
+# LLM 한국어 설명 쓰려면 키 설정
+copy .env.example .env   # 그리고 .env 의 GEMINI_API_KEY 채우기
+
+# 실행
+python main.py
 ```
 
-## 환경변수
+## 환경변수 (`.env`)
 | 변수 | 설명 |
 |---|---|
-| `GEMINI_API_KEY` | Google AI Studio 무료 키 |
-| `GEMINI_MODEL` | (선택) 기본 `gemini-3.1-flash-lite`, 백업 `gemini-3.5-flash` |
-| `LLM_BACKEND` | (선택) `gemini`(기본) / `claude` |
+| `GEMINI_API_KEY` | Google AI Studio 무료 키 (없으면 LLM 설명만 생략, 사전/한자는 작동) |
+| `GEMINI_API_KEY_PAID` | (선택) 무료 한도 소진 시 자동 폴백할 유료 키 |
+| `ANTHROPIC_API_KEY` | (선택) Claude 백업 |
+| `GEMINI_MODEL` | (선택) 기본 `gemini-3.1-flash-lite`, 더 좋게 `gemini-3.5-flash` |
 
 > ⚠️ Gemini 무료 티어는 입력이 학습에 쓰일 수 있음. 개인정보 입력 금지(미연시 대사는 저위험).
+
+## 사용
+1. `python main.py` → 콘솔에 "준비 완료" (사전:O LLM:O/X)
+2. **Ctrl+Shift+J** → 글자 영역 드래그
+3. 형태소 칩(읽기+표면형)에 마우스 올리면 기본형·품사·뜻 툴팁
+4. 칩 **클릭** → 사전 뜻 + 한자 글자별(음/훈·한국어음·뜻) + LLM 한국어 설명, 단어장에 자동 저장
+5. **Esc** 오버레이 닫기, **Ctrl+Shift+Q** 종료
 
 ## 라이선스 / 출처
 - 코드: **MIT** (see [LICENSE](LICENSE))

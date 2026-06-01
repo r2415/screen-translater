@@ -20,8 +20,11 @@ from pynput import keyboard
 
 from capture.region_select import select_and_capture
 from config import CAPTURE_HOTKEY, QUIT_HOTKEY
+from dictionary.lookup import Dictionary
+from llm.backend import build_explainer
 from morph.tokenizer import tokenize
 from ocr.manga import MangaOcrEngine
+from review.store import VocabStore
 from ui.overlay import Overlay
 
 
@@ -51,9 +54,25 @@ def main() -> int:
 
     print("manga-ocr 로드 중 (최초 1회 모델 다운로드)...")
     ocr = MangaOcrEngine()
-    print(f"준비 완료.\n  캡처: {CAPTURE_HOTKEY}\n  종료: {QUIT_HOTKEY}")
 
-    overlay = Overlay()
+    # 오프라인 사전 (JMdict + KANJIDIC2)
+    dictionary = None
+    try:
+        d = Dictionary()
+        dictionary = d if d.available() else None
+    except Exception as e:  # noqa: BLE001
+        print("사전 로드 실패:", e)
+    if dictionary is None:
+        print("사전 없음 → `python tools/setup_jamdict_db.py` 실행 필요 (뜻/한자 생략됨)")
+
+    # LLM 한국어 설명 (키 없으면 None → 설명 생략)
+    explainer = build_explainer()
+    vocab = VocabStore()
+
+    print(f"준비 완료.  사전:{'O' if dictionary else 'X'}  LLM:{'O' if explainer else 'X(.env GEMINI_API_KEY)'}  단어장:{vocab.count()}개")
+    print(f"  캡처: {CAPTURE_HOTKEY}\n  종료: {QUIT_HOTKEY}")
+
+    overlay = Overlay(dictionary, explainer, vocab)
     bridge = Bridge()
     state = {"busy": False}
 
