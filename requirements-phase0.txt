@@ -1,0 +1,4 @@
+# Phase 0 스파이크 의존성 (콘솔 파이프라인만)
+manga-ocr
+fugashi[unidic-lite]
+mss
