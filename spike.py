@@ -9,6 +9,9 @@
 
 import sys
 
+# 한국어 Windows 콘솔(cp949)에서 일본어 출력 시 UnicodeEncodeError 방지
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 from ocr.manga import MangaOcrEngine
 from morph.tokenizer import tokenize
 
