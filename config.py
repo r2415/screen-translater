@@ -14,6 +14,9 @@ else:
 load_dotenv(ROOT / ".env")  # 있으면 로드
 load_dotenv()               # 추가로 현재 작업 폴더도 탐색 (없어도 무방)
 
+# 앱 사용자 데이터 루트 (단어장 DB 등). 홈 아래 한 곳으로 통일.
+APP_DIR = Path.home() / ".screen-translater"
+
 # 전역 핫키 (pynput GlobalHotKeys 표기법)
 CAPTURE_HOTKEY = os.environ.get("CAPTURE_HOTKEY", "<ctrl>+<shift>+j")
 REVIEW_HOTKEY = os.environ.get("REVIEW_HOTKEY", "<ctrl>+<shift>+l")

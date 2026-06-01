@@ -61,9 +61,7 @@ class ReviewWindow(QWidget):
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)      # 한국어 설명
         root.addWidget(self._table)
 
-    def showEvent(self, e):
-        self.reload()
-        super().showEvent(e)
+    # showEvent 에서 reload 하지 않음 — open_review() 가 항상 reload() 호출(이중 갱신 방지)
 
     # ---------- 데이터 ----------
     def reload(self):
@@ -72,7 +70,11 @@ class ReviewWindow(QWidget):
         self._table.setRowCount(0)
         for r in rows:
             self._add_row(r)
-        self._count.setText(f"총 {self._vocab.count()}개")
+        # 검색 중엔 필터 결과 수 + 전체, 아니면 len(rows) 가 곧 전체 (별도 count 쿼리 불필요)
+        if q:
+            self._count.setText(f"{len(rows)}개 (검색) / 총 {self._vocab.count()}개")
+        else:
+            self._count.setText(f"총 {len(rows)}개")
 
     def _on_search(self, _text):
         self.reload()

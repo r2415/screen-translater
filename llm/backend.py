@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from abc import ABC, abstractmethod
 
 PROMPT = (
@@ -82,12 +83,22 @@ class ChainExplainer(Explainer):
 
 
 def build_explainer() -> Explainer | None:
-    """환경변수의 키로 폴백 체인 구성. 키 하나도 없으면 None."""
+    """환경변수의 키로 폴백 체인 구성. 키 하나도 없으면 None.
+
+    각 백엔드 생성을 개별 try 로 감싼다 — 키는 있는데 SDK 미설치(예: anthropic)
+    이거나 클라이언트 초기화 실패해도 startup 이 죽지 않고 그 백엔드만 건너뜀.
+    """
+    specs = [
+        (os.environ.get("GEMINI_API_KEY"), GeminiExplainer),
+        (os.environ.get("GEMINI_API_KEY_PAID"), GeminiExplainer),
+        (os.environ.get("ANTHROPIC_API_KEY"), ClaudeExplainer),
+    ]
     chain: list[Explainer] = []
-    if (free := os.environ.get("GEMINI_API_KEY")):
-        chain.append(GeminiExplainer(free))
-    if (paid := os.environ.get("GEMINI_API_KEY_PAID")):
-        chain.append(GeminiExplainer(paid))
-    if (claude := os.environ.get("ANTHROPIC_API_KEY")):
-        chain.append(ClaudeExplainer(claude))
+    for key, cls in specs:
+        if not key:
+            continue
+        try:
+            chain.append(cls(key))
+        except Exception as e:  # noqa: BLE001 — SDK 미설치/초기화 실패는 건너뜀
+            print(f"LLM 백엔드 초기화 실패 ({cls.__name__}): {e}", file=sys.stderr)
     return ChainExplainer(chain) if chain else None

@@ -8,6 +8,7 @@
 """
 
 import sys
+import traceback
 
 # 한국어 Windows 콘솔(cp949) 대비
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -103,10 +104,15 @@ def main() -> int:
                 return
             morphs = tokenize(text)
             overlay.show_result(text, morphs, rect)
+        except Exception as e:  # noqa: BLE001 — 한 번의 캡처 실패가 앱 전체를 죽이지 않게
+            print(f"캡처/인식 실패: {e}", file=sys.stderr)
+            traceback.print_exc()
         finally:
             state["busy"] = False
 
     def open_review() -> None:
+        if state["busy"]:  # 캡처(영역선택) 중에는 리뷰창 열지 않음 — 중첩 루프 충돌 방지
+            return
         if review_window["w"] is None:
             review_window["w"] = ReviewWindow(vocab)
         w = review_window["w"]

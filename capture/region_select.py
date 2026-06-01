@@ -37,6 +37,7 @@ class RegionSelector(QWidget):
         self.setCursor(Qt.CursorShape.CrossCursor)
 
         self._origin = QPoint()
+        self._dragging = False
         self._rubber = QRubberBand(QRubberBand.Shape.Rectangle, self)
         self._loop = QEventLoop()
 
@@ -60,11 +61,12 @@ class RegionSelector(QWidget):
     # --- drag ---
     def mousePressEvent(self, e):
         self._origin = e.position().toPoint()
+        self._dragging = True  # isNull() 대신 명시 플래그 — (0,0) 시작도 처리
         self._rubber.setGeometry(QRect(self._origin, QSize()))
         self._rubber.show()
 
     def mouseMoveEvent(self, e):
-        if not self._origin.isNull():
+        if self._dragging:
             self._rubber.setGeometry(QRect(self._origin, e.position().toPoint()).normalized())
 
     def mouseReleaseEvent(self, e):

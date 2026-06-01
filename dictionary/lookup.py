@@ -1,14 +1,13 @@
-"""오프라인 사전 조회 (jamdict = JMdict + KANJIDIC2).
+"""오프라인 한자 풀이 (jamdict = KANJIDIC2).
 
-- 단어 뜻: 기본형(lemma)으로 JMdict 영어 뜻 (앞 1~2개 sense)
-- 한자 풀이: 글자별 음독/훈독 + 한국어 음(korean_h) + 영어 뜻 (KANJIDIC2)
-
+한자 글자별 음독/훈독 + 한국어 음(korean_h) + 영어 뜻.
 DB(~/.jamdict/data/jamdict.db)는 tools/setup_jamdict_db.py 로 1회 설치.
+
+캐시는 인스턴스별 dict — 성공/안정적 '없음'만 저장하고 일시적 예외는 저장하지 않아
+(DB 잠금 등) 한 번 실패해도 복구 후 다시 조회된다.
 """
 
 from __future__ import annotations
-
-from functools import lru_cache
 
 
 def _is_kanji(ch: str) -> bool:
@@ -20,6 +19,7 @@ class Dictionary:
         from jamdict import Jamdict
 
         self._jam = Jamdict()  # ~/.jamdict/data/jamdict.db 자동 탐지
+        self._kanji_cache: dict[str, dict | None] = {}
 
     def available(self) -> bool:
         try:
@@ -27,32 +27,16 @@ class Dictionary:
         except Exception:
             return False
 
-    @lru_cache(maxsize=4096)
-    def word_gloss(self, lemma: str, max_senses: int = 2) -> str:
-        """기본형 → JMdict 영어 뜻 ('sense1 / sense2'). 없으면 빈 문자열."""
-        try:
-            res = self._jam.lookup(
-                lemma, strict_lookup=True, lookup_chars=False, lookup_ne=False
-            )
-        except Exception:
-            return ""
-        if not res.entries:
-            return ""
-        parts = []
-        for s in res.entries[0].senses[:max_senses]:
-            g = "; ".join(str(x) for x in s.gloss)
-            if g:
-                parts.append(g)
-        return " / ".join(parts)
-
-    @lru_cache(maxsize=4096)
     def kanji_info(self, ch: str) -> dict | None:
         """한 글자 → {literal, on, kun, korean, meanings}. 없으면 None."""
+        if ch in self._kanji_cache:
+            return self._kanji_cache[ch]
         try:
             res = self._jam.lookup(ch, lookup_chars=True, lookup_ne=False)
         except Exception:
-            return None
+            return None  # 일시적 오류는 캐시하지 않음 (복구 후 재조회 가능)
         if not res.chars:
+            self._kanji_cache[ch] = None  # 안정적 '없음'은 캐시
             return None
         c = res.chars[0]
         on: list[str] = []
@@ -62,13 +46,15 @@ class Dictionary:
             on += [r.value for r in rmg.on_readings]   # property, not method
             kun += [r.value for r in rmg.kun_readings]
             kor += [r.value for r in rmg.readings if r.r_type == "korean_h"]
-        return {
+        info = {
             "literal": c.literal,
             "on": on,
             "kun": kun,
             "korean": kor,
             "meanings": c.meanings(english_only=True),
         }
+        self._kanji_cache[ch] = info
+        return info
 
     def kanji_breakdown(self, text: str) -> list[dict]:
         """문자열 안의 한자들을 순서대로(중복 제거) 글자별 정보 리스트로."""

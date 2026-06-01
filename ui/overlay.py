@@ -60,7 +60,7 @@ class _ClickableChip(QFrame):
 
 
 class _LlmSignal(QObject):
-    done = Signal(str, str)  # (cache_key, text)
+    done = Signal(str, str, bool)  # (cache_key, text, ok)
 
 
 class Overlay(QWidget):
@@ -202,9 +202,10 @@ class Overlay(QWidget):
             lemma=m.lemma, surface=m.surface, reading=m.reading, pos=m.pos,
             gloss="", explanation="", context=self._sentence,
         )
-        self._add_btn.setEnabled(self._vocab is not None)
+        has_vocab = self._vocab is not None
+        self._add_btn.setEnabled(has_vocab)
         self._add_btn.setText("＋ 단어장 추가")
-        self._add_status.setText("" if self._vocab is not None else "(단어장 비활성)")
+        self._add_status.setText("" if has_vocab else "(단어장 비활성)")
 
         # LLM 한국어 설명
         if key in self._llm_cache:
@@ -234,21 +235,31 @@ class Overlay(QWidget):
 
     def _llm_worker(self, key, word, sentence):
         try:
-            txt = self._explainer.explain(word, sentence)
+            txt = (self._explainer.explain(word, sentence) or "").strip()
+            ok = bool(txt)
+            if not ok:
+                txt = "(빈 응답)"
         except Exception as e:  # noqa: BLE001
-            txt = f"(설명 실패: {e})"
-        self._llm_sig.done.emit(key, txt or "(빈 응답)")
+            txt, ok = f"(설명 실패: {e})", False
+        self._llm_sig.done.emit(key, txt, ok)
 
-    def _on_llm_done(self, key, text):
-        self._llm_cache[key] = text
-        # 설명 기다리던 추가 요청이 있으면 설명 채워 자동 저장
+    def _on_llm_done(self, key, text, ok):
+        # 성공한 설명만 캐시 — 실패는 캐시 안 해야 복구 후 재시도 가능
+        if ok:
+            self._llm_cache[key] = text
         pending = self._pending.pop(key, None)
         if pending is not None and self._vocab is not None:
-            pending.explanation = text
-            self._commit_save(pending, announce=(key == self._active_key))
+            if ok:
+                pending.explanation = text
+                self._commit_save(pending, announce=(key == self._active_key))
+            elif key == self._active_key:
+                # 설명 실패 → 에러 문구를 저장하지 않고 버튼 되살려 재시도 유도
+                self._add_btn.setEnabled(True)
+                self._add_btn.setText("＋ 단어장 추가")
+                self._add_status.setText("설명 실패 — 다시 시도")
         if key == self._active_key:
             self._d_llm.setText(text)
-            if self._current_saved is not None:
+            if ok and self._current_saved is not None:
                 self._current_saved.explanation = text  # 추가 시 설명 포함되게
             self._relayout()
 
