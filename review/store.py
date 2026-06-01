@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent / "userdata.db"
+# 사용자 홈에 저장 — frozen exe 에선 __file__ 이 번들 내부(쓰기 불가)라 거기 못 만듦
+DB_PATH = Path.home() / ".screen-translater" / "userdata.db"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS saved_words (
@@ -50,6 +51,7 @@ def _now() -> str:
 
 class VocabStore:
     def __init__(self, path: Path | str = DB_PATH):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)

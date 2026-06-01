@@ -38,7 +38,13 @@ def _selftest() -> int:
     import manga_ocr  # noqa: F401
     toks = [m.surface for m in tokenize("日本語")]
     d = Dictionary()
-    print(f"SELFTEST OK | torch {torch.__version__} | tokens {toks} | dict {d.available()}")
+    vocab = VocabStore()           # frozen DB 경로 쓰기 검증
+    explainer = build_explainer()  # .env 로드 검증
+    Overlay(d, explainer, vocab)   # GUI 위젯 생성 검증
+    print(
+        f"SELFTEST OK | torch {torch.__version__} | tokens {toks} | "
+        f"dict {d.available()} | vocab {vocab.count()} | llm {'O' if explainer else 'X'}"
+    )
     return 0
 
 

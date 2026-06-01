@@ -1,12 +1,18 @@
 """런타임 설정 (환경변수 / .env). 코드 수정 없이 키·백엔드 교체."""
 
 import os
+import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-ROOT = Path(__file__).resolve().parent
-load_dotenv(ROOT / ".env")  # 있으면 로드 (없어도 무방)
+# frozen exe 에선 exe 폴더 옆, 아니면 소스 폴더에서 .env 탐색
+if getattr(sys, "frozen", False):
+    ROOT = Path(sys.executable).resolve().parent
+else:
+    ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env")  # 있으면 로드
+load_dotenv()               # 추가로 현재 작업 폴더도 탐색 (없어도 무방)
 
 # 전역 핫키 (pynput GlobalHotKeys 표기법)
 CAPTURE_HOTKEY = os.environ.get("CAPTURE_HOTKEY", "<ctrl>+<shift>+j")
