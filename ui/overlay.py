@@ -73,6 +73,7 @@ class Overlay(QWidget):
         self._llm_cache: dict[str, str] = {}
         self._active_key = ""
         self._current_saved: Saved | None = None  # 현재 패널에 표시된 단어(추가 후보)
+        self._pending: dict[str, Saved] = {}       # 설명 대기 중인 추가 요청 (key -> Saved)
 
         self._llm_sig = _LlmSignal()
         self._llm_sig.done.connect(self._on_llm_done)
@@ -239,6 +240,11 @@ class Overlay(QWidget):
 
     def _on_llm_done(self, key, text):
         self._llm_cache[key] = text
+        # 설명 기다리던 추가 요청이 있으면 설명 채워 자동 저장
+        pending = self._pending.pop(key, None)
+        if pending is not None and self._vocab is not None:
+            pending.explanation = text
+            self._commit_save(pending, announce=(key == self._active_key))
         if key == self._active_key:
             self._d_llm.setText(text)
             if self._current_saved is not None:
@@ -248,14 +254,27 @@ class Overlay(QWidget):
     def _on_add_clicked(self):
         if self._vocab is None or self._current_saved is None:
             return
-        cached = self._llm_cache.get(self._active_key)
+        key = self._active_key
+        cached = self._llm_cache.get(key)
         if cached:
             self._current_saved.explanation = cached
-        try:
-            self._vocab.save(self._current_saved)
-            self._add_btn.setText("✓ 추가됨")
+            self._commit_save(self._current_saved, announce=True)
+        elif self._explainer is not None:
+            # 설명 아직 안 옴 → LLM 끝나면 자동 저장
+            self._pending[key] = self._current_saved
             self._add_btn.setEnabled(False)
-            self._add_status.setText(f"단어장 {self._vocab.count()}개")
+            self._add_btn.setText("⏳ 설명 기다리는 중…")
+            self._add_status.setText("")
+        else:
+            self._commit_save(self._current_saved, announce=True)  # LLM 없음 → 바로 저장
+
+    def _commit_save(self, saved, announce):
+        try:
+            self._vocab.save(saved)
+            if announce:
+                self._add_btn.setText("✓ 추가됨")
+                self._add_btn.setEnabled(False)
+                self._add_status.setText(f"단어장 {self._vocab.count()}개")
         except Exception as e:  # noqa: BLE001
             self._add_status.setText(f"저장 실패: {e}")
 
