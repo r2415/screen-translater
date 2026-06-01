@@ -18,9 +18,10 @@ load_dotenv()               # 추가로 현재 작업 폴더도 탐색 (없어�
 APP_DIR = Path.home() / ".screen-translater"
 
 # 전역 핫키 (pynput GlobalHotKeys 표기법)
-CAPTURE_HOTKEY = os.environ.get("CAPTURE_HOTKEY", "<ctrl>+<shift>+j")
-REVIEW_HOTKEY = os.environ.get("REVIEW_HOTKEY", "<ctrl>+<shift>+l")
-QUIT_HOTKEY = os.environ.get("QUIT_HOTKEY", "<ctrl>+<shift>+q")
+# Ctrl 미사용 — 미연시 스킵이 보통 Ctrl 이라 겹침. Alt+Shift 도 회피(윈도우 언어전환).
+CAPTURE_HOTKEY = os.environ.get("CAPTURE_HOTKEY", "<alt>+c")
+REVIEW_HOTKEY = os.environ.get("REVIEW_HOTKEY", "<alt>+v")
+QUIT_HOTKEY = os.environ.get("QUIT_HOTKEY", "<alt>+x")
 
 # LLM (Phase 2)
 LLM_BACKEND = os.environ.get("LLM_BACKEND", "gemini")

@@ -54,12 +54,14 @@ python main.py
 
 ## 사용
 1. `python main.py` → 콘솔에 "준비 완료" (사전:O LLM:O/X)
-2. **Ctrl+Shift+J** → 글자 영역 드래그
+2. **Alt+C** → 글자 영역 드래그 (Ctrl 미사용 — 미연시 스킵과 안 겹침)
 3. 형태소 칩(읽기+표면형)에 마우스 올리면 기본형·품사 툴팁
 4. 칩 **클릭** → 한자 글자별(음/훈·한국어 음) + **LLM 한국어 설명** 표시
 5. 원하는 단어만 **＋ 단어장 추가** 버튼으로 직접 저장 (클릭만으론 저장 안 됨)
-6. **Ctrl+Shift+L** → 단어장 창: 검색 · ★ · 삭제 · **CSV 내보내기**(Excel/Anki 호환)
-7. **Esc** 오버레이/창 닫기, **Ctrl+Shift+Q** 종료
+6. **Alt+V** → 단어장 창: 검색 · ★ · 삭제 · **CSV 내보내기**(Excel/Anki 호환)
+7. **Esc** 오버레이/창 닫기, **Alt+X** 종료
+
+> 핫키는 `.env` 에서 변경 가능 (`CAPTURE_HOTKEY` / `REVIEW_HOTKEY` / `QUIT_HOTKEY`).
 
 ## 배포 (.exe 빌드)
 Python 설치 없이 실행할 .exe 만들기:
