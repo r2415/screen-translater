@@ -30,21 +30,20 @@ from review.store import Saved
 _PUNCT_POS = {"補助記号", "記号", "空白"}
 
 _STYLE = """
-#card { background: rgba(28,30,38,238); border: 1px solid rgba(120,130,160,120); border-radius: 12px; }
-#sentence { color:#e8eaf0; font-size:15px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#chip { background: rgba(52,56,70,230); border:1px solid rgba(120,130,160,90); border-radius:8px; }
-#chip:hover { background: rgba(74,80,100,235); border:1px solid rgba(150,170,220,170); }
+#card { background: rgba(28,30,38,240); border: 1px solid rgba(120,130,160,120); border-radius: 16px; }
+#sentence { color:#e8eaf0; font-size:24px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#chip { background: rgba(52,56,70,230); border:1px solid rgba(120,130,160,90); border-radius:12px; }
+#chip:hover { background: rgba(74,80,100,235); border:1px solid rgba(150,170,220,180); }
 #chip[punct="true"] { background: rgba(40,42,52,150); }
-#reading { color:#8fb6ff; font-size:11px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#surface { color:#ffffff; font-size:20px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#panel { background: rgba(20,22,28,235); border:1px solid rgba(90,100,130,110); border-radius:8px; }
-#detailTitle { color:#ffffff; font-size:16px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#detailGloss { color:#cfe0ff; font-size:13px; }
-#detailKanji { color:#ffd9a0; font-size:13px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#detailLlm { color:#b7f5c8; font-size:14px; }
-#hint { color:#9aa0ad; font-size:12px; }
-#addBtn { background: rgba(60,120,90,235); color:#eaffea; border:1px solid rgba(120,200,150,150); border-radius:6px; padding:4px 12px; font-size:12px; }
-#addBtn:hover { background: rgba(74,150,110,240); }
+#reading { color:#8fb6ff; font-size:18px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#surface { color:#ffffff; font-size:34px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#panel { background: rgba(20,22,28,238); border:1px solid rgba(90,100,130,110); border-radius:10px; }
+#detailTitle { color:#ffffff; font-size:28px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#detailKanji { color:#ffd9a0; font-size:21px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#detailLlm { color:#b7f5c8; font-size:23px; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; }
+#hint { color:#9aa0ad; font-size:15px; }
+#addBtn { background: rgba(60,120,90,238); color:#eaffea; border:1px solid rgba(120,200,150,160); border-radius:9px; padding:9px 22px; font-size:18px; }
+#addBtn:hover { background: rgba(74,150,110,245); }
 #addBtn:disabled { background: rgba(50,55,65,170); color:#8a9aa0; border:1px solid rgba(90,100,120,90); }
 """
 
@@ -84,7 +83,7 @@ class Overlay(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setMaximumWidth(1100)
+        self.setMaximumWidth(1500)
 
         self._card = QFrame(self)
         self._card.setObjectName("card")
@@ -93,8 +92,8 @@ class Overlay(QWidget):
         outer.addWidget(self._card)
 
         v = QVBoxLayout(self._card)
-        v.setContentsMargins(14, 12, 14, 12)
-        v.setSpacing(8)
+        v.setContentsMargins(18, 16, 18, 16)
+        v.setSpacing(10)
 
         self._text = QLabel()
         self._text.setObjectName("sentence")
@@ -104,13 +103,13 @@ class Overlay(QWidget):
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setFixedHeight(84)
+        self._scroll.setFixedHeight(116)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._chip_host = QWidget()
         self._chip_row = QHBoxLayout(self._chip_host)
         self._chip_row.setContentsMargins(2, 2, 2, 2)
-        self._chip_row.setSpacing(6)
+        self._chip_row.setSpacing(8)
         self._chip_row.addStretch()
         self._scroll.setWidget(self._chip_host)
         v.addWidget(self._scroll)
@@ -119,13 +118,12 @@ class Overlay(QWidget):
         self._panel = QFrame()
         self._panel.setObjectName("panel")
         pv = QVBoxLayout(self._panel)
-        pv.setContentsMargins(10, 8, 10, 8)
-        pv.setSpacing(4)
+        pv.setContentsMargins(14, 12, 14, 12)
+        pv.setSpacing(8)
         self._d_title = QLabel(); self._d_title.setObjectName("detailTitle")
-        self._d_gloss = QLabel(); self._d_gloss.setObjectName("detailGloss"); self._d_gloss.setWordWrap(True)
         self._d_kanji = QLabel(); self._d_kanji.setObjectName("detailKanji"); self._d_kanji.setWordWrap(True)
         self._d_llm = QLabel(); self._d_llm.setObjectName("detailLlm"); self._d_llm.setWordWrap(True)
-        for w in (self._d_title, self._d_gloss, self._d_kanji, self._d_llm):
+        for w in (self._d_title, self._d_kanji, self._d_llm):
             pv.addWidget(w)
         # 직접 추가 버튼 (클릭만으론 저장 안 됨 — 명시적으로 추가)
         addrow = QHBoxLayout()
@@ -169,8 +167,8 @@ class Overlay(QWidget):
         if m.pos in _PUNCT_POS:
             chip.setProperty("punct", "true")
         lay = QVBoxLayout(chip)
-        lay.setContentsMargins(8, 4, 8, 4)
-        lay.setSpacing(0)
+        lay.setContentsMargins(12, 7, 12, 7)
+        lay.setSpacing(1)
         reading = QLabel(m.reading if m.reading and m.reading != m.surface else " ")
         reading.setObjectName("reading")
         reading.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -180,23 +178,17 @@ class Overlay(QWidget):
         lay.addWidget(reading)
         lay.addWidget(surface)
 
-        gloss = self._dict.word_gloss(m.lemma) if self._dict else ""
-        tip = f"기본형: {m.lemma}\n품사: {m.pos}"
-        if gloss:
-            tip += f"\n뜻: {gloss}"
-        chip.setToolTip(tip)
+        chip.setToolTip(f"기본형: {m.lemma} · {m.pos}")
         chip.clicked.connect(self._on_chip_clicked)
         return chip
 
     # ---------- 칩 클릭 → 상세 + 저장 + LLM ----------
     def _on_chip_clicked(self, m):
-        gloss = self._dict.word_gloss(m.lemma) if self._dict else ""
+        gloss = self._dict.word_gloss(m.lemma) if self._dict else ""  # 단어장 저장용(영어), UI엔 안 보임
         self._d_title.setText(
             f"{m.surface}　<span style='color:#8fb6ff'>{m.reading}</span>"
-            f"　<span style='color:#9aa0ad;font-size:12px'>{m.lemma} · {m.pos}</span>"
+            f"　<span style='color:#9aa0ad;font-size:16px'>{m.lemma} · {m.pos}</span>"
         )
-        self._d_gloss.setText(f"뜻: {gloss}" if gloss else "뜻: (사전에 없음)")
-        self._d_gloss.setVisible(self._dict is not None)
         self._d_kanji.setText(self._format_kanji(m.surface or m.lemma))
         self._d_kanji.setVisible(bool(self._d_kanji.text()))
 
@@ -234,9 +226,8 @@ class Overlay(QWidget):
             kor = "/".join(k["korean"]) if k["korean"] else ""
             on = "/".join(k["on"][:2]) if k["on"] else ""
             kun = "/".join(k["kun"][:2]) if k["kun"] else ""
-            mean = ", ".join(k["meanings"][:2]) if k["meanings"] else ""
-            read = " · ".join(filter(None, [f"음 {kor}" if kor else "", f"音 {on}" if on else "", f"訓 {kun}" if kun else ""]))
-            lines.append(f"{k['literal']}  {read}  — {mean}")
+            read = "   ".join(filter(None, [f"음 {kor}" if kor else "", f"音 {on}" if on else "", f"訓 {kun}" if kun else ""]))
+            lines.append(f"{k['literal']}   {read}")
         return "\n".join(lines)
 
     def _llm_worker(self, key, word, sentence):
