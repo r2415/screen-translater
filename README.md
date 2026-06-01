@@ -55,11 +55,23 @@ python main.py
 ## 사용
 1. `python main.py` → 콘솔에 "준비 완료" (사전:O LLM:O/X)
 2. **Ctrl+Shift+J** → 글자 영역 드래그
-3. 형태소 칩(읽기+표면형)에 마우스 올리면 기본형·품사·뜻 툴팁
-4. 칩 **클릭** → 사전 뜻 + 한자 글자별(음/훈·한국어음·뜻) + LLM 한국어 설명 표시
+3. 형태소 칩(읽기+표면형)에 마우스 올리면 기본형·품사 툴팁
+4. 칩 **클릭** → 한자 글자별(음/훈·한국어 음) + **LLM 한국어 설명** 표시
 5. 원하는 단어만 **＋ 단어장 추가** 버튼으로 직접 저장 (클릭만으론 저장 안 됨)
 6. **Ctrl+Shift+L** → 단어장 창: 검색 · ★ · 삭제 · **CSV 내보내기**(Excel/Anki 호환)
 7. **Esc** 오버레이/창 닫기, **Ctrl+Shift+Q** 종료
+
+## 배포 (.exe 빌드)
+Python 설치 없이 실행할 .exe 만들기:
+```powershell
+pip install pyinstaller
+pyinstaller build.spec --noconfirm
+# 결과: dist\screen-translater\screen-translater.exe
+```
+- onedir 빌드(폴더 통째 배포). torch 포함이라 폴더 수백 MB.
+- **모델/사전은 미포함**: 첫 실행 시 manga-ocr 모델(~400MB)이 `~/.cache/huggingface` 로, 사전은 `python tools\setup_jamdict_db.py` 로 `~/.jamdict` 에 받아야 함.
+- `.env`(API 키)는 exe 폴더에 같이 두면 됨.
+- 빌드 검증: `screen-translater.exe --selftest` → `SELFTEST OK` 출력.
 
 ## 라이선스 / 출처
 - 코드: **MIT** (see [LICENSE](LICENSE))

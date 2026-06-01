@@ -28,6 +28,20 @@ from review.view import ReviewWindow
 from ui.overlay import Overlay
 
 
+def _selftest() -> int:
+    """frozen exe 검증: 무거운 의존성(torch/manga-ocr/fugashi/jamdict)이 로드되는지."""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    QApplication([])
+    import torch  # noqa: F401  (DLL 번들 검증)
+    import manga_ocr  # noqa: F401
+    toks = [m.surface for m in tokenize("日本語")]
+    d = Dictionary()
+    print(f"SELFTEST OK | torch {torch.__version__} | tokens {toks} | dict {d.available()}")
+    return 0
+
+
 class Bridge(QObject):
     """핫키 리스너 스레드 → GUI 스레드로 안전하게 넘기는 시그널 다리."""
 
@@ -37,6 +51,8 @@ class Bridge(QObject):
 
 
 def main() -> int:
+    if "--selftest" in sys.argv:
+        return _selftest()
     # DPI 인식은 Qt6 가 자동(Per-Monitor v2)으로 처리 — 수동 설정 시 Qt 와 충돌 경고 발생
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)  # 오버레이 닫아도 앱 유지
