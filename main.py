@@ -19,12 +19,10 @@ from PySide6.QtWidgets import QApplication
 from pynput import keyboard
 
 from capture.region_select import select_and_capture
+from config import CAPTURE_HOTKEY, QUIT_HOTKEY
 from morph.tokenizer import tokenize
 from ocr.manga import MangaOcrEngine
 from ui.overlay import Overlay
-
-CAPTURE_HOTKEY = "<ctrl>+<shift>+j"
-QUIT_HOTKEY = "<ctrl>+<shift>+q"
 
 
 def set_dpi_aware() -> None:
@@ -53,7 +51,7 @@ def main() -> int:
 
     print("manga-ocr 로드 중 (최초 1회 모델 다운로드)...")
     ocr = MangaOcrEngine()
-    print("준비 완료.\n  캡처: Ctrl+Shift+J\n  종료: Ctrl+Shift+Q")
+    print(f"준비 완료.\n  캡처: {CAPTURE_HOTKEY}\n  종료: {QUIT_HOTKEY}")
 
     overlay = Overlay()
     bridge = Bridge()
