@@ -3,7 +3,7 @@
 manga-ocr 에 넣기 전 2x 업스케일(작을 때) + 대비 보정.
 """
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 
 def enhance(img: Image.Image) -> Image.Image:
@@ -14,4 +14,6 @@ def enhance(img: Image.Image) -> Image.Image:
         img = img.resize((w * 2, h * 2), Image.LANCZOS)
     # 저대비/흐린 텍스트 대비 스트레치 (상하위 1% 무시)
     img = ImageOps.autocontrast(img, cutoff=1)
+    # 언샤프 마스크 — 복잡한 한자의 획 윤곽을 또렷하게 (획 많은 글자 오인식 ↓)
+    img = img.filter(ImageFilter.UnsharpMask(radius=1.2, percent=110, threshold=2))
     return img

@@ -13,6 +13,8 @@ class MangaOcrEngine(OcrEngine):
         self._mocr = MangaOcr()  # 모델 다운로드 + 로드 (최초 1회 느림)
 
     def ocr(self, image) -> str:
+        import os
+
         from PIL import Image as PILImage
 
         from .preprocess import enhance
@@ -20,4 +22,13 @@ class MangaOcrEngine(OcrEngine):
         # MangaOcr.__call__ 은 파일 경로(str) 또는 PIL.Image 를 받는다.
         if isinstance(image, str):
             image = PILImage.open(image)
-        return self._mocr(enhance(image))
+        img = enhance(image)
+        # 줄 분할은 기본 OFF — 합성 테스트에서 정사각 리사이즈 왜곡으로 오히려 악화됨.
+        # 실 캡처에서 실험하려면 OCR_SEGMENT=1 (env). 여러 줄일 때만 분할 인식.
+        if os.environ.get("OCR_SEGMENT") == "1":
+            from .segment import segment_lines
+
+            lines = segment_lines(img)
+            if len(lines) > 1:
+                return "".join(self._mocr(ln) for ln in lines)
+        return self._mocr(img)
