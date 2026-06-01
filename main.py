@@ -19,12 +19,13 @@ from PySide6.QtWidgets import QApplication
 from pynput import keyboard
 
 from capture.region_select import select_and_capture
-from config import CAPTURE_HOTKEY, QUIT_HOTKEY
+from config import CAPTURE_HOTKEY, QUIT_HOTKEY, REVIEW_HOTKEY
 from dictionary.lookup import Dictionary
 from llm.backend import build_explainer
 from morph.tokenizer import tokenize
 from ocr.manga import MangaOcrEngine
 from review.store import VocabStore
+from review.view import ReviewWindow
 from ui.overlay import Overlay
 
 
@@ -43,6 +44,7 @@ class Bridge(QObject):
     """핫키 리스너 스레드 → GUI 스레드로 안전하게 넘기는 시그널 다리."""
 
     capture = Signal()
+    review = Signal()
     quit = Signal()
 
 
@@ -70,9 +72,10 @@ def main() -> int:
     vocab = VocabStore()
 
     print(f"준비 완료.  사전:{'O' if dictionary else 'X'}  LLM:{'O' if explainer else 'X(.env GEMINI_API_KEY)'}  단어장:{vocab.count()}개")
-    print(f"  캡처: {CAPTURE_HOTKEY}\n  종료: {QUIT_HOTKEY}")
+    print(f"  캡처: {CAPTURE_HOTKEY}\n  단어장: {REVIEW_HOTKEY}\n  종료: {QUIT_HOTKEY}")
 
     overlay = Overlay(dictionary, explainer, vocab)
+    review_window = {"w": None}
     bridge = Bridge()
     state = {"busy": False}
 
@@ -93,11 +96,22 @@ def main() -> int:
         finally:
             state["busy"] = False
 
+    def open_review() -> None:
+        if review_window["w"] is None:
+            review_window["w"] = ReviewWindow(vocab)
+        w = review_window["w"]
+        w.reload()
+        w.show()
+        w.raise_()
+        w.activateWindow()
+
     bridge.capture.connect(do_capture)  # 스레드 간 → 큐잉되어 GUI 스레드 실행
+    bridge.review.connect(open_review)
     bridge.quit.connect(app.quit)
 
     listener = keyboard.GlobalHotKeys({
         CAPTURE_HOTKEY: bridge.capture.emit,
+        REVIEW_HOTKEY: bridge.review.emit,
         QUIT_HOTKEY: bridge.quit.emit,
     })
     listener.daemon = True
