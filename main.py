@@ -24,7 +24,7 @@ from config import CAPTURE_HOTKEY, QUIT_HOTKEY, REVIEW_HOTKEY
 from dictionary.lookup import Dictionary
 from llm.backend import build_explainer
 from morph.tokenizer import tokenize
-from ocr.manga import MangaOcrEngine
+from ocr import build_ocr
 from review.store import VocabStore
 from review.view import ReviewWindow
 from ui.overlay import Overlay
@@ -37,15 +37,18 @@ def _selftest() -> int:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     QApplication([])
     import torch  # noqa: F401  (DLL 번들 검증)
-    import manga_ocr  # noqa: F401
+    import manga_ocr  # noqa: F401  (폴백 OCR 번들 검증)
+    from ocr.vision import build_vision_ocr  # 비전 OCR 번들 검증
     toks = [m.surface for m in tokenize("日本語")]
     d = Dictionary()
     vocab = VocabStore()           # frozen DB 경로 쓰기 검증
     explainer = build_explainer()  # .env 로드 검증
+    vision = build_vision_ocr()    # 비전 OCR 구성 검증 (.env 키)
     Overlay(d, explainer, vocab)   # GUI 위젯 생성 검증
     print(
         f"SELFTEST OK | torch {torch.__version__} | tokens {toks} | "
-        f"dict {d.available()} | vocab {vocab.count()} | llm {'O' if explainer else 'X'}"
+        f"dict {d.available()} | vocab {vocab.count()} | llm {'O' if explainer else 'X'} | "
+        f"vision {'O' if vision else 'X'}"
     )
     return 0
 
@@ -66,8 +69,8 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)  # 오버레이 닫아도 앱 유지
     app.setFont(QFont("Yu Gothic UI", 10))
 
-    print("manga-ocr 로드 중 (최초 1회 모델 다운로드)...")
-    ocr = MangaOcrEngine()
+    # 비전 키 있으면 Gemini 비전 주력(+manga-ocr 지연 폴백), 없으면 manga-ocr 단독
+    ocr = build_ocr()
 
     # 오프라인 사전 (JMdict + KANJIDIC2)
     dictionary = None

@@ -55,20 +55,24 @@ class GeminiExplainer(Explainer):
         return self._gen(TRANSLATE_PROMPT.format(sentence=sentence))
 
 
-class GeminiFallbackExplainer(Explainer):
-    """무료키로 시도, 실패하면 유료키로 영구 전환 후 재시도.
+class GeminiKeyFallback:
+    """무료키 백엔드로 시도, 실패하면 유료키 백엔드로 영구 전환 후 재시도.
 
     무료키가 어떤 에러든(429 할당량 소진, 오타·권한 오류, 일시 장애) 유료키로
     넘어간다 — 유료키가 더 신뢰할 수 있는 키라서. 한 번 전환하면 그 세션 내내
     유료키만 쓴다(매 호출 무료키 먼저 때려 429 받는 낭비 방지).
+
+    free/paid 는 같은 동작을 하는 두 백엔드(설명기든 OCR이든). run() 에
+    '백엔드 하나를 받아 호출하는 람다'를 넘기면 적절한 키로 실행한다 —
+    그래서 설명·번역·비전OCR 이 이 검증된 폴백 로직 하나를 공유한다.
     """
 
-    def __init__(self, free: GeminiExplainer, paid: GeminiExplainer):
+    def __init__(self, free, paid):
         self._free = free
         self._paid = paid
         self._active = free
 
-    def _run(self, fn):
+    def run(self, fn):
         """active 백엔드로 fn 실행, 무료키면 실패 시 유료키로 전환 후 재시도."""
         # 시작 시점 백엔드를 스냅샷 — 동시 호출이 그새 _active 를 유료로 바꿔도
         # "내 호출은 무료로 시작했으니 유료 재시도해야 함" 판단이 흔들리지 않게.
@@ -83,11 +87,18 @@ class GeminiFallbackExplainer(Explainer):
             self._active = self._paid
             return fn(self._paid)
 
+
+class GeminiFallbackExplainer(Explainer):
+    """무료→유료 키 폴백을 적용한 설명기. 폴백 로직은 GeminiKeyFallback 재사용."""
+
+    def __init__(self, free: GeminiExplainer, paid: GeminiExplainer):
+        self._fb = GeminiKeyFallback(free, paid)
+
     def explain(self, word: str, sentence: str) -> str:
-        return self._run(lambda b: b.explain(word, sentence))
+        return self._fb.run(lambda b: b.explain(word, sentence))
 
     def translate(self, sentence: str) -> str:
-        return self._run(lambda b: b.translate(sentence))
+        return self._fb.run(lambda b: b.translate(sentence))
 
 
 def _is_quota_error(e: Exception) -> bool:
