@@ -70,11 +70,14 @@ class GeminiFallbackExplainer(Explainer):
 
     def _run(self, fn):
         """active 백엔드로 fn 실행, 무료키면 실패 시 유료키로 전환 후 재시도."""
+        # 시작 시점 백엔드를 스냅샷 — 동시 호출이 그새 _active 를 유료로 바꿔도
+        # "내 호출은 무료로 시작했으니 유료 재시도해야 함" 판단이 흔들리지 않게.
+        started = self._active
         try:
-            return fn(self._active)
+            return fn(started)
         except Exception as e:
-            if self._active is self._paid:
-                raise  # 이미 유료키인데도 실패 → 더 넘어갈 곳 없음
+            if started is self._paid:
+                raise  # 이미 유료키로 시작했는데도 실패 → 더 넘어갈 곳 없음
             reason = "할당량 소진(429)" if _is_quota_error(e) else f"에러: {e}"
             print(f"무료키 실패({reason}) → 유료키로 전환", file=sys.stderr)
             self._active = self._paid

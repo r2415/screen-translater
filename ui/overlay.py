@@ -332,6 +332,7 @@ class Overlay(QWidget):
     def _show_translation(self, text):
         self._trans_label.setText(text)
         self._trans_label.show()
+        self._relayout()  # 숨김→표시로 늘어난 라벨에 맞춰 창 크기 갱신 (모든 호출경로 공통)
 
     def _on_add_clicked(self):
         if self._vocab is None or self._current_saved is None:
