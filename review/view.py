@@ -23,20 +23,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-_COLS = ["단어", "읽기", "품사", "한국어 설명", "횟수", "최근", "★", "삭제"]
+from review.study import ReviewSession
+
+_COLS = ["단어", "읽기", "품사", "한국어 설명", "횟수", "최근", "다음 복습일", "★", "삭제"]
 
 
 class ReviewWindow(QWidget):
     def __init__(self, vocab):
         super().__init__()
         self._vocab = vocab
+        self._session = None  # 복습 세션 창 참조 (GC 방지)
         self.setWindowTitle("단어장")
-        self.resize(960, 560)
+        self.resize(1040, 560)
 
         root = QVBoxLayout(self)
 
-        # 상단 바: 검색 + 개수 + CSV
+        # 상단 바: 복습 시작 + 검색 + 개수 + CSV
         top = QHBoxLayout()
+        self._btn_study = QPushButton("복습 시작")
+        self._btn_study.clicked.connect(self._open_study)
         self._search = QLineEdit()
         self._search.setPlaceholderText("검색 (단어/뜻/설명)…")
         self._search.textChanged.connect(self._on_search)
@@ -45,6 +50,7 @@ class ReviewWindow(QWidget):
         btn_csv.clicked.connect(self._export_csv)
         btn_refresh = QPushButton("새로고침")
         btn_refresh.clicked.connect(self.reload)
+        top.addWidget(self._btn_study)
         top.addWidget(self._search, 1)
         top.addWidget(self._count)
         top.addWidget(btn_refresh)
@@ -75,6 +81,9 @@ class ReviewWindow(QWidget):
             self._count.setText(f"{len(rows)}개 (검색) / 총 {self._vocab.count()}개")
         else:
             self._count.setText(f"총 {len(rows)}개")
+        # 복습 버튼에 오늘 due 수 표시
+        due = self._vocab.due_count()
+        self._btn_study.setText(f"복습 시작 ({due})" if due else "복습 시작")
 
     def _on_search(self, _text):
         self.reload()
@@ -86,10 +95,11 @@ class ReviewWindow(QWidget):
         if r["lemma"] and r["lemma"] != word:
             word = f"{word} ({r['lemma']})"
         last = (r["last_seen"] or "")[:10]
+        due = (r["srs_due"] or "")[:10] or "신규"  # NULL = 아직 복습 안 함
         cells = [
             word, r["reading"] or "", r["pos"] or "",
             r["explanation"] or "",
-            str(r["seen_count"]), last,
+            str(r["seen_count"]), last, due,
         ]
         for c, text in enumerate(cells):
             item = QTableWidgetItem(text)
@@ -100,14 +110,22 @@ class ReviewWindow(QWidget):
         star = QPushButton("★" if r["starred"] else "☆")
         star.setFlat(True)
         star.clicked.connect(partial(self._toggle_star, r["id"], not r["starred"]))
-        self._table.setCellWidget(i, 6, star)
+        self._table.setCellWidget(i, 7, star)
 
         dele = QPushButton("✕")
         dele.setFlat(True)
         dele.clicked.connect(partial(self._delete, r["id"]))
-        self._table.setCellWidget(i, 7, dele)
+        self._table.setCellWidget(i, 8, dele)
 
     # ---------- 동작 ----------
+    def _open_study(self):
+        # 세션 끝나면(닫히면) reload 로 표·due수 갱신. 참조 보관해 GC 방지.
+        self._session = ReviewSession(self._vocab)
+        self._session.closed.connect(self.reload)
+        self._session.show()
+        self._session.raise_()
+        self._session.activateWindow()
+
     def _toggle_star(self, row_id, value):
         self._vocab.set_star(row_id, value)
         self.reload()

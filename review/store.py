@@ -10,7 +10,7 @@ from __future__ import annotations
 import csv
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from config import APP_DIR
@@ -31,9 +31,24 @@ CREATE TABLE IF NOT EXISTS saved_words (
   seen_count  INTEGER DEFAULT 1,
   first_seen  TEXT,            -- ISO 타임스탬프
   last_seen   TEXT,
-  starred     INTEGER DEFAULT 0
+  starred     INTEGER DEFAULT 0,
+  -- SRS(간격반복) 스케줄. due NULL = 신규 = 즉시 복습 대상.
+  srs_due      TEXT,
+  srs_interval INTEGER DEFAULT 0,
+  srs_ease     REAL DEFAULT 2.5,
+  srs_reps     INTEGER DEFAULT 0,
+  srs_lapses   INTEGER DEFAULT 0
 );
 """
+
+# 기존 DB 멱등 마이그레이션용 — 없는 컬럼만 ADD COLUMN. (이름, 선언) 순.
+_SRS_COLUMNS = [
+    ("srs_due", "TEXT"),
+    ("srs_interval", "INTEGER DEFAULT 0"),
+    ("srs_ease", "REAL DEFAULT 2.5"),
+    ("srs_reps", "INTEGER DEFAULT 0"),
+    ("srs_lapses", "INTEGER DEFAULT 0"),
+]
 
 
 @dataclass
@@ -57,6 +72,15 @@ class VocabStore:
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """기존 DB에 SRS 컬럼이 없으면 추가(멱등). 기존 행·데이터 보존."""
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(saved_words)")}
+        for name, decl in _SRS_COLUMNS:
+            if name not in have:
+                self.conn.execute(f"ALTER TABLE saved_words ADD COLUMN {name} {decl}")
+        self.conn.commit()
 
     def save(self, e: Saved) -> None:
         """있으면 seen_count+1·last_seen 갱신, 없으면 삽입(UPSERT)."""
@@ -104,6 +128,39 @@ class VocabStore:
 
     def count(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM saved_words").fetchone()[0]
+
+    # ---------- SRS 복습 ----------
+    def due_cards(self, limit: int | None = None, now: str | None = None) -> list[sqlite3.Row]:
+        """복습 대상 카드: srs_due 가 NULL(신규) 이거나 now 이하.
+        신규(due NULL) 먼저, 그다음 due 오름차순. limit 있으면 상한."""
+        now = now or date.today().isoformat()
+        sql = (
+            "SELECT * FROM saved_words WHERE srs_due IS NULL OR srs_due <= ? "
+            "ORDER BY (srs_due IS NULL) DESC, srs_due ASC, last_seen DESC"
+        )
+        params: tuple = (now,)
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (now, limit)
+        return self.conn.execute(sql, params).fetchall()
+
+    def due_count(self, now: str | None = None) -> int:
+        """오늘 복습할 카드 수 (버튼 라벨용)."""
+        now = now or date.today().isoformat()
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM saved_words WHERE srs_due IS NULL OR srs_due <= ?", (now,)
+        ).fetchone()[0]
+
+    def update_srs(
+        self, row_id: int, due: str, interval: int, ease: float, reps: int, lapses: int
+    ) -> None:
+        """채점 후 SRS 스케줄 영속화."""
+        self.conn.execute(
+            "UPDATE saved_words SET srs_due=?, srs_interval=?, srs_ease=?, "
+            "srs_reps=?, srs_lapses=? WHERE id=?",
+            (due, interval, ease, reps, lapses, row_id),
+        )
+        self.conn.commit()
 
     def export_csv(self, path: Path | str) -> int:
         rows = self.all(order="first_seen ASC")
