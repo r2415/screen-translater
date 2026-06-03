@@ -9,6 +9,7 @@
 """
 
 import sys
+import threading
 import traceback
 
 # 한국어 Windows 콘솔(cp949) 대비
@@ -45,20 +46,27 @@ def _selftest() -> int:
     explainer = build_explainer()  # .env 로드 검증
     vision = build_vision_ocr()    # 비전 OCR 구성 검증 (.env 키)
     Overlay(d, explainer, vocab)   # GUI 위젯 생성 검증
+    # vision 'cfg' = 키/SDK 가 구성돼 엔진 생성됨(생성은 네트워크 호출 없음).
+    # 키 유효성·할당량·네트워크는 검증 안 함 — 첫 실제 캡처에서야 드러남.
     print(
         f"SELFTEST OK | torch {torch.__version__} | tokens {toks} | "
         f"dict {d.available()} | vocab {vocab.count()} | llm {'O' if explainer else 'X'} | "
-        f"vision {'O' if vision else 'X'}"
+        f"vision {'cfg' if vision else 'X'}"
     )
     return 0
 
 
 class Bridge(QObject):
-    """핫키 리스너 스레드 → GUI 스레드로 안전하게 넘기는 시그널 다리."""
+    """핫키 리스너 스레드 → GUI 스레드로 안전하게 넘기는 시그널 다리.
+
+    OCR 워커 스레드 → GUI 스레드 결과 전달도 같은 다리로 (result/capture_failed).
+    """
 
     capture = Signal()
     review = Signal()
     quit = Signal()
+    result = Signal(str, object, object)  # (text, morphs, rect) — OCR 워커 → GUI
+    capture_failed = Signal(str)          # 인식 실패/빈결과 — GUI 에서 busy 해제
 
 
 def main() -> int:
@@ -95,24 +103,44 @@ def main() -> int:
     state = {"busy": False}
 
     def do_capture() -> None:
+        # GUI 스레드: 영역 드래그·캡처(대화형이라 여기서). OCR(네트워크)+형태소는
+        # 워커 스레드로 넘겨 GUI 가 안 멈추게 한다(LLM 호출이 overlay 에서 그러듯).
         if state["busy"]:
             return
         state["busy"] = True
         try:
             res = select_and_capture()
-            if res is None:
-                return
-            image, rect = res
+        except Exception as e:  # noqa: BLE001 — 캡처 실패가 앱 전체를 죽이지 않게
+            print(f"캡처 실패: {e}", file=sys.stderr)
+            traceback.print_exc()
+            state["busy"] = False
+            return
+        if res is None:  # 사용자가 ESC/취소
+            state["busy"] = False
+            return
+        image, rect = res
+        threading.Thread(target=_ocr_worker, args=(image, rect), daemon=True).start()
+
+    def _ocr_worker(image, rect) -> None:
+        # 워커 스레드. 결과는 시그널로 GUI 스레드에 넘긴다(위젯 직접 건드리면 안 됨).
+        try:
             text = ocr.ocr(image)
             if not text.strip():
+                bridge.capture_failed.emit("")  # 빈 결과 — 조용히 종료
                 return
             morphs = tokenize(text)
-            overlay.show_result(text, morphs, rect)
-        except Exception as e:  # noqa: BLE001 — 한 번의 캡처 실패가 앱 전체를 죽이지 않게
-            print(f"캡처/인식 실패: {e}", file=sys.stderr)
-            traceback.print_exc()
-        finally:
-            state["busy"] = False
+            bridge.result.emit(text, morphs, rect)
+        except Exception as e:  # noqa: BLE001
+            bridge.capture_failed.emit(str(e))
+
+    def on_result(text, morphs, rect) -> None:  # GUI 스레드
+        overlay.show_result(text, morphs, rect)
+        state["busy"] = False
+
+    def on_capture_failed(msg) -> None:  # GUI 스레드
+        if msg:
+            print(f"캡처/인식 실패: {msg}", file=sys.stderr)
+        state["busy"] = False
 
     def open_review() -> None:
         if state["busy"]:  # 캡처(영역선택) 중에는 리뷰창 열지 않음 — 중첩 루프 충돌 방지
@@ -128,6 +156,8 @@ def main() -> int:
     bridge.capture.connect(do_capture)  # 스레드 간 → 큐잉되어 GUI 스레드 실행
     bridge.review.connect(open_review)
     bridge.quit.connect(app.quit)
+    bridge.result.connect(on_result)            # OCR 워커 → GUI: 오버레이 표시
+    bridge.capture_failed.connect(on_capture_failed)  # OCR 워커 → GUI: busy 해제
 
     listener = keyboard.GlobalHotKeys({
         CAPTURE_HOTKEY: bridge.capture.emit,
