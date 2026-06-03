@@ -9,4 +9,3 @@ python-dotenv
 google-genai
 jamdict
 # jamdict-data 는 Windows 빌드 실패가 잦음 → DB는 `python tools/setup_jamdict_db.py` 로 설치
-# anthropic        # Claude 백업 쓸 때만

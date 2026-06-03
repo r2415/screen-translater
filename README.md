@@ -20,7 +20,7 @@
 | 화면 캡처 | DXcam (폴백 mss) |
 | 전역 핫키 | pynput |
 | GUI | PySide6 (반투명 오버레이) |
-| LLM(문맥 설명) | Gemini 3.1 Flash-Lite (백업 3.5 Flash / Claude Haiku) |
+| LLM(문맥 설명) | Gemini 3.1 Flash-Lite (무료키 실패 시 유료키로 전환) |
 
 ## 요구사항
 - **Windows 10/11**
@@ -46,9 +46,8 @@ python main.py
 | 변수 | 설명 |
 |---|---|
 | `GEMINI_API_KEY` | Google AI Studio 무료 키 (없으면 LLM 설명만 생략, 사전/한자는 작동) |
-| `GEMINI_API_KEY_PAID` | (선택) 무료 한도 소진 시 자동 폴백할 유료 키 |
-| `ANTHROPIC_API_KEY` | (선택) Claude 백업 |
-| `GEMINI_MODEL` | (선택) 기본 `gemini-3.1-flash-lite`, 더 좋게 `gemini-3.5-flash` |
+| `GEMINI_API_KEY_PAID` | (선택) 무료키 실패 시 자동 전환할 유료 키 |
+| `GEMINI_MODEL` | (선택) 기본 `gemini-3.1-flash-lite` |
 
 > ⚠️ Gemini 무료 티어는 입력이 학습에 쓰일 수 있음. 개인정보 입력 금지(미연시 대사는 저위험).
 

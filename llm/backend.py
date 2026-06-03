@@ -1,13 +1,12 @@
 """LLM 설명 백엔드 — 형태소/구절을 한국어로 짧게 설명.
 
-기본 Gemini 3.1 Flash-Lite. 무료 키 소진(429 RESOURCE_EXHAUSTED) 시
-유료키 → Claude 순으로 자동 폴백(ChainExplainer).
+기본 Gemini 3.1 Flash-Lite. 무료키 실패(429 할당량 소진 등) 시
+유료키로 자동 전환.
 
 환경변수:
     GEMINI_API_KEY        무료 키
     GEMINI_API_KEY_PAID   유료 키 (과금 활성, 같은 SDK·다른 키) — 선택
-    ANTHROPIC_API_KEY     Claude 백업 — 선택
-    GEMINI_MODEL          기본 gemini-3.1-flash-lite (백업 gemini-3.5-flash)
+    GEMINI_MODEL          기본 gemini-3.1-flash-lite
 """
 
 from __future__ import annotations
@@ -43,63 +42,52 @@ class GeminiExplainer(Explainer):
         return (r.text or "").strip()
 
 
-class ClaudeExplainer(Explainer):
-    def __init__(self, api_key: str, model: str = "claude-haiku-4-5"):
-        import anthropic
 
-        self._client = anthropic.Anthropic(api_key=api_key)
-        self._model = model
+class GeminiFallbackExplainer(Explainer):
+    """무료키로 시도, 실패하면 유료키로 영구 전환 후 재시도.
 
-    def explain(self, word: str, sentence: str) -> str:
-        r = self._client.messages.create(
-            model=self._model,
-            max_tokens=300,
-            messages=[{"role": "user", "content": PROMPT.format(word=word, sentence=sentence)}],
-        )
-        return "".join(
-            b.text for b in r.content if getattr(b, "type", None) == "text"
-        ).strip()
+    무료키가 어떤 에러든(429 할당량 소진, 오타·권한 오류, 일시 장애) 유료키로
+    넘어간다 — 유료키가 더 신뢰할 수 있는 키라서. 한 번 전환하면 그 세션 내내
+    유료키만 쓴다(매 호출 무료키 먼저 때려 429 받는 낭비 방지).
+    """
 
-
-class ChainExplainer(Explainer):
-    """앞 백엔드부터 시도, 에러(429/quota 등)면 다음으로 폴백."""
-
-    def __init__(self, backends: list[Explainer]):
-        if not backends:
-            raise ValueError("no LLM backend configured")
-        self._backends = backends
+    def __init__(self, free: GeminiExplainer, paid: GeminiExplainer):
+        self._free = free
+        self._paid = paid
+        self._active = free
 
     def explain(self, word: str, sentence: str) -> str:
-        last_err: Exception | None = None
-        for b in self._backends:
-            try:
-                txt = b.explain(word, sentence)
-                if txt:
-                    return txt
-            except Exception as e:  # noqa: BLE001 — 폴백 위해 광범위 캐치
-                last_err = e
-        if last_err:
-            raise last_err
-        return ""
+        try:
+            return self._active.explain(word, sentence)
+        except Exception as e:
+            if self._active is self._paid:
+                raise  # 이미 유료키인데도 실패 → 더 넘어갈 곳 없음
+            reason = "할당량 소진(429)" if _is_quota_error(e) else f"에러: {e}"
+            print(f"무료키 실패({reason}) → 유료키로 전환", file=sys.stderr)
+            self._active = self._paid
+            return self._paid.explain(word, sentence)
+
+def _is_quota_error(e: Exception) -> bool:
+    return getattr(e,"code",None) == 429 or "RESOURCE_EXHAUSTED" in str(e)
 
 
 def build_explainer() -> Explainer | None:
-    """환경변수의 키로 폴백 체인 구성. 키 하나도 없으면 None.
+    """환경변수의 Gemini 키로 explainer 구성. 키 하나도 없으면 None.
 
-    각 백엔드 생성을 개별 try 로 감싼다 — 키는 있는데 SDK 미설치(예: anthropic)
-    이거나 클라이언트 초기화 실패해도 startup 이 죽지 않고 그 백엔드만 건너뜀.
+    무료·유료 키 둘 다 있으면 무료키 실패 시 유료로 전환하는
+    GeminiFallbackExplainer, 하나만 있으면 그 단독 explainer.
+    각 키 초기화를 try 로 감싸 SDK 미설치/초기화 실패해도 startup 이 안 죽음.
     """
-    specs = [
-        (os.environ.get("GEMINI_API_KEY"), GeminiExplainer),
-        (os.environ.get("GEMINI_API_KEY_PAID"), GeminiExplainer),
-        (os.environ.get("ANTHROPIC_API_KEY"), ClaudeExplainer),
-    ]
-    chain: list[Explainer] = []
-    for key, cls in specs:
+    def _make(key):
         if not key:
-            continue
+            return None
         try:
-            chain.append(cls(key))
-        except Exception as e:  # noqa: BLE001 — SDK 미설치/초기화 실패는 건너뜀
-            print(f"LLM 백엔드 초기화 실패 ({cls.__name__}): {e}", file=sys.stderr)
-    return ChainExplainer(chain) if chain else None
+            return GeminiExplainer(key)
+        except Exception as e:
+            print(f"Gemini 초기화 실패: {e}", file=sys.stderr)
+            return None
+    free = _make(os.environ.get("GEMINI_API_KEY"))
+    paid = _make(os.environ.get("GEMINI_API_KEY_PAID"))
+    if free and paid:
+        return GeminiFallbackExplainer(free, paid)
+    return free or paid
