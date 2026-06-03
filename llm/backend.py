@@ -1,4 +1,4 @@
-"""LLM 설명 백엔드 — 형태소/구절을 한국어로 짧게 설명.
+"""LLM 백엔드 — 단어/구절 한국어 설명 + 문장 한국어 번역.
 
 기본 Gemini 3.1 Flash-Lite. 무료키 실패(429 할당량 소진 등) 시
 유료키로 자동 전환.
@@ -22,10 +22,19 @@ PROMPT = (
     "문장: {sentence}"
 )
 
+TRANSLATE_PROMPT = (
+    "다음 일본어 문장을 자연스러운 한국어로 번역해줘. 번역문만, 1~2줄로.\n"
+    "**, * 같은 강조 표시나 부연 설명은 쓰지 마.\n"
+    "문장: {sentence}"
+)
+
 
 class Explainer(ABC):
     @abstractmethod
     def explain(self, word: str, sentence: str) -> str: ...
+
+    @abstractmethod
+    def translate(self, sentence: str) -> str: ...
 
 
 class GeminiExplainer(Explainer):
@@ -35,12 +44,15 @@ class GeminiExplainer(Explainer):
         self._client = genai.Client(api_key=api_key)
         self._model = model or os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
-    def explain(self, word: str, sentence: str) -> str:
-        r = self._client.models.generate_content(
-            model=self._model, contents=PROMPT.format(word=word, sentence=sentence)
-        )
+    def _gen(self, contents: str) -> str:
+        r = self._client.models.generate_content(model=self._model, contents=contents)
         return (r.text or "").strip()
 
+    def explain(self, word: str, sentence: str) -> str:
+        return self._gen(PROMPT.format(word=word, sentence=sentence))
+
+    def translate(self, sentence: str) -> str:
+        return self._gen(TRANSLATE_PROMPT.format(sentence=sentence))
 
 
 class GeminiFallbackExplainer(Explainer):
@@ -56,19 +68,27 @@ class GeminiFallbackExplainer(Explainer):
         self._paid = paid
         self._active = free
 
-    def explain(self, word: str, sentence: str) -> str:
+    def _run(self, fn):
+        """active 백엔드로 fn 실행, 무료키면 실패 시 유료키로 전환 후 재시도."""
         try:
-            return self._active.explain(word, sentence)
+            return fn(self._active)
         except Exception as e:
             if self._active is self._paid:
                 raise  # 이미 유료키인데도 실패 → 더 넘어갈 곳 없음
             reason = "할당량 소진(429)" if _is_quota_error(e) else f"에러: {e}"
             print(f"무료키 실패({reason}) → 유료키로 전환", file=sys.stderr)
             self._active = self._paid
-            return self._paid.explain(word, sentence)
+            return fn(self._paid)
+
+    def explain(self, word: str, sentence: str) -> str:
+        return self._run(lambda b: b.explain(word, sentence))
+
+    def translate(self, sentence: str) -> str:
+        return self._run(lambda b: b.translate(sentence))
+
 
 def _is_quota_error(e: Exception) -> bool:
-    return getattr(e,"code",None) == 429 or "RESOURCE_EXHAUSTED" in str(e)
+    return getattr(e, "code", None) == 429 or "RESOURCE_EXHAUSTED" in str(e)
 
 
 def build_explainer() -> Explainer | None:

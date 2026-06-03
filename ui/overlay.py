@@ -2,6 +2,7 @@
 
 반투명 always-on-top 카드:
 - 상단: 인식 문장
+- '문장 전체 번역' 버튼: 누르면 문장 전체 한국어 번역 표시 (LLM, 문장 단위 캐시)
 - 칩 줄: 형태소마다 [읽기 / 표면형], hover = 기본형·품사·사전뜻
 - 칩 클릭: 하단 상세 패널에 사전 뜻 + 한자 글자별(음/훈·한국어음·뜻) + LLM 한국어 설명,
   동시에 단어장(userdata.db)에 자동 저장.
@@ -45,6 +46,10 @@ _STYLE = """
 #addBtn { background: rgba(60,120,90,238); color:#eaffea; border:1px solid rgba(120,200,150,160); border-radius:9px; padding:9px 22px; font-size:18px; }
 #addBtn:hover { background: rgba(74,150,110,245); }
 #addBtn:disabled { background: rgba(50,55,65,170); color:#8a9aa0; border:1px solid rgba(90,100,120,90); }
+#transBtn { background: rgba(46,72,110,235); color:#dbe9ff; border:1px solid rgba(120,150,210,150); border-radius:9px; padding:6px 16px; font-size:16px; }
+#transBtn:hover { background: rgba(60,92,140,245); }
+#transBtn:disabled { background: rgba(50,55,65,170); color:#8a9aa0; border:1px solid rgba(90,100,120,90); }
+#transText { color:#cfe0ff; font-size:20px; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; }
 """
 
 
@@ -71,6 +76,7 @@ class Overlay(QWidget):
         self._vocab = vocab
         self._sentence = ""
         self._llm_cache: dict[str, str] = {}
+        self._trans_cache: dict[str, str] = {}      # 문장 전체 번역 (문장 → 한국어)
         self._active_key = ""
         self._current_saved: Saved | None = None  # 현재 패널에 표시된 단어(추가 후보)
         self._pending: dict[str, Saved] = {}       # 설명 대기 중인 추가 요청 (key -> Saved)
@@ -78,6 +84,8 @@ class Overlay(QWidget):
 
         self._llm_sig = _LlmSignal()
         self._llm_sig.done.connect(self._on_llm_done)
+        self._trans_sig = _LlmSignal()
+        self._trans_sig.done.connect(self._on_trans_done)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -101,6 +109,23 @@ class Overlay(QWidget):
         self._text.setObjectName("sentence")
         self._text.setWordWrap(True)
         v.addWidget(self._text)
+
+        # 문장 전체 한국어 번역 (버튼 눌러야 LLM 호출)
+        trow = QHBoxLayout()
+        trow.setContentsMargins(0, 0, 0, 0)
+        self._trans_btn = QPushButton("문장 전체 번역")
+        self._trans_btn.setObjectName("transBtn")
+        self._trans_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._trans_btn.clicked.connect(self._on_translate_clicked)
+        trow.addWidget(self._trans_btn)
+        trow.addStretch()
+        v.addLayout(trow)
+
+        self._trans_label = QLabel()
+        self._trans_label.setObjectName("transText")
+        self._trans_label.setWordWrap(True)
+        self._trans_label.hide()
+        v.addWidget(self._trans_label)
 
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -150,6 +175,10 @@ class Overlay(QWidget):
         self._sentence = text
         self._text.setText(text)
         self._panel.hide()
+        self._trans_label.hide()
+        self._trans_label.clear()
+        self._trans_btn.setEnabled(True)
+        self._trans_btn.setText("문장 전체 번역")
         while self._chip_row.count() > 1:
             item = self._chip_row.takeAt(0)
             w = item.widget()
@@ -262,6 +291,47 @@ class Overlay(QWidget):
             if ok and self._current_saved is not None:
                 self._current_saved.explanation = text  # 추가 시 설명 포함되게
             self._relayout()
+
+    # ---------- 문장 전체 번역 (단어 설명·단어장과 분리) ----------
+    def _on_translate_clicked(self):
+        sentence = self._sentence
+        if not sentence:
+            return
+        if sentence in self._trans_cache:          # 캐시 있으면 즉시
+            self._show_translation(self._trans_cache[sentence])
+            return
+        if self._explainer is None:
+            self._show_translation("문장 번역: .env 에 GEMINI_API_KEY 넣으면 표시됨")
+            return
+        self._trans_btn.setEnabled(False)
+        self._trans_btn.setText("번역 중…")
+        self._show_translation("문장 번역: 불러오는 중…")
+        threading.Thread(
+            target=self._trans_worker, args=(sentence,), daemon=True
+        ).start()
+
+    def _trans_worker(self, sentence):
+        try:
+            txt = (self._explainer.translate(sentence) or "").strip()
+            ok = bool(txt)
+            if not ok:
+                txt = "(빈 응답)"
+        except Exception as e:  # noqa: BLE001
+            txt, ok = f"(번역 실패: {e})", False
+        self._trans_sig.done.emit(sentence, txt, ok)
+
+    def _on_trans_done(self, sentence, text, ok):
+        if ok:
+            self._trans_cache[sentence] = text     # 성공만 캐시 — 실패는 재시도 가능
+        if sentence == self._sentence:             # 그새 캡처 안 바뀌었을 때만 갱신
+            self._show_translation(text)
+            self._trans_btn.setEnabled(True)
+            self._trans_btn.setText("문장 전체 번역")
+            self._relayout()
+
+    def _show_translation(self, text):
+        self._trans_label.setText(text)
+        self._trans_label.show()
 
     def _on_add_clicked(self):
         if self._vocab is None or self._current_saved is None:
