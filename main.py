@@ -2,9 +2,10 @@
 
 핫키 → 화면 영역 드래그 → 캡처 → manga-ocr → fugashi 형태소 → 반투명 오버레이 칩.
 
-핫키:
-    Ctrl+Shift+J  영역 캡처
-    Ctrl+Shift+Q  종료
+핫키 (기본값, .env 로 변경 가능):
+    Alt+C  영역 캡처
+    Alt+V  단어장
+    Alt+X  종료
 """
 
 import sys
