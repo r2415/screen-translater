@@ -131,11 +131,15 @@ def main() -> int:
             morphs = tokenize(text)
             bridge.result.emit(text, morphs, rect)
         except Exception as e:  # noqa: BLE001
+            traceback.print_exc()  # 예기치 못한 fugashi/SDK 에러는 스택까지 (캡처 경로와 동일)
             bridge.capture_failed.emit(str(e))
 
     def on_result(text, morphs, rect) -> None:  # GUI 스레드
-        overlay.show_result(text, morphs, rect)
-        state["busy"] = False
+        # show_result 가 어떤 이유로든 터져도 busy 는 반드시 풀어 핫키 영구잠금 방지.
+        try:
+            overlay.show_result(text, morphs, rect)
+        finally:
+            state["busy"] = False
 
     def on_capture_failed(msg) -> None:  # GUI 스레드
         if msg:
