@@ -14,7 +14,7 @@
 ## 기술 스택
 | 레이어 | 선택 |
 |---|---|
-| OCR | [manga-ocr](https://github.com/kha-white/manga-ocr) (미연시/만화 폰트·세로쓰기·후리가나 특화) |
+| OCR | **Gemini 비전 주력** (여러 줄·세로쓰기·여러 말풍선까지 모든 문장 인식) → 키 없음/오프라인/실패 시 [manga-ocr](https://github.com/kha-white/manga-ocr) 폴백 |
 | 형태소 분석 | fugashi + unidic-lite |
 | 사전 | JMdict + KANJIDIC2 → SQLite |
 | 화면 캡처 | DXcam (폴백 mss) |
@@ -45,9 +45,10 @@ python main.py
 ## 환경변수 (`.env`)
 | 변수 | 설명 |
 |---|---|
-| `GEMINI_API_KEY` | Google AI Studio 무료 키 (없으면 LLM 설명만 생략, 사전/한자는 작동) |
+| `GEMINI_API_KEY` | Google AI Studio 무료 키 (OCR=비전 주력 + LLM 설명. 없으면 OCR 은 manga-ocr 로, 설명은 생략) |
 | `GEMINI_API_KEY_PAID` | (선택) 무료키 실패 시 자동 전환할 유료 키 |
-| `GEMINI_MODEL` | (선택) 기본 `gemini-3.1-flash-lite` |
+| `GEMINI_MODEL` | (선택) 기본 `gemini-3.1-flash-lite` (설명·번역·비전OCR 공용) |
+| `GEMINI_VISION_MODEL` | (선택) 비전 OCR 만 다른 모델로 |
 
 > ⚠️ Gemini 무료 티어는 입력이 학습에 쓰일 수 있음. 개인정보 입력 금지(미연시 대사는 저위험).
 
@@ -70,7 +71,7 @@ pyinstaller build.spec --noconfirm
 # 결과: dist\screen-translater\screen-translater.exe
 ```
 - onedir 빌드(폴더 통째 배포). torch 포함이라 폴더 수백 MB.
-- **모델/사전은 미포함**: 첫 실행 시 manga-ocr 모델(~400MB)이 `~/.cache/huggingface` 로, 사전은 `python tools\setup_jamdict_db.py` 로 `~/.jamdict` 에 받아야 함.
+- **모델/사전은 미포함**: manga-ocr 모델(~400MB, 폴백용)은 폴백이 처음 작동할 때 `~/.cache/huggingface` 로(비전 키 있으면 평소엔 안 받음), 사전은 `python tools\setup_jamdict_db.py` 로 `~/.jamdict` 에 받아야 함.
 - `.env`(API 키)는 exe 폴더에 같이 두면 됨.
 - 빌드 검증: `screen-translater.exe --selftest` → `SELFTEST OK` 출력.
 
