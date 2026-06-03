@@ -23,7 +23,8 @@ OCR_PROMPT = (
     "이미지에 보이는 일본어 텍스트를 한 글자도 빠짐없이 그대로 전사(transcribe)해줘.\n"
     "규칙:\n"
     "- 읽는 순서대로. 가로쓰기는 위→아래, 세로쓰기는 오른쪽 열→왼쪽 열.\n"
-    "- 여러 줄·여러 열·여러 말풍선이어도 읽는 순서로 모두 이어서 출력.\n"
+    "- 한 문장이 화면에서 여러 줄로 접혀 있으면 그 줄들은 띄지 말고 한 줄로 이어라.\n"
+    "- 서로 다른 문장·말풍선만 줄바꿈(\\n) 하나로 구분하라. 한 말풍선=한 줄.\n"
     "- 후리가나(한자 위/옆의 작은 읽기 가나)는 빼고 본문만.\n"
     "- 번역·설명·로마자·따옴표·머리표 등 원문에 없는 건 절대 추가하지 마.\n"
     "- 일본어 원문 글자만 출력. 일본어 텍스트가 전혀 없으면 빈 출력."
@@ -35,8 +36,14 @@ class GeminiVisionOcr(OcrEngine):
 
     def __init__(self, api_key: str, model: str | None = None):
         from google import genai
+        from google.genai import types
 
-        self._client = genai.Client(api_key=api_key)
+        # 타임아웃(ms) — 없으면 30초. 네트워크가 멎어도 무한 대기 안 하도록
+        # (GUI 워커 스레드라도 죽은 소켓에 영원히 매달리면 폴백조차 못 감).
+        timeout_ms = int(os.environ.get("GEMINI_VISION_TIMEOUT_MS", "30000"))
+        self._client = genai.Client(
+            api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms)
+        )
         # 비전 전용 모델 따로 지정 가능, 없으면 설명용과 같은 모델.
         self._model = (
             model
@@ -56,9 +63,12 @@ class GeminiVisionOcr(OcrEngine):
         r = self._client.models.generate_content(
             model=self._model, contents=[part, OCR_PROMPT]
         )
-        # 모델이 줄/열마다 넣은 줄바꿈 제거 → 연속 문자열(일본어는 띄어쓰기 없음).
-        # 한 문장이 화면에서 줄바꿈된 경우 단어가 끊겨 형태소 분석이 깨지는 걸 막는다.
-        return "".join(line.strip() for line in (r.text or "").splitlines() if line.strip())
+        # 프롬프트가 '한 문장=한 줄, 다른 말풍선만 줄바꿈'으로 내보내므로 줄바꿈을
+        # 문장 경계로 보존한다. 빈 줄·앞뒤 공백만 정리. fugashi 는 \n 을 깔끔히
+        # 경계로 처리(노드 안 만듦)하므로, 서로 다른 말풍선이 한 토큰으로 들러붙는
+        # 오인식을 막는다(예: 'だ'+'さあ行こう' → 'ださあ' 같은 가짜 토큰 방지).
+        lines = [ln.strip() for ln in (r.text or "").splitlines() if ln.strip()]
+        return "\n".join(lines)
 
 
 class GeminiVisionFallbackOcr(OcrEngine):
