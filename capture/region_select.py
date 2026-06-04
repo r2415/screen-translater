@@ -103,3 +103,30 @@ def select_and_capture():
     if rect is None or sel.cropped_image is None:
         return None
     return sel.cropped_image, rect
+
+
+def capture_rect(global_rect):
+    """저장된 전역 QRect 을 드래그 없이 즉시 재캡처. (PIL.Image, 전역 QRect) 또는 None.
+
+    rect 이 위치한 모니터를 freeze 후 그 화면의 dpr 로 crop — 멀티모니터/고DPI 대응
+    (dpr 을 rect 자기 모니터에서 다시 계산하므로 커서가 다른 배율 모니터에 있어도 정확).
+    화면 밖이거나 모니터가 사라졌으면 None.
+    """
+    if global_rect is None or global_rect.width() < 5 or global_rect.height() < 5:
+        return None
+    screen = QGuiApplication.screenAt(global_rect.center())
+    if screen is None:  # 어느 모니터에도 안 걸림 (해상도 변경/모니터 분리)
+        return None
+    # 전역 논리좌표 → 화면 로컬 논리좌표, 화면 안으로 클램프(해상도 바뀌어 일부만 남은 경우)
+    local = global_rect.translated(-screen.geometry().topLeft())
+    local = local.intersected(QRect(QPoint(0, 0), screen.geometry().size()))
+    if local.width() < 5 or local.height() < 5:
+        return None
+    dpr = screen.devicePixelRatio()
+    full = screen.grabWindow(0)  # 해당 화면 동결 (물리픽셀)
+    phys = QRect(
+        int(local.x() * dpr), int(local.y() * dpr),
+        int(local.width() * dpr), int(local.height() * dpr),
+    )
+    img = _qimage_to_pil(full.toImage().copy(phys))
+    return img, global_rect

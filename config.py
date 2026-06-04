@@ -20,6 +20,7 @@ APP_DIR = Path.home() / ".screen-translater"
 # 전역 핫키 (pynput GlobalHotKeys 표기법)
 # Ctrl 미사용 — 미연시 스킵이 보통 Ctrl 이라 겹침. Alt+Shift 도 회피(윈도우 언어전환).
 CAPTURE_HOTKEY = os.environ.get("CAPTURE_HOTKEY", "<alt>+c")
+REPEAT_HOTKEY = os.environ.get("REPEAT_HOTKEY", "<alt>+r")  # 마지막 영역 드래그 없이 재캡처
 REVIEW_HOTKEY = os.environ.get("REVIEW_HOTKEY", "<alt>+v")
 QUIT_HOTKEY = os.environ.get("QUIT_HOTKEY", "<alt>+x")
 

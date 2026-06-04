@@ -1,9 +1,11 @@
 """미연시 화면 단어 풀이 — Phase 1 MVP 진입점.
 
-핫키 → 화면 영역 드래그 → 캡처 → manga-ocr → fugashi 형태소 → 반투명 오버레이 칩.
+핫키 → 화면 영역 드래그 → 캡처 → OCR(비전 주력·manga-ocr 폴백) → fugashi 형태소
+→ 반투명 오버레이 칩.
 
 핫키 (기본값, .env 로 변경 가능):
     Alt+C  영역 캡처
+    Alt+R  마지막 영역 재캡처 (드래그 없이)
     Alt+V  단어장
     Alt+X  종료
 """
@@ -20,8 +22,8 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 from pynput import keyboard
 
-from capture.region_select import select_and_capture
-from config import CAPTURE_HOTKEY, QUIT_HOTKEY, REVIEW_HOTKEY
+from capture.region_select import capture_rect, select_and_capture
+from config import CAPTURE_HOTKEY, QUIT_HOTKEY, REPEAT_HOTKEY, REVIEW_HOTKEY
 from dictionary.lookup import Dictionary
 from llm.backend import build_explainer
 from morph.tokenizer import tokenize
@@ -63,6 +65,7 @@ class Bridge(QObject):
     """
 
     capture = Signal()
+    repeat = Signal()
     review = Signal()
     quit = Signal()
     result = Signal(str, object, object)  # (text, morphs, rect) — OCR 워커 → GUI
@@ -95,12 +98,12 @@ def main() -> int:
     vocab = VocabStore()
 
     print(f"준비 완료.  사전:{'O' if dictionary else 'X'}  LLM:{'O' if explainer else 'X(.env GEMINI_API_KEY)'}  단어장:{vocab.count()}개")
-    print(f"  캡처: {CAPTURE_HOTKEY}\n  단어장: {REVIEW_HOTKEY}\n  종료: {QUIT_HOTKEY}")
+    print(f"  캡처: {CAPTURE_HOTKEY}\n  재캡처: {REPEAT_HOTKEY}\n  단어장: {REVIEW_HOTKEY}\n  종료: {QUIT_HOTKEY}")
 
     overlay = Overlay(dictionary, explainer, vocab)
     review_window = {"w": None}
     bridge = Bridge()
-    state = {"busy": False}
+    state = {"busy": False, "last_rect": None}  # last_rect: 마지막 선택한 전역 QRect
 
     def do_capture() -> None:
         # GUI 스레드: 영역 드래그·캡처(대화형이라 여기서). OCR(네트워크)+형태소는
@@ -117,6 +120,30 @@ def main() -> int:
             return
         if res is None:  # 사용자가 ESC/취소
             state["busy"] = False
+            return
+        image, rect = res
+        state["last_rect"] = rect  # Alt+R 재캡처용으로 기억 (ESC 취소는 위에서 빠져나가 보존)
+        threading.Thread(target=_ocr_worker, args=(image, rect), daemon=True).start()
+
+    def do_repeat() -> None:
+        # 마지막 선택 영역을 드래그 없이 재캡처. 없으면 일반 캡처로 폴백.
+        if state["busy"]:
+            return
+        if state["last_rect"] is None:
+            do_capture()  # 첫 실행 — 저장된 영역 없음 → 평소처럼 드래그
+            return
+        state["busy"] = True
+        try:
+            res = capture_rect(state["last_rect"])
+        except Exception as e:  # noqa: BLE001 — 재캡처 실패가 앱 전체를 죽이지 않게
+            print(f"재캡처 실패: {e}", file=sys.stderr)
+            traceback.print_exc()
+            state["busy"] = False
+            return
+        if res is None:  # 모니터 사라짐/화면 밖 → 드래그로 다시 잡게 폴백
+            print("저장된 영역 재캡처 불가 → 영역을 다시 드래그하세요", file=sys.stderr)
+            state["busy"] = False
+            do_capture()
             return
         image, rect = res
         threading.Thread(target=_ocr_worker, args=(image, rect), daemon=True).start()
@@ -158,6 +185,7 @@ def main() -> int:
         w.activateWindow()
 
     bridge.capture.connect(do_capture)  # 스레드 간 → 큐잉되어 GUI 스레드 실행
+    bridge.repeat.connect(do_repeat)
     bridge.review.connect(open_review)
     bridge.quit.connect(app.quit)
     bridge.result.connect(on_result)            # OCR 워커 → GUI: 오버레이 표시
@@ -165,6 +193,7 @@ def main() -> int:
 
     listener = keyboard.GlobalHotKeys({
         CAPTURE_HOTKEY: bridge.capture.emit,
+        REPEAT_HOTKEY: bridge.repeat.emit,
         REVIEW_HOTKEY: bridge.review.emit,
         QUIT_HOTKEY: bridge.quit.emit,
     })
