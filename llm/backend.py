@@ -1,12 +1,12 @@
 """LLM 백엔드 — 단어/구절 한국어 설명 + 문장 한국어 번역.
 
-기본 Gemini 3.5 Flash-Lite. 무료키 실패(429 할당량 소진 등) 시
+기본 Gemini 3.1 Flash-Lite. 무료키 실패(429 할당량 소진 등) 시
 유료키로 자동 전환.
 
 환경변수:
     GEMINI_API_KEY        무료 키
     GEMINI_API_KEY_PAID   유료 키 (과금 활성, 같은 SDK·다른 키) — 선택
-    GEMINI_MODEL          기본 gemini-3.5-flash-lite
+    GEMINI_MODEL          기본 gemini-3.1-flash-lite
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ class GeminiExplainer(Explainer):
         from google import genai
 
         self._client = genai.Client(api_key=api_key)
-        self._model = model or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        self._model = model or os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
     def _gen(self, contents: str) -> str:
         r = self._client.models.generate_content(model=self._model, contents=contents)

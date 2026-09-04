@@ -26,4 +26,4 @@ QUIT_HOTKEY = os.environ.get("QUIT_HOTKEY", "<alt>+x")
 
 # LLM (Phase 2)
 LLM_BACKEND = os.environ.get("LLM_BACKEND", "gemini")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
