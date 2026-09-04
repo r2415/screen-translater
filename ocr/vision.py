@@ -48,7 +48,7 @@ class GeminiVisionOcr(OcrEngine):
         self._model = (
             model
             or os.environ.get("GEMINI_VISION_MODEL")
-            or os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+            or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
         )
 
     def ocr(self, image) -> str:

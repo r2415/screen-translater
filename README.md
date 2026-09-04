@@ -20,7 +20,7 @@
 | 화면 캡처 | DXcam (폴백 mss) |
 | 전역 핫키 | pynput |
 | GUI | PySide6 (반투명 오버레이) |
-| LLM(문맥 설명) | Gemini 3.1 Flash-Lite (무료키 실패 시 유료키로 전환) |
+| LLM(문맥 설명) | Gemini 3.5 Flash-Lite (무료키 실패 시 유료키로 전환) |
 
 ## 요구사항
 - **Windows 10/11**
@@ -47,7 +47,7 @@ python main.py
 |---|---|
 | `GEMINI_API_KEY` | Google AI Studio 무료 키 (OCR=비전 주력 + LLM 설명. 없으면 OCR 은 manga-ocr 로, 설명은 생략) |
 | `GEMINI_API_KEY_PAID` | (선택) 무료키 실패 시 자동 전환할 유료 키 |
-| `GEMINI_MODEL` | (선택) 기본 `gemini-3.1-flash-lite` (설명·번역·비전OCR 공용) |
+| `GEMINI_MODEL` | (선택) 기본 `gemini-3.5-flash-lite` (설명·번역·비전OCR 공용) |
 | `GEMINI_VISION_MODEL` | (선택) 비전 OCR 만 다른 모델로 |
 
 > ⚠️ Gemini 무료 티어는 입력이 학습에 쓰일 수 있음. 개인정보 입력 금지(미연시 대사는 저위험).
