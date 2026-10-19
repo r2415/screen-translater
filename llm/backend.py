@@ -53,6 +53,17 @@ TRANSLATE_PROMPT = (
     "문장: {sentence}"
 )
 
+BATCH_EXPLAIN_PROMPT = (
+    "다음 일본어 문장에 등장하는 단어들의 문맥상 의미를 한국어로 간결하게 1줄씩 설명해줘.\n"
+    "규칙:\n"
+    "- 한자어면 한국 한자음과 뜻 포함.\n"
+    "- 강조 표시(*, **) 쓰지 말 것.\n"
+    "- 각 단어(표제어)를 키로 하고 1줄 설명을 값으로 하는 JSON 객체로 반환해.\n"
+    '출력 JSON 형식: {{"단어1": "설명1", "단어2": "설명2"}}\n'
+    "문장: {sentence}\n"
+    "단어 목록: {words}"
+)
+
 ONE_SHOT_VISION_PROMPT = (
     "이미지에 보이는 일본어 텍스트를 전사하고 한국어로 번역한 뒤, 핵심 단어를 추출해 JSON으로 답해줘.\n"
     "규칙:\n"
@@ -235,6 +246,10 @@ class Explainer(ABC):
         """일본어 문장 텍스트 → 한국어 번역 + 단어 분석 (원샷)."""
         raise NotImplementedError
 
+    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
+        """문장 내 핵심 단어들의 문맥 설명을 백그라운드 1회 배치 호출로 미리 캐시에 적재."""
+        return {}
+
 
 class GeminiExplainer(Explainer):
     def __init__(
@@ -300,6 +315,36 @@ class GeminiExplainer(Explainer):
         if res:
             self._text_cache.put(cache_key, res)
         return res
+
+    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
+        sentence = (sentence or "").strip()
+        if not sentence or not words:
+            return {}
+        targets = []
+        for w in words:
+            lemma = getattr(w, "lemma", "") or getattr(w, "surface", "")
+            if lemma and not self._text_cache.get(f"exp:{lemma}|{sentence}"):
+                targets.append(lemma)
+        if not targets:
+            return {}
+        unique_targets = list(dict.fromkeys(targets))
+        prompt = BATCH_EXPLAIN_PROMPT.format(
+            sentence=sentence, words=", ".join(unique_targets)
+        )
+        try:
+            raw = self._gen(prompt, json_mode=True)
+            data = _extract_json_dict(raw) or {}
+        except Exception:
+            return {}
+        result = {}
+        for w in words:
+            val = data.get(w.lemma) or data.get(w.surface)
+            if val and isinstance(val, str):
+                cleaned = val.strip()
+                result[w.lemma] = cleaned
+                self._text_cache.put(f"exp:{w.lemma}|{sentence}", cleaned)
+                self._text_cache.put(f"exp:{w.surface}|{sentence}", cleaned)
+        return result
 
     def analyze_image(self, image) -> SceneAnalysis:
         from google.genai import types
@@ -427,6 +472,36 @@ class OpenAICompatExplainer(Explainer):
             self._text_cache.put(cache_key, res)
         return res
 
+    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
+        sentence = (sentence or "").strip()
+        if not sentence or not words:
+            return {}
+        targets = []
+        for w in words:
+            lemma = getattr(w, "lemma", "") or getattr(w, "surface", "")
+            if lemma and not self._text_cache.get(f"exp:{lemma}|{sentence}"):
+                targets.append(lemma)
+        if not targets:
+            return {}
+        unique_targets = list(dict.fromkeys(targets))
+        prompt = BATCH_EXPLAIN_PROMPT.format(
+            sentence=sentence, words=", ".join(unique_targets)
+        )
+        try:
+            raw = self._chat([{"role": "user", "content": prompt}], json_mode=True)
+            data = _extract_json_dict(raw) or {}
+        except Exception:
+            return {}
+        result = {}
+        for w in words:
+            val = data.get(w.lemma) or data.get(w.surface)
+            if val and isinstance(val, str):
+                cleaned = val.strip()
+                result[w.lemma] = cleaned
+                self._text_cache.put(f"exp:{w.lemma}|{sentence}", cleaned)
+                self._text_cache.put(f"exp:{w.surface}|{sentence}", cleaned)
+        return result
+
     def analyze_image(self, image) -> SceneAnalysis:
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
@@ -546,6 +621,9 @@ class GeminiFallbackExplainer(Explainer):
 
     def analyze_text(self, sentence: str) -> SceneAnalysis:
         return self._fb.run(lambda b: b.analyze_text(sentence))
+
+    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
+        return self._fb.run(lambda b: b.prefetch_explanations(sentence, words))
 
 
 def _is_quota_error(e: Exception) -> bool:
