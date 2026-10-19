@@ -1,19 +1,27 @@
-"""미연시 화면 단어 풀이 — Phase 1 MVP 진입점.
+"""미연시·게임 화면 일본어 번역 및 단어장 학습 도구 진입점.
 
-핫키 → 화면 영역 드래그 → 캡처 → manga-ocr → fugashi 형태소 → 반투명 오버레이 칩.
+동작 흐름:
+    핫키(Alt+C) → 화면 영역 드래그 캡처
+    → [원샷 모드] 비전 LLM(gemini-3.5-flash-lite 등) 단 1회 호출로
+       (원문 전사 + 한국어 번역 + 단어별 읽기·기본형·품사·문맥뜻) 동시 추출
+    → [폴백 모드] 실패/오프라인 시 manga-ocr + fugashi 활용형 병합 토크나이저 + 오프라인 사전
+    → 반투명 FlowLayout 오버레이에 즉시 표시 (단어장 추가 및 SRS 복습 연동)
 
 핫키 (기본값, .env 로 변경 가능):
     Alt+C  영역 캡처
-    Alt+V  단어장
+    Alt+V  단어장 / SRS 복습
     Alt+X  종료
 """
+
+from __future__ import annotations
 
 import sys
 import threading
 import traceback
 
 # 한국어 Windows 콘솔(cp949) 대비
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QFont
@@ -21,7 +29,7 @@ from PySide6.QtWidgets import QApplication
 from pynput import keyboard
 
 from capture.region_select import select_and_capture
-from config import CAPTURE_HOTKEY, QUIT_HOTKEY, REVIEW_HOTKEY
+from config import CAPTURE_HOTKEY, ONE_SHOT_MODE, QUIT_HOTKEY, REVIEW_HOTKEY
 from dictionary.lookup import Dictionary
 from llm.backend import build_explainer
 from morph.tokenizer import tokenize
@@ -32,7 +40,7 @@ from ui.overlay import Overlay
 
 
 def _selftest() -> int:
-    """frozen exe 검증: 무거운 의존성(torch/manga-ocr/fugashi/jamdict)이 로드되는지."""
+    """frozen exe 검증: 무거운 의존성(torch/manga-ocr/fugashi/jamdict) 및 핵심 모듈 검증."""
     import os
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -40,14 +48,13 @@ def _selftest() -> int:
     import torch  # noqa: F401  (DLL 번들 검증)
     import manga_ocr  # noqa: F401  (폴백 OCR 번들 검증)
     from ocr.vision import build_vision_ocr  # 비전 OCR 번들 검증
-    toks = [m.surface for m in tokenize("日本語")]
+
+    toks = [m.surface for m in tokenize("食べました")]
     d = Dictionary()
     vocab = VocabStore()           # frozen DB 경로 쓰기 검증
     explainer = build_explainer()  # .env 로드 검증
     vision = build_vision_ocr()    # 비전 OCR 구성 검증 (.env 키)
     Overlay(d, explainer, vocab)   # GUI 위젯 생성 검증
-    # vision 'cfg' = 키/SDK 가 구성돼 엔진 생성됨(생성은 네트워크 호출 없음).
-    # 키 유효성·할당량·네트워크는 검증 안 함 — 첫 실제 캡처에서야 드러남.
     print(
         f"SELFTEST OK | torch {torch.__version__} | tokens {toks} | "
         f"dict {d.available()} | vocab {vocab.count()} | llm {'O' if explainer else 'X'} | "
@@ -57,22 +64,52 @@ def _selftest() -> int:
 
 
 class Bridge(QObject):
-    """핫키 리스너 스레드 → GUI 스레드로 안전하게 넘기는 시그널 다리.
-
-    OCR 워커 스레드 → GUI 스레드 결과 전달도 같은 다리로 (result/capture_failed).
-    """
+    """핫키 리스너 스레드 / OCR·LLM 워커 스레드 → GUI 스레드로 안전하게 넘기는 시그널 다리."""
 
     capture = Signal()
     review = Signal()
     quit = Signal()
-    result = Signal(str, object, object)  # (text, morphs, rect) — OCR 워커 → GUI
-    capture_failed = Signal(str)          # 인식 실패/빈결과 — GUI 에서 busy 해제
+    result = Signal(str, object, object, str)  # (text, morphs, rect, translation)
+    capture_failed = Signal(str)               # 인식 실패/빈결과 — GUI 에서 busy 해제
+
+
+def _analyze_capture(image, ocr, explainer, one_shot: bool):
+    """워커 스레드용 분석 파이프라인: (text, morphs, translation) 반환.
+
+    1순위: one_shot=True 이고 explainer 가 있으면 analyze_image(image) 1회 호출로
+          원문 + 번역 + 단어 리스트를 한 번에 가져온다.
+    2순위: 비전 원샷이 실패하거나 텍스트 전용 백엔드면 ocr.ocr(image) 로 원문을 읽은 뒤,
+          one_shot 텍스트 분석(analyze_text) 또는 로컬 fugashi tokenize(text) 로 폴백한다.
+    """
+    if one_shot and explainer is not None:
+        try:
+            scene = explainer.analyze_image(image)
+            if scene and scene.sentence.strip():
+                morphs = scene.morphs if scene.morphs else tokenize(scene.sentence)
+                return scene.sentence, morphs, scene.translation
+        except Exception as e:  # noqa: BLE001
+            print(f"원샷 비전 분석 실패 → OCR 폴백 전환: {e}", file=sys.stderr)
+
+    text = (ocr.ocr(image) or "").strip()
+    if not text:
+        return "", [], ""
+
+    if one_shot and explainer is not None:
+        try:
+            scene = explainer.analyze_text(text)
+            if scene:
+                final_text = scene.sentence.strip() or text
+                morphs = scene.morphs if scene.morphs else tokenize(final_text)
+                return final_text, morphs, scene.translation
+        except Exception as e:  # noqa: BLE001
+            print(f"원샷 텍스트 분석 실패 → 로컬 형태소 분석 폴백: {e}", file=sys.stderr)
+
+    return text, tokenize(text), ""
 
 
 def main() -> int:
     if "--selftest" in sys.argv:
         return _selftest()
-    # DPI 인식은 Qt6 가 자동(Per-Monitor v2)으로 처리 — 수동 설정 시 Qt 와 충돌 경고 발생
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)  # 오버레이 닫아도 앱 유지
     app.setFont(QFont("Yu Gothic UI", 10))
@@ -88,13 +125,18 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         print("사전 로드 실패:", e)
     if dictionary is None:
-        print("사전 없음 → `python tools/setup_jamdict_db.py` 실행 필요 (뜻/한자 생략됨)")
+        print("사전 없음 → `python tools/setup_jamdict_db.py` 실행 필요 (오프라인 뜻/한자 생략됨)")
 
-    # LLM 한국어 설명 (키 없으면 None → 설명 생략)
+    # LLM 백엔드 (Gemini 3.5 Flash-Lite / OpenAI 호환)
     explainer = build_explainer()
     vocab = VocabStore()
 
-    print(f"준비 완료.  사전:{'O' if dictionary else 'X'}  LLM:{'O' if explainer else 'X(.env GEMINI_API_KEY)'}  단어장:{vocab.count()}개")
+    mode_str = "원샷(1회호출)" if (ONE_SHOT_MODE and explainer) else "온디맨드/오프라인"
+    print(
+        f"준비 완료.  사전:{'O' if dictionary else 'X'}  "
+        f"LLM:{'O' if explainer else 'X(.env API_KEY 설정)'}  "
+        f"모드:{mode_str}  단어장:{vocab.count()}개"
+    )
     print(f"  캡처: {CAPTURE_HOTKEY}\n  단어장: {REVIEW_HOTKEY}\n  종료: {QUIT_HOTKEY}")
 
     overlay = Overlay(dictionary, explainer, vocab)
@@ -103,41 +145,43 @@ def main() -> int:
     state = {"busy": False}
 
     def do_capture() -> None:
-        # GUI 스레드: 영역 드래그·캡처(대화형이라 여기서). OCR(네트워크)+형태소는
-        # 워커 스레드로 넘겨 GUI 가 안 멈추게 한다(LLM 호출이 overlay 에서 그러듯).
         if state["busy"]:
             return
         state["busy"] = True
+        # 캡처 시 기존 오버레이가 화면을 가리지 않도록 잠시 숨김
+        was_visible = overlay.isVisible()
+        if was_visible:
+            overlay.hide()
+            QApplication.processEvents()
         try:
             res = select_and_capture()
-        except Exception as e:  # noqa: BLE001 — 캡처 실패가 앱 전체를 죽이지 않게
+        except Exception as e:  # noqa: BLE001
             print(f"캡처 실패: {e}", file=sys.stderr)
             traceback.print_exc()
             state["busy"] = False
             return
-        if res is None:  # 사용자가 ESC/취소
+        if res is None:  # 사용자가 ESC/우클릭 취소
             state["busy"] = False
             return
         image, rect = res
         threading.Thread(target=_ocr_worker, args=(image, rect), daemon=True).start()
 
     def _ocr_worker(image, rect) -> None:
-        # 워커 스레드. 결과는 시그널로 GUI 스레드에 넘긴다(위젯 직접 건드리면 안 됨).
         try:
-            text = ocr.ocr(image)
+            text, morphs, translation = _analyze_capture(
+                image, ocr, explainer, ONE_SHOT_MODE
+            )
             if not text.strip():
-                bridge.capture_failed.emit("")  # 빈 결과 — 조용히 종료
+                bridge.capture_failed.emit("")
                 return
-            morphs = tokenize(text)
-            bridge.result.emit(text, morphs, rect)
+            bridge.result.emit(text, morphs, rect, translation)
         except Exception as e:  # noqa: BLE001
-            traceback.print_exc()  # 예기치 못한 fugashi/SDK 에러는 스택까지 (캡처 경로와 동일)
+            traceback.print_exc()
             bridge.capture_failed.emit(str(e))
 
-    def on_result(text, morphs, rect) -> None:  # GUI 스레드
-        # show_result 가 어떤 이유로든 터져도 busy 는 반드시 풀어 핫키 영구잠금 방지.
+    def on_result(text, morphs, rect, translation) -> None:  # GUI 스레드
         try:
-            overlay.show_result(text, morphs, rect)
+            overlay.show_result(text, morphs, rect, translation=translation)
         finally:
             state["busy"] = False
 
@@ -147,7 +191,7 @@ def main() -> int:
         state["busy"] = False
 
     def open_review() -> None:
-        if state["busy"]:  # 캡처(영역선택) 중에는 리뷰창 열지 않음 — 중첩 루프 충돌 방지
+        if state["busy"]:
             return
         if review_window["w"] is None:
             review_window["w"] = ReviewWindow(vocab)
@@ -157,11 +201,11 @@ def main() -> int:
         w.raise_()
         w.activateWindow()
 
-    bridge.capture.connect(do_capture)  # 스레드 간 → 큐잉되어 GUI 스레드 실행
+    bridge.capture.connect(do_capture)
     bridge.review.connect(open_review)
     bridge.quit.connect(app.quit)
-    bridge.result.connect(on_result)            # OCR 워커 → GUI: 오버레이 표시
-    bridge.capture_failed.connect(on_capture_failed)  # OCR 워커 → GUI: busy 해제
+    bridge.result.connect(on_result)
+    bridge.capture_failed.connect(on_capture_failed)
 
     listener = keyboard.GlobalHotKeys({
         CAPTURE_HOTKEY: bridge.capture.emit,

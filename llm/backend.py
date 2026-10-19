@@ -1,19 +1,43 @@
-"""LLM 백엔드 — 단어/구절 한국어 설명 + 문장 한국어 번역.
+"""LLM 백엔드 — 원샷(One-Shot) 비전/텍스트 분석 + 단어 설명 + 문장 번역.
 
-기본 Gemini 3.1 Flash-Lite. 무료키 실패(429 할당량 소진 등) 시
-유료키로 자동 전환.
-
-환경변수:
-    GEMINI_API_KEY        무료 키
-    GEMINI_API_KEY_PAID   유료 키 (과금 활성, 같은 SDK·다른 키) — 선택
-    GEMINI_MODEL          기본 gemini-3.1-flash-lite
+특징:
+1. 최신 기본 모델: Gemini 3.5 Flash-Lite (`gemini-3.5-flash-lite`),
+   OpenAI 호환 기본 모델: `gpt-5.4-nano` (Groq `qwen/qwen3.8-27b`, DeepSeek, Ollama 지원).
+2. 원샷(One-Shot) 분석 (`analyze_image` / `analyze_text`):
+   단 1회 API 호출로 [일본어 원문 + 한국어 번역 + 문장 내 단어별 읽기·기본형·품사·한국어 뜻]을
+   구조화된 JSON 으로 받아 API 호출 횟수·비용·대기 시간을 대폭 절감.
+3. 이미지 경량화: WebP(Q85) + 최대 해상도 제한(1280px)으로 업로드 속도 향상 및 토큰 절약.
+4. 스마트 키 폴백 (`GeminiKeyFallback`):
+   무료키가 429(RPM 할당량 제한)나 일시 오류를 내면 쿨다운(기본 60초) 동안만 유료키를 쓰고,
+   쿨다운 후 자동으로 무료키로 복귀하여 유료 과금을 최소화 (인증 오류 401/403 은 영구 전환).
 """
 
 from __future__ import annotations
 
+import base64
+import io
+import json
 import os
+import re
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 from abc import ABC, abstractmethod
+from collections import OrderedDict
+from dataclasses import dataclass, field
+
+from config import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_OPENAI_MODEL,
+    FREE_KEY_COOLDOWN_SEC,
+    GEMINI_TIMEOUT_MS,
+    LLM_BACKEND,
+    VISION_MAX_DIM,
+    VISION_WEBP_QUALITY,
+)
+from morph.tokenizer import Morpheme, is_punct_token, to_hiragana
 
 PROMPT = (
     "일본어 단어/구절 '{word}'가 다음 문장에서 어떤 의미인지 한국어로 1~2줄, 군더더기 없이 설명해줘.\n"
@@ -28,6 +52,170 @@ TRANSLATE_PROMPT = (
     "문장: {sentence}"
 )
 
+ONE_SHOT_VISION_PROMPT = (
+    "이미지에 보이는 일본어 텍스트를 전사하고 한국어로 번역한 뒤, 학습용 어절/단어 단위로 분석해 JSON으로만 답해줘.\n"
+    "규칙:\n"
+    "1. sentence: 이미지의 일본어 원문 그대로 전사 (한 문장이 여러 줄로 접혀 있으면 한 줄로 잇고, 서로 다른 대사·말풍선만 \\n 으로 구분. 후리가나는 제외).\n"
+    "2. translation: 문맥에 맞는 자연스러운 한국어 번역 (강조 기호 없이).\n"
+    "3. words: 문장을 구성하는 주요 단어·구절 배열 (구두점 제외, 동사·형용사 활용형은 어미까지 한 덩어리로 묶음. 예: 食べちゃった -> s:'食べちゃった', l:'食べる', r:'たべちゃった', p:'動詞', m:'먹어버렸다 (완료·아쉬움)').\n"
+    "   - s: 문장 내 표면형\n"
+    "   - l: 사전 기본형(표제어)\n"
+    "   - r: 히라가나 읽기\n"
+    "   - p: 품사(名詞, 動詞, 形容詞, 副詞, 助詞, 表現 등)\n"
+    "   - m: 이 문맥에서의 한국어 뜻과 활용/뉘앙스 1줄 설명 (한자어면 한국 한자음 포함)\n"
+    "일본어 텍스트가 전혀 없으면 sentence, translation을 빈 문자열로, words를 빈 배열로 반환해.\n"
+    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"...","m":"..."}]}'
+)
+
+ONE_SHOT_TEXT_PROMPT = (
+    "다음 일본어 문장을 자연스러운 한국어로 번역하고, 학습용 어절/단어 단위로 분석해 JSON으로만 답해줘.\n"
+    "규칙:\n"
+    "1. translation: 문맥에 맞는 자연스러운 한국어 번역 (강조 기호 없이).\n"
+    "2. words: 문장을 구성하는 주요 단어·구절 배열 (구두점 제외, 동사·형용사 활용형은 어미까지 한 덩어리로 묶음).\n"
+    "   - s: 문장 내 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻·설명(한자음 포함)\n"
+    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"...","m":"..."}]}\n'
+    "문장: {sentence}"
+)
+
+
+@dataclass
+class SceneAnalysis:
+    """원샷 분석 결과: 원문 + 한국어 번역 + 형태소/단어 리스트."""
+
+    sentence: str = ""
+    translation: str = ""
+    morphs: list[Morpheme] = field(default_factory=list)
+
+
+class _LRUCache:
+    """스레드 안전 경량 LRU 캐시."""
+
+    def __init__(self, maxsize: int = 256):
+        self._maxsize = maxsize
+        self._lock = threading.Lock()
+        self._data: OrderedDict[str, object] = OrderedDict()
+
+    def get(self, key: str):
+        with self._lock:
+            if key not in self._data:
+                return None
+            self._data.move_to_end(key)
+            return self._data[key]
+
+    def put(self, key: str, value: object) -> None:
+        with self._lock:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            while len(self._data) > self._maxsize:
+                self._data.popitem(last=False)
+
+
+def encode_image_for_vision(
+    image,
+    max_dim: int = VISION_MAX_DIM,
+    webp_quality: int = VISION_WEBP_QUALITY,
+) -> tuple[bytes, str]:
+    """이미지를 비전 API 전송용으로 최적화(긴 변 제한 + WebP 인코딩, 실패 시 PNG)."""
+    from PIL import Image as PILImage
+
+    if isinstance(image, str):
+        image = PILImage.open(image)
+    img = image.convert("RGB")
+    w, h = img.size
+    if max_dim > 0 and max(w, h) > max_dim:
+        scale = max_dim / float(max(w, h))
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        resample = getattr(PILImage, "Resampling", PILImage).LANCZOS
+        img = img.resize((new_w, new_h), resample)
+
+    buf = io.BytesIO()
+    try:
+        img.save(buf, format="WEBP", quality=webp_quality)
+        return buf.getvalue(), "image/webp"
+    except Exception:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue(), "image/png"
+
+
+_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_json_dict(raw: str) -> dict | None:
+    """LLM 응답 문자열에서 JSON 객체를 방어적으로 추출."""
+    if not raw:
+        return None
+    text = raw.strip()
+    m = _FENCE_RE.search(text)
+    if m:
+        text = m.group(1).strip()
+
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(text[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return None
+
+
+def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
+    """원샷 JSON 문자열을 SceneAnalysis 로 파싱. 깨진 응답이어도 안전하게 복구."""
+    data = _extract_json_dict(raw)
+    if data is None:
+        cleaned = (raw or "").strip()
+        if fallback_sentence:
+            return SceneAnalysis(sentence=fallback_sentence, translation=cleaned, morphs=[])
+        return SceneAnalysis(sentence=cleaned, translation="", morphs=[])
+
+    raw_sentence = str(data.get("sentence") or fallback_sentence or "").replace("\\n", "\n").strip()
+    lines = [ln.strip() for ln in raw_sentence.splitlines() if ln.strip()]
+    sentence = "\n".join(lines)
+    translation = str(data.get("translation") or "").replace("\\n", "\n").strip()
+
+    words_raw = data.get("words")
+    morphs: list[Morpheme] = []
+    if isinstance(words_raw, list):
+        for item in words_raw:
+            if not isinstance(item, dict):
+                continue
+            surface = str(item.get("s") or item.get("surface") or "").strip()
+            if not surface:
+                continue
+            lemma = str(item.get("l") or item.get("lemma") or surface).strip()
+            if not lemma or lemma == "*":
+                lemma = surface
+            reading_raw = str(item.get("r") or item.get("reading") or surface).strip()
+            reading = to_hiragana(reading_raw) if reading_raw and reading_raw != "*" else surface
+            pos = str(item.get("p") or item.get("pos") or "").strip()
+            if pos == "*":
+                pos = ""
+            meaning = str(item.get("m") or item.get("meaning") or item.get("explanation") or "").strip()
+            punct = is_punct_token(surface, pos)
+            morphs.append(
+                Morpheme(
+                    surface=surface,
+                    lemma=lemma,
+                    reading=reading,
+                    pos=pos,
+                    meaning=meaning,
+                    is_punct=punct,
+                )
+            )
+
+    return SceneAnalysis(sentence=sentence, translation=translation, morphs=morphs)
+
 
 class Explainer(ABC):
     @abstractmethod
@@ -36,63 +224,297 @@ class Explainer(ABC):
     @abstractmethod
     def translate(self, sentence: str) -> str: ...
 
+    def analyze_image(self, image) -> SceneAnalysis:
+        """캡처 이미지 → 원문 + 한국어 번역 + 단어 분석 (원샷). 미지원 백엔드는 NotImplementedError."""
+        raise NotImplementedError
+
+    def analyze_text(self, sentence: str) -> SceneAnalysis:
+        """일본어 문장 텍스트 → 한국어 번역 + 단어 분석 (원샷)."""
+        raise NotImplementedError
+
 
 class GeminiExplainer(Explainer):
-    def __init__(self, api_key: str, model: str | None = None):
+    def __init__(
+        self,
+        api_key: str,
+        model: str | None = None,
+        vision_model: str | None = None,
+        timeout_ms: int = GEMINI_TIMEOUT_MS,
+    ):
         from google import genai
+        from google.genai import types
 
-        self._client = genai.Client(api_key=api_key)
-        self._model = model or os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+        self._client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=timeout_ms),
+        )
+        self._model = (
+            model
+            or os.environ.get("GEMINI_MODEL", "").strip()
+            or DEFAULT_GEMINI_MODEL
+        )
+        self._vision_model = (
+            vision_model
+            or os.environ.get("GEMINI_VISION_MODEL", "").strip()
+            or self._model
+        )
+        self._text_cache = _LRUCache(256)
 
-    def _gen(self, contents: str) -> str:
-        r = self._client.models.generate_content(model=self._model, contents=contents)
+    def _gen(self, contents, model: str | None = None, json_mode: bool = False) -> str:
+        from google.genai import types
+
+        target_model = model or self._model
+        if json_mode:
+            try:
+                cfg = types.GenerateContentConfig(response_mime_type="application/json")
+                r = self._client.models.generate_content(
+                    model=target_model, contents=contents, config=cfg
+                )
+                return (r.text or "").strip()
+            except Exception as e:
+                if _is_quota_error(e) or _is_auth_error(e):
+                    raise
+        r = self._client.models.generate_content(model=target_model, contents=contents)
         return (r.text or "").strip()
 
     def explain(self, word: str, sentence: str) -> str:
-        return self._gen(PROMPT.format(word=word, sentence=sentence))
+        cache_key = f"exp:{word}|{sentence}"
+        cached = self._text_cache.get(cache_key)
+        if isinstance(cached, str) and cached:
+            return cached
+        res = self._gen(PROMPT.format(word=word, sentence=sentence))
+        if res:
+            self._text_cache.put(cache_key, res)
+        return res
 
     def translate(self, sentence: str) -> str:
-        return self._gen(TRANSLATE_PROMPT.format(sentence=sentence))
+        cache_key = f"tr:{sentence}"
+        cached = self._text_cache.get(cache_key)
+        if isinstance(cached, str) and cached:
+            return cached
+        res = self._gen(TRANSLATE_PROMPT.format(sentence=sentence))
+        if res:
+            self._text_cache.put(cache_key, res)
+        return res
+
+    def analyze_image(self, image) -> SceneAnalysis:
+        from google.genai import types
+
+        img_bytes, mime_type = encode_image_for_vision(image)
+        part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
+        raw = self._gen([part, ONE_SHOT_VISION_PROMPT], model=self._vision_model, json_mode=True)
+        scene = parse_scene_json(raw)
+        self._warm_cache(scene)
+        return scene
+
+    def analyze_text(self, sentence: str) -> SceneAnalysis:
+        sentence = (sentence or "").strip()
+        if not sentence:
+            return SceneAnalysis()
+        cache_key = f"scene:{sentence}"
+        cached = self._text_cache.get(cache_key)
+        if isinstance(cached, SceneAnalysis):
+            return cached
+        raw = self._gen(
+            ONE_SHOT_TEXT_PROMPT.format(sentence=sentence),
+            model=self._model,
+            json_mode=True,
+        )
+        scene = parse_scene_json(raw, fallback_sentence=sentence)
+        if scene.translation or scene.morphs:
+            self._text_cache.put(cache_key, scene)
+            self._warm_cache(scene)
+        return scene
+
+    def _warm_cache(self, scene: SceneAnalysis) -> None:
+        if not scene.sentence:
+            return
+        if scene.translation:
+            self._text_cache.put(f"tr:{scene.sentence}", scene.translation)
+        for m in scene.morphs:
+            if m.meaning:
+                self._text_cache.put(f"exp:{m.lemma}|{scene.sentence}", m.meaning)
+                self._text_cache.put(f"exp:{m.surface}|{scene.sentence}", m.meaning)
+
+
+class OpenAICompatExplainer(Explainer):
+    """OpenAI 호환 API 백엔드 (gpt-5.4-nano, Groq qwen/qwen3.8-27b, DeepSeek, Ollama 등)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str | None = None,
+        model: str | None = None,
+        timeout_sec: float | None = None,
+    ):
+        self._api_key = api_key.strip()
+        self._base_url = (
+            base_url
+            or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        ).strip().rstrip("/")
+        self._model = (
+            model
+            or os.environ.get("OPENAI_MODEL", "").strip()
+            or DEFAULT_OPENAI_MODEL
+        )
+        self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
+        self._text_cache = _LRUCache(256)
+
+    def _chat(self, messages: list[dict], json_mode: bool = False) -> str:
+        url = f"{self._base_url}/chat/completions"
+        payload: dict = {
+            "model": self._model,
+            "messages": messages,
+            "temperature": 0.2,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self._api_key}",
+            "User-Agent": "screen-translater/2.0",
+        }
+
+        def _send(body_dict: dict) -> str:
+            data = json.dumps(body_dict).encode("utf-8")
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                resp_obj = json.loads(resp.read().decode("utf-8"))
+            choices = resp_obj.get("choices") or []
+            if not choices:
+                return ""
+            msg = choices[0].get("message") or {}
+            return (msg.get("content") or "").strip()
+
+        try:
+            return _send(payload)
+        except urllib.error.HTTPError as e:
+            if json_mode and e.code == 400:
+                payload.pop("response_format", None)
+                return _send(payload)
+            raise
+
+    def explain(self, word: str, sentence: str) -> str:
+        cache_key = f"exp:{word}|{sentence}"
+        cached = self._text_cache.get(cache_key)
+        if isinstance(cached, str) and cached:
+            return cached
+        res = self._chat([{"role": "user", "content": PROMPT.format(word=word, sentence=sentence)}])
+        if res:
+            self._text_cache.put(cache_key, res)
+        return res
+
+    def translate(self, sentence: str) -> str:
+        cache_key = f"tr:{sentence}"
+        cached = self._text_cache.get(cache_key)
+        if isinstance(cached, str) and cached:
+            return cached
+        res = self._chat([{"role": "user", "content": TRANSLATE_PROMPT.format(sentence=sentence)}])
+        if res:
+            self._text_cache.put(cache_key, res)
+        return res
+
+    def analyze_image(self, image) -> SceneAnalysis:
+        img_bytes, mime_type = encode_image_for_vision(image)
+        b64 = base64.b64encode(img_bytes).decode("ascii")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": ONE_SHOT_VISION_PROMPT},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime_type};base64,{b64}"},
+                    },
+                ],
+            }
+        ]
+        raw = self._chat(messages, json_mode=True)
+        scene = parse_scene_json(raw)
+        self._warm_cache(scene)
+        return scene
+
+    def analyze_text(self, sentence: str) -> SceneAnalysis:
+        sentence = (sentence or "").strip()
+        if not sentence:
+            return SceneAnalysis()
+        cache_key = f"scene:{sentence}"
+        cached = self._text_cache.get(cache_key)
+        if isinstance(cached, SceneAnalysis):
+            return cached
+        raw = self._chat(
+            [{"role": "user", "content": ONE_SHOT_TEXT_PROMPT.format(sentence=sentence)}],
+            json_mode=True,
+        )
+        scene = parse_scene_json(raw, fallback_sentence=sentence)
+        if scene.translation or scene.morphs:
+            self._text_cache.put(cache_key, scene)
+            self._warm_cache(scene)
+        return scene
+
+    def _warm_cache(self, scene: SceneAnalysis) -> None:
+        if not scene.sentence:
+            return
+        if scene.translation:
+            self._text_cache.put(f"tr:{scene.sentence}", scene.translation)
+        for m in scene.morphs:
+            if m.meaning:
+                self._text_cache.put(f"exp:{m.lemma}|{scene.sentence}", m.meaning)
+                self._text_cache.put(f"exp:{m.surface}|{scene.sentence}", m.meaning)
 
 
 class GeminiKeyFallback:
-    """무료키 백엔드로 시도, 실패하면 유료키 백엔드로 영구 전환 후 재시도.
+    """무료키 백엔드로 시도, 실패 시 쿨다운 동안 유료키로 전환 후 무료키 자동 복귀."""
 
-    무료키가 어떤 에러든(429 할당량 소진, 오타·권한 오류, 일시 장애) 유료키로
-    넘어간다 — 유료키가 더 신뢰할 수 있는 키라서. 한 번 전환하면 그 세션 내내
-    유료키만 쓴다(매 호출 무료키 먼저 때려 429 받는 낭비 방지).
-
-    free/paid 는 같은 동작을 하는 두 백엔드(설명기든 OCR이든). run() 에
-    '백엔드 하나를 받아 호출하는 람다'를 넘기면 적절한 키로 실행한다 —
-    그래서 설명·번역·비전OCR 이 이 검증된 폴백 로직 하나를 공유한다.
-    """
-
-    def __init__(self, free, paid):
+    def __init__(self, free, paid, cooldown_sec: float = FREE_KEY_COOLDOWN_SEC):
         self._free = free
         self._paid = paid
-        self._active = free
+        self._cooldown_sec = max(0.0, float(cooldown_sec))
+        self._free_blocked_until = 0.0
+        self._free_permanently_dead = False
+
+    @property
+    def _active(self):
+        if self._free_permanently_dead:
+            return self._paid
+        if time.monotonic() < self._free_blocked_until:
+            return self._paid
+        return self._free
 
     def run(self, fn):
-        """active 백엔드로 fn 실행, 무료키면 실패 시 유료키로 전환 후 재시도."""
-        # 시작 시점 백엔드를 스냅샷 — 동시 호출이 그새 _active 를 유료로 바꿔도
-        # "내 호출은 무료로 시작했으니 유료 재시도해야 함" 판단이 흔들리지 않게.
-        started = self._active
+        use_paid = self._free_permanently_dead or (
+            time.monotonic() < self._free_blocked_until
+        )
+        if use_paid:
+            return fn(self._paid)
+
         try:
-            return fn(started)
+            return fn(self._free)
         except Exception as e:
-            if started is self._paid:
-                raise  # 이미 유료키로 시작했는데도 실패 → 더 넘어갈 곳 없음
-            reason = "할당량 소진(429)" if _is_quota_error(e) else f"에러: {e}"
-            print(f"무료키 실패({reason}) → 유료키로 전환", file=sys.stderr)
-            self._active = self._paid
+            if _is_auth_error(e):
+                self._free_permanently_dead = True
+                print(f"무료키 인증 오류({e}) → 유료키로 영구 전환", file=sys.stderr)
+            else:
+                reason = "할당량 제한(429)" if _is_quota_error(e) else f"에러: {e}"
+                self._free_blocked_until = time.monotonic() + self._cooldown_sec
+                print(
+                    f"무료키 실패({reason}) → {int(self._cooldown_sec)}초간 유료키로 전환",
+                    file=sys.stderr,
+                )
             return fn(self._paid)
 
 
 class GeminiFallbackExplainer(Explainer):
-    """무료→유료 키 폴백을 적용한 설명기. 폴백 로직은 GeminiKeyFallback 재사용."""
+    """무료→유료 키 쿨다운 폴백을 적용한 설명기/분석기."""
 
-    def __init__(self, free: GeminiExplainer, paid: GeminiExplainer):
-        self._fb = GeminiKeyFallback(free, paid)
+    def __init__(
+        self,
+        free: Explainer,
+        paid: Explainer,
+        cooldown_sec: float = FREE_KEY_COOLDOWN_SEC,
+    ):
+        self._fb = GeminiKeyFallback(free, paid, cooldown_sec=cooldown_sec)
 
     def explain(self, word: str, sentence: str) -> str:
         return self._fb.run(lambda b: b.explain(word, sentence))
@@ -100,28 +522,61 @@ class GeminiFallbackExplainer(Explainer):
     def translate(self, sentence: str) -> str:
         return self._fb.run(lambda b: b.translate(sentence))
 
+    def analyze_image(self, image) -> SceneAnalysis:
+        return self._fb.run(lambda b: b.analyze_image(image))
+
+    def analyze_text(self, sentence: str) -> SceneAnalysis:
+        return self._fb.run(lambda b: b.analyze_text(sentence))
+
 
 def _is_quota_error(e: Exception) -> bool:
-    return getattr(e, "code", None) == 429 or "RESOURCE_EXHAUSTED" in str(e)
+    code = getattr(e, "code", None)
+    msg = str(e).upper()
+    return code == 429 or "429" in msg or "RESOURCE_EXHAUSTED" in msg or "RATE_LIMIT" in msg
+
+
+def _is_auth_error(e: Exception) -> bool:
+    code = getattr(e, "code", None)
+    msg = str(e).upper()
+    return code in (401, 403) or "API_KEY_INVALID" in msg or "PERMISSION_DENIED" in msg
 
 
 def build_explainer() -> Explainer | None:
-    """환경변수의 Gemini 키로 explainer 구성. 키 하나도 없으면 None.
+    """환경변수의 키로 Explainer 구성 (Gemini 우선 또는 LLM_BACKEND 설정에 따름)."""
 
-    무료·유료 키 둘 다 있으면 무료키 실패 시 유료로 전환하는
-    GeminiFallbackExplainer, 하나만 있으면 그 단독 explainer.
-    각 키 초기화를 try 로 감싸 SDK 미설치/초기화 실패해도 startup 이 안 죽음.
-    """
-    def _make(key):
-        if not key:
+    def _make_gemini(key: str | None) -> GeminiExplainer | None:
+        if not key or not key.strip():
             return None
         try:
-            return GeminiExplainer(key)
+            return GeminiExplainer(key.strip())
         except Exception as e:
             print(f"Gemini 초기화 실패: {e}", file=sys.stderr)
             return None
-    free = _make(os.environ.get("GEMINI_API_KEY"))
-    paid = _make(os.environ.get("GEMINI_API_KEY_PAID"))
-    if free and paid:
-        return GeminiFallbackExplainer(free, paid)
-    return free or paid
+
+    def _make_openai(key: str | None) -> OpenAICompatExplainer | None:
+        if not key or not key.strip():
+            return None
+        try:
+            return OpenAICompatExplainer(key.strip())
+        except Exception as e:
+            print(f"OpenAI 호환 백엔드 초기화 실패: {e}", file=sys.stderr)
+            return None
+
+    backend_pref = os.environ.get("LLM_BACKEND", LLM_BACKEND).strip().lower()
+    gemini_free = _make_gemini(os.environ.get("GEMINI_API_KEY"))
+    gemini_paid = _make_gemini(os.environ.get("GEMINI_API_KEY_PAID"))
+    gemini_exp: Explainer | None = (
+        GeminiFallbackExplainer(gemini_free, gemini_paid)
+        if (gemini_free and gemini_paid)
+        else (gemini_free or gemini_paid)
+    )
+    openai_exp = _make_openai(os.environ.get("OPENAI_API_KEY"))
+
+    if backend_pref == "openai":
+        return openai_exp or gemini_exp
+    if backend_pref == "gemini":
+        return gemini_exp or openai_exp
+
+    if gemini_exp and openai_exp:
+        return GeminiFallbackExplainer(gemini_exp, openai_exp)
+    return gemini_exp or openai_exp

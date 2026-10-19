@@ -1,26 +1,26 @@
 # screen-translater
 
-일본어 미연시(비주얼노벨)를 할 때 **화면에 뜬 글자를 인식 → 의미 단위(형태소)로 쪼개 → 각 성분의 읽기·뜻·풀이**를 보여주는 개인용 Windows 도구.
+일본어 미연시(비주얼노벨)·만화·게임을 할 때 **화면에 뜬 일본어를 인식 → 한국어 번역 + 의미 단위(단어·구절) 분해 → 각 성분의 읽기·뜻·한자 풀이**를 즉시 보여주고, 모르는 단어는 단어장에 등록해 **간격반복(SRS)**으로 복습하는 Windows 도구.
 
-키보드로 못 치는 어려운 한자도 화면째 인식해 바로 찾는다.
-
-## 동작
+## 핵심 특징 & 동작 흐름
 ```
-핫키 → 화면 영역 드래그 → OCR → 형태소 분해 → 각 형태소 [읽기·기본형·품사·한국어 뜻]
-   → 어려운 단어 클릭 → 한국어 문맥 설명(LLM)
-   → 한자어 클릭 → 글자별 뜻·음(한국어 음 포함)
+Alt+C (영역 드래그)
+  └─> [원샷 비전 LLM 1회 호출] (또는 오프라인 manga-ocr + fugashi 폴백)
+        ├─ 상단: 일본어 원문 + 자연스러운 한국어 번역 (즉시 표시)
+        ├─ 중단: 자동 줄바꿈(FlowLayout) 단어·구절 칩 (단어장 등록 단어는 ★ 표시)
+        └─ 하단: 단어 클릭 시 대기시간 0초로 [문맥 뜻 + 한자 음/훈/한국어음/뜻] 표시
+              └─> '＋ 단어장 추가' (또는 S/Enter) → SQLite 단어장 저장 & SM-2 간격반복 복습
 ```
 
 ## 기술 스택
 | 레이어 | 선택 |
 |---|---|
-| OCR | **Gemini 비전 주력** (여러 줄·세로쓰기·여러 말풍선까지 모든 문장 인식) → 키 없음/오프라인/실패 시 [manga-ocr](https://github.com/kha-white/manga-ocr) 폴백 |
-| 형태소 분석 | fugashi + unidic-lite |
-| 사전 | JMdict + KANJIDIC2 → SQLite |
-| 화면 캡처 | DXcam (폴백 mss) |
+| 원샷 비전 분석 / LLM | **Gemini 3.5 Flash-Lite (`gemini-3.5-flash-lite`)** 주력 (무료키 429 시 유료키 쿨다운 폴백) + **OpenAI 호환 API** (`gpt-5.4-nano`, Groq `qwen/qwen3.8-27b`, DeepSeek, Ollama) 지원 |
+| 오프라인 폴백 OCR | [manga-ocr](https://github.com/kha-white/manga-ocr) (키 없음/오프라인/실패 시 지연 로드) |
+| 오프라인 형태소 분석 | fugashi + unidic-lite (용언+조동사 활용형 자동 병합 토크나이저) |
+| 오프라인 사전 | JMdict + KANJIDIC2 → SQLite (단어 뜻 + 한자 음·훈·한국어음·뜻) |
+| 화면 캡처 / GUI | PySide6 (Spotlight 영역 선택 + 반투명 반응형 오버레이) |
 | 전역 핫키 | pynput |
-| GUI | PySide6 (반투명 오버레이) |
-| LLM(문맥 설명) | Gemini 3.1 Flash-Lite (무료키 실패 시 유료키로 전환) |
 
 ## 요구사항
 - **Windows 10/11**
@@ -35,8 +35,8 @@ pip install -r requirements.txt
 # 사전 DB(JMdict+KANJIDIC2 ~325MB) 1회 설치 (jamdict-data 가 Windows 빌드 실패해서 별도 스크립트)
 python tools\setup_jamdict_db.py
 
-# LLM 한국어 설명 쓰려면 키 설정
-copy .env.example .env   # 그리고 .env 의 GEMINI_API_KEY 채우기
+# LLM 설정 (.env 생성 후 GEMINI_API_KEY 또는 OPENAI_API_KEY 입력)
+copy .env.example .env
 
 # 실행
 python main.py
@@ -45,23 +45,29 @@ python main.py
 ## 환경변수 (`.env`)
 | 변수 | 설명 |
 |---|---|
-| `GEMINI_API_KEY` | Google AI Studio 무료 키 (OCR=비전 주력 + LLM 설명. 없으면 OCR 은 manga-ocr 로, 설명은 생략) |
-| `GEMINI_API_KEY_PAID` | (선택) 무료키 실패 시 자동 전환할 유료 키 |
-| `GEMINI_MODEL` | (선택) 기본 `gemini-3.1-flash-lite` (설명·번역·비전OCR 공용) |
-| `GEMINI_VISION_MODEL` | (선택) 비전 OCR 만 다른 모델로 |
+| `GEMINI_API_KEY` | Google AI Studio 무료 키 (원샷 비전 OCR+번역+단어풀이 주력) |
+| `GEMINI_API_KEY_PAID` | (선택) 무료키 429 할당량 초과 시 쿨다운(`FREE_KEY_COOLDOWN_SEC`, 기본 60초) 동안 전환할 유료 키 |
+| `GEMINI_MODEL` | (선택) 기본 `gemini-3.5-flash-lite` (`gemini-3.8-flash`, `gemini-3.1-flash-lite` 등 지정 가능) |
+| `GEMINI_VISION_MODEL` | (선택) 비전 분석만 다른 모델로 지정할 때 사용 |
+| `LLM_BACKEND` | (선택) `auto`(기본), `gemini`, `openai` |
+| `OPENAI_API_KEY` | (선택) OpenAI / Groq / DeepSeek / OpenRouter API 키 |
+| `OPENAI_BASE_URL` | (선택) 기본 `https://api.openai.com/v1` (Groq, DeepSeek, Ollama URL 지정 가능) |
+| `OPENAI_MODEL` | (선택) 기본 `gpt-5.4-nano` (Groq: `qwen/qwen3.8-27b`, DeepSeek: `deepseek-chat` 등) |
+| `ONE_SHOT_MODE` | (선택) 기본 `true` (캡처 1회 호출로 번역+단어풀이 동시 수신) |
 
 > ⚠️ Gemini 무료 티어는 입력이 학습에 쓰일 수 있음. 개인정보 입력 금지(미연시 대사는 저위험).
 
-## 사용
-1. `python main.py` → 콘솔에 "준비 완료" (사전:O LLM:O/X)
-2. **Alt+C** → 글자 영역 드래그 (Ctrl 미사용 — 미연시 스킵과 안 겹침)
-3. 형태소 칩(읽기+표면형)에 마우스 올리면 기본형·품사 툴팁
-4. 칩 **클릭** → 한자 글자별(음/훈·한국어 음) + **LLM 한국어 설명** 표시
-5. 원하는 단어만 **＋ 단어장 추가** 버튼으로 직접 저장 (클릭만으론 저장 안 됨)
-6. **Alt+V** → 단어장 창: 검색 · ★ · 삭제 · **CSV 내보내기**(Excel/Anki 호환)
-7. **Esc** 오버레이/창 닫기, **Alt+X** 종료
-
-> 핫키는 `.env` 에서 변경 가능 (`CAPTURE_HOTKEY` / `REVIEW_HOTKEY` / `QUIT_HOTKEY`).
+## 사용법 및 단축키
+1. `python main.py` → 콘솔에 "준비 완료"
+2. **Alt+C** → 글자 영역 드래그 (선택 영역이 밝게 하이라이트됨, Esc 취소)
+3. 캡처 즉시 **원문 + 한국어 번역 + 줄바꿈 단어 칩**이 오버레이에 표시됨
+4. 단어 칩 **클릭** (또는 숫자키 **1~9**) → **한자 글자별(한국어 음·음독·훈독·뜻)** + **한국어 문맥 설명** 즉시 표시
+5. **＋ 단어장 추가** 버튼 클릭 (또는 **S** / **Enter** 키) → 단어장에 저장 (이미 저장된 단어는 칩에 ★ 표시)
+6. **Alt+V** → 단어장 창:
+   - 검색 · `★ 중요 단어만` 필터 · 삭제 · **CSV 내보내기**(Excel/Anki 호환)
+   - 표의 **읽기 / 한국어 설명 / 예문 셀 더블클릭**으로 직접 내용 편집 가능
+   - **복습 시작**: SM-2 간격반복 플래시카드 (채점 버튼에 다음 복습 간격 표시, '몰랐음' 선택 시 당일 세션 재복습)
+7. **Esc** 오버레이/창 닫기, **Alt+X** 프로그램 종료
 
 ## 배포 (.exe 빌드)
 Python 설치 없이 실행할 .exe 만들기:
@@ -70,12 +76,8 @@ pip install pyinstaller
 pyinstaller build.spec --noconfirm
 # 결과: dist\screen-translater\screen-translater.exe
 ```
-- onedir 빌드(폴더 통째 배포). torch 포함이라 폴더 수백 MB.
-- **모델/사전은 미포함**: manga-ocr 모델(~400MB, 폴백용)은 폴백이 처음 작동할 때 `~/.cache/huggingface` 로(비전 키 있으면 평소엔 안 받음), 사전은 `python tools\setup_jamdict_db.py` 로 `~/.jamdict` 에 받아야 함.
-- `.env`(API 키)는 exe 폴더에 같이 두면 됨.
 - 빌드 검증: `screen-translater.exe --selftest` → `SELFTEST OK` 출력.
 
 ## 라이선스 / 출처
 - 코드: **MIT** (see [LICENSE](LICENSE))
 - 사전 데이터 **JMdict / KANJIDIC2**: © [Electronic Dictionary Research and Development Group (EDRDG)](https://www.edrdg.org/), **CC BY-SA 4.0**. 빌드 스크립트로 받아 쓰며 레포에 데이터 동봉하지 않음.
-- 상용 게임 스크린샷·텍스트는 저작권 → 레포에 포함하지 않음.

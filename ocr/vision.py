@@ -1,24 +1,29 @@
-"""Gemini 비전 OCR — 캡처 이미지를 그대로 멀티모달 모델에 보내 모든 문장 전사.
+"""비전 OCR — 캡처 이미지를 멀티모달 모델(Gemini 3.5 Flash-Lite / OpenAI 호환)에 보내 모든 문장 전사.
 
-manga-ocr 은 단일 텍스트 블록만 정확히 읽어 여러 줄/말풍선을 뭉갠다. 비전 모델은
-레이아웃·읽는 순서·세로쓰기·후리가나를 스스로 처리하므로 '거의 모든 이미지에서
-모든 문장' 인식에 강하다. 키가 있을 때 주력으로 쓰고, 실패 시 manga-ocr 로 폴백
-(ocr.fallback.OcrWithFallback).
-
-무료→유료 키 폴백은 llm.backend.GeminiKeyFallback 재사용 — 설명/번역과 같은
-검증된 로직.
+원샷 모드(ONE_SHOT_MODE=true)에서는 llm.backend.Explainer.analyze_image() 가
+OCR + 번역 + 단어 분해를 단 1회 호출로 수행하며,
+단독 OCR(ocr.ocr(image))이 호출될 때는 이 모듈이 최적화된 WebP 이미지를 전송해
+원문 텍스트만 빠르게 전사한다.
 """
 
 from __future__ import annotations
 
-import io
+import base64
+import json
 import os
 import sys
+import urllib.request
+
+from config import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_OPENAI_MODEL,
+    GEMINI_TIMEOUT_MS,
+    LLM_BACKEND,
+)
+from llm.backend import GeminiKeyFallback, encode_image_for_vision
 
 from .base import OcrEngine
 
-# 전사 전용 프롬프트. 번역·설명·말풍선 기호를 덧붙이지 않고 '원문 글자'만 받는다
-# (하류 형태소 분석 fugashi 가 깨끗한 일본어 원문을 받아야 토큰화가 정확).
 OCR_PROMPT = (
     "이미지에 보이는 일본어 텍스트를 한 글자도 빠짐없이 그대로 전사(transcribe)해줘.\n"
     "규칙:\n"
@@ -38,45 +43,91 @@ class GeminiVisionOcr(OcrEngine):
         from google import genai
         from google.genai import types
 
-        # 타임아웃(ms) — 없으면 30초. 네트워크가 멎어도 무한 대기 안 하도록
-        # (GUI 워커 스레드라도 죽은 소켓에 영원히 매달리면 폴백조차 못 감).
-        timeout_ms = int(os.environ.get("GEMINI_VISION_TIMEOUT_MS", "30000"))
+        timeout_ms = int(os.environ.get("GEMINI_VISION_TIMEOUT_MS", str(GEMINI_TIMEOUT_MS)))
         self._client = genai.Client(
             api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms)
         )
-        # 비전 전용 모델 따로 지정 가능, 없으면 설명용과 같은 모델.
         self._model = (
             model
-            or os.environ.get("GEMINI_VISION_MODEL")
-            or os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+            or os.environ.get("GEMINI_VISION_MODEL", "").strip()
+            or os.environ.get("GEMINI_MODEL", "").strip()
+            or DEFAULT_GEMINI_MODEL
         )
 
     def ocr(self, image) -> str:
         from google.genai import types
-        from PIL import Image as PILImage
 
-        if isinstance(image, str):
-            image = PILImage.open(image)
-        buf = io.BytesIO()
-        image.convert("RGB").save(buf, format="PNG")  # 무손실 PNG 로 전송 (글자 보존)
-        part = types.Part.from_bytes(data=buf.getvalue(), mime_type="image/png")
+        img_bytes, mime_type = encode_image_for_vision(image)
+        part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
         r = self._client.models.generate_content(
             model=self._model, contents=[part, OCR_PROMPT]
         )
-        # 프롬프트가 '한 문장=한 줄, 다른 말풍선만 줄바꿈'으로 내보내므로 줄바꿈을
-        # 문장 경계로 보존한다. 빈 줄·앞뒤 공백만 정리. fugashi 는 \n 을 깔끔히
-        # 경계로 처리(노드 안 만듦)하므로, 서로 다른 말풍선이 한 토큰으로 들러붙는
-        # 오인식을 막는다(예: 'だ'+'さあ行こう' → 'ださあ' 같은 가짜 토큰 방지).
         lines = [ln.strip() for ln in (r.text or "").splitlines() if ln.strip()]
         return "\n".join(lines)
 
 
+class OpenAIVisionOcr(OcrEngine):
+    """OpenAI 호환 멀티모달 API(gpt-5.4-nano, Groq qwen/qwen3.8-27b 등)를 이용한 비전 OCR."""
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str | None = None,
+        model: str | None = None,
+        timeout_sec: float | None = None,
+    ):
+        self._api_key = api_key.strip()
+        self._base_url = (
+            base_url
+            or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        ).strip().rstrip("/")
+        self._model = (
+            model
+            or os.environ.get("OPENAI_MODEL", "").strip()
+            or DEFAULT_OPENAI_MODEL
+        )
+        self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
+
+    def ocr(self, image) -> str:
+        img_bytes, mime_type = encode_image_for_vision(image)
+        b64 = base64.b64encode(img_bytes).decode("ascii")
+        url = f"{self._base_url}/chat/completions"
+        payload = {
+            "model": self._model,
+            "temperature": 0.0,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": OCR_PROMPT},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime_type};base64,{b64}"},
+                        },
+                    ],
+                }
+            ],
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self._api_key}",
+            "User-Agent": "screen-translater/2.0",
+        }
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            obj = json.loads(resp.read().decode("utf-8"))
+        choices = obj.get("choices") or []
+        raw = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        return "\n".join(lines)
+
+
 class GeminiVisionFallbackOcr(OcrEngine):
-    """무료키로 시도, 실패 시 유료키로 영구 전환 (설명기와 같은 GeminiKeyFallback)."""
+    """무료키로 시도, 실패 시 쿨다운 동안 유료/보조 키로 전환 (GeminiKeyFallback 공유)."""
 
-    def __init__(self, free: GeminiVisionOcr, paid: GeminiVisionOcr):
-        from llm.backend import GeminiKeyFallback
-
+    def __init__(self, free: OcrEngine, paid: OcrEngine):
         self._fb = GeminiKeyFallback(free, paid)
 
     def ocr(self, image) -> str:
@@ -84,23 +135,38 @@ class GeminiVisionFallbackOcr(OcrEngine):
 
 
 def build_vision_ocr() -> OcrEngine | None:
-    """환경변수의 Gemini 키로 비전 OCR 구성. 키 하나도 없으면 None.
+    """환경변수의 Gemini 또는 OpenAI 호환 키로 비전 OCR 구성. 키가 하나도 없으면 None."""
 
-    무료·유료 둘 다 있으면 폴백 엔진, 하나면 단독. 각 초기화를 try 로 감싸
-    SDK 미설치/초기화 실패해도 startup 이 안 죽는다(→ manga-ocr 로 폴백).
-    """
-
-    def _make(key):
-        if not key:
+    def _make_gemini(key: str | None) -> GeminiVisionOcr | None:
+        if not key or not key.strip():
             return None
         try:
-            return GeminiVisionOcr(key)
+            return GeminiVisionOcr(key.strip())
         except Exception as e:  # noqa: BLE001
             print(f"Gemini 비전 OCR 초기화 실패: {e}", file=sys.stderr)
             return None
 
-    free = _make(os.environ.get("GEMINI_API_KEY"))
-    paid = _make(os.environ.get("GEMINI_API_KEY_PAID"))
-    if free and paid:
-        return GeminiVisionFallbackOcr(free, paid)
-    return free or paid
+    def _make_openai(key: str | None) -> OpenAIVisionOcr | None:
+        if not key or not key.strip():
+            return None
+        try:
+            return OpenAIVisionOcr(key.strip())
+        except Exception as e:  # noqa: BLE001
+            print(f"OpenAI 호환 비전 OCR 초기화 실패: {e}", file=sys.stderr)
+            return None
+
+    backend_pref = os.environ.get("LLM_BACKEND", LLM_BACKEND).strip().lower()
+    free = _make_gemini(os.environ.get("GEMINI_API_KEY"))
+    paid = _make_gemini(os.environ.get("GEMINI_API_KEY_PAID"))
+    gemini_ocr: OcrEngine | None = (
+        GeminiVisionFallbackOcr(free, paid) if (free and paid) else (free or paid)
+    )
+    openai_ocr = _make_openai(os.environ.get("OPENAI_API_KEY"))
+
+    if backend_pref == "openai":
+        return openai_ocr or gemini_ocr
+    if backend_pref == "gemini":
+        return gemini_ocr or openai_ocr
+    if gemini_ocr and openai_ocr:
+        return GeminiVisionFallbackOcr(gemini_ocr, openai_ocr)
+    return gemini_ocr or openai_ocr

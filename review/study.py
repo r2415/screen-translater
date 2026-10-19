@@ -1,11 +1,10 @@
 """단어장 SRS 복습 세션 (PySide6).
 
-저장된 단어를 간격반복(SM-2)으로 복습.
-- 앞면: 일본어 표면형(큰 글씨). 읽기·뜻은 가림.
-- '정답 보기' → 뒷면: 읽기 + 한국어 설명(없으면 사전 뜻) + 예문. 빈 필드는 생략.
-- 채점 3버튼(몰랐음/애매함/알았음) → srs.schedule → update_srs 영속화 → 다음 카드.
-- 진행 표시(3/18), 끝에 요약. 빈 단어장·due 0이면 안내. Esc 닫기.
-- 키보드: Space/Enter=정답, 1/2/3=채점.
+개선 사항:
+1. 당일 오답 재학습 큐: '몰랐음(1)'을 누른 카드는 현재 세션 큐 끝에 다시 추가(최대 2회)하여
+   당일 확실히 암기하고 넘어갈 수 있도록 지원.
+2. 채점 버튼에 예상 복습 간격 동적 표시: 예) '1. 몰랐음 (다시)', '2. 애매함 (1일)', '3. 알았음 (6일)'.
+3. 키보드 단축키: Space/Enter=정답 보기, 1/2/3=채점, Esc=닫기.
 """
 
 from __future__ import annotations
@@ -24,7 +23,8 @@ from PySide6.QtWidgets import (
 
 from review import srs
 
-SESSION_CAP = 20  # 한 세션 최대 카드 수 (남으면 다음 세션)
+SESSION_CAP = 20        # 한 세션 최대 신규/due 카드 수
+MAX_REQUEUE_PER_CARD = 2  # 한 세션 내 오답 카드 최대 재출제 횟수
 
 _STYLE = """
 #card { background:#1e2026; border:1px solid #3a3f4b; border-radius:14px; }
@@ -37,15 +37,14 @@ _STYLE = """
 #summary { color:#e8eaf0; font-size:22px; font-family:'Malgun Gothic',sans-serif; }
 #revealBtn { background:#2e486e; color:#dbe9ff; border:1px solid #5a78c0; border-radius:9px; padding:11px 30px; font-size:18px; }
 #revealBtn:hover { background:#3a5a8c; }
-QPushButton#gForgot { background:#5a2e34; color:#ffd9de; border:1px solid #a05560; border-radius:9px; padding:11px 0; font-size:17px; }
+QPushButton#gForgot { background:#5a2e34; color:#ffd9de; border:1px solid #a05560; border-radius:9px; padding:11px 0; font-size:16px; }
 QPushButton#gForgot:hover { background:#6e3a42; }
-QPushButton#gVague { background:#5a4e2e; color:#fff0c9; border:1px solid #a08a55; border-radius:9px; padding:11px 0; font-size:17px; }
+QPushButton#gVague { background:#5a4e2e; color:#fff0c9; border:1px solid #a08a55; border-radius:9px; padding:11px 0; font-size:16px; }
 QPushButton#gVague:hover { background:#6e603a; }
-QPushButton#gKnew { background:#2e5a3c; color:#d9ffe4; border:1px solid #55a070; border-radius:9px; padding:11px 0; font-size:17px; }
+QPushButton#gKnew { background:#2e5a3c; color:#d9ffe4; border:1px solid #55a070; border-radius:9px; padding:11px 0; font-size:16px; }
 QPushButton#gKnew:hover { background:#3a6e4a; }
 """
 
-# 채점 버튼 q → QSS objectName (색상 구분)
 _GRADE_OBJ = {1: "gForgot", 3: "gVague", 5: "gKnew"}
 
 
@@ -56,15 +55,18 @@ class ReviewSession(QWidget):
         super().__init__()
         self._vocab = vocab
         self._today = date.today()
-        self.setWindowTitle("복습")
-        self.resize(640, 460)
+        self.setWindowTitle("복습 (SRS)")
+        self.resize(660, 480)
 
-        # 세션 큐: 오늘 due 중 상한까지. total_due 로 "남은 수" 표시.
         self._total_due = vocab.due_count()
-        self._queue = vocab.due_cards(limit=SESSION_CAP)
+        self._queue = list(vocab.due_cards(limit=SESSION_CAP))
+        self._initial_count = len(self._queue)
         self._idx = 0
         self._reviewed = 0
+        self._requeue_counts: dict[int, int] = {}  # row_id -> 당일 재출제 횟수
+        self._db_updated_ids: set[int] = set()     # 첫 채점 시에만 DB SRS 업데이트
         self._showing_back = False
+        self._grade_buttons: dict[int, QPushButton] = {}
 
         self._build()
         self._start()
@@ -79,7 +81,6 @@ class ReviewSession(QWidget):
         v.setContentsMargins(28, 22, 28, 22)
         v.setSpacing(14)
 
-        # 상단: 남은 수 note(좌) + 진행 progress(우)
         top = QHBoxLayout()
         self._note = QLabel("")
         self._note.setObjectName("note")
@@ -92,14 +93,12 @@ class ReviewSession(QWidget):
 
         v.addStretch()
 
-        # 앞면 표면형 (가운데 큰 글씨)
         self._surface = QLabel("")
         self._surface.setObjectName("surface")
         self._surface.setWordWrap(True)
         self._surface.setAlignment(Qt.AlignmentFlag.AlignCenter)
         v.addWidget(self._surface)
 
-        # 뒷면 필드들 (정답 보기 전엔 숨김)
         self._reading = QLabel("")
         self._reading.setObjectName("reading")
         self._reading.setWordWrap(True)
@@ -115,7 +114,6 @@ class ReviewSession(QWidget):
         for w in (self._reading, self._meaning, self._context):
             v.addWidget(w)
 
-        # 빈 단어장/끝 요약
         self._summary = QLabel("")
         self._summary.setObjectName("summary")
         self._summary.setWordWrap(True)
@@ -124,34 +122,32 @@ class ReviewSession(QWidget):
 
         v.addStretch()
 
-        # 정답 보기 버튼
         brow = QHBoxLayout()
         brow.addStretch()
-        self._reveal_btn = QPushButton("정답 보기")
+        self._reveal_btn = QPushButton("정답 보기 (Space)")
         self._reveal_btn.setObjectName("revealBtn")
         self._reveal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._reveal_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # 키 포커스는 창이 보유
+        self._reveal_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._reveal_btn.clicked.connect(self._reveal)
         brow.addWidget(self._reveal_btn)
         brow.addStretch()
         v.addLayout(brow)
 
-        # 채점 버튼 3개 (뒷면에서만 보임)
         self._grade_host = QWidget()
         grow = QHBoxLayout(self._grade_host)
         grow.setContentsMargins(0, 0, 0, 0)
         grow.setSpacing(12)
-        for label, q in srs.GRADES:
-            b = QPushButton(label)
+        for idx_btn, (label, q) in enumerate(srs.GRADES, start=1):
+            b = QPushButton(f"{idx_btn}. {label}")
             b.setObjectName(_GRADE_OBJ[q])
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # 1/2/3 키가 버튼에 안 먹히고 창으로 가게
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.clicked.connect(lambda _checked=False, qq=q: self._grade(qq))
             grow.addWidget(b, 1)
+            self._grade_buttons[q] = b
         v.addWidget(self._grade_host)
 
         self.setStyleSheet(_STYLE)
-        # 모든 버튼 NoFocus + 창 StrongFocus → 키(Space/Enter/1/2/3/Esc)가 항상 keyPressEvent 로.
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     # ---------- 흐름 ----------
@@ -175,56 +171,95 @@ class ReviewSession(QWidget):
         )
         self._summary.show()
 
+    def _card_state(self, row) -> srs.CardState:
+        return srs.CardState(
+            interval=row["srs_interval"] or 0,
+            ease=row["srs_ease"] if row["srs_ease"] is not None else srs.NEW_EASE,
+            reps=row["srs_reps"] or 0,
+            lapses=row["srs_lapses"] or 0,
+        )
+
+    def _update_grade_labels(self, row) -> None:
+        """현재 카드의 상태에 따라 각 채점 버튼에 예상 복습 간격을 표시."""
+        row_id = row["id"]
+        is_requeued = row_id in self._db_updated_ids
+        state = self._card_state(row)
+        for idx_btn, (label, q) in enumerate(srs.GRADES, start=1):
+            btn = self._grade_buttons.get(q)
+            if btn is None:
+                continue
+            if q < 3:
+                can_requeue = self._requeue_counts.get(row_id, 0) < MAX_REQUEUE_PER_CARD
+                sub = "다시" if can_requeue else "1일"
+            elif is_requeued:
+                sub = "통과"
+            else:
+                ns = srs.schedule(state, q)
+                sub = f"{ns.interval}일"
+            btn.setText(f"{idx_btn}. {label} ({sub})")
+
     def _show_front(self) -> None:
         self._showing_back = False
         row = self._queue[self._idx]
         self._surface.setText(row["surface"] or row["lemma"] or "")
         self._surface.show()
         self._progress.setText(f"{self._idx + 1} / {len(self._queue)}")
-        remaining = self._total_due - len(self._queue)
-        self._note.setText(
-            f"오늘 due {self._total_due}개 중 {len(self._queue)}개 (남은 {remaining}개는 다음에)"
-            if remaining > 0 else ""
-        )
+
+        is_retry = row["id"] in self._db_updated_ids
+        remaining = max(0, self._total_due - self._initial_count)
+        if is_retry:
+            self._note.setText("오답 재확인 카드")
+        elif remaining > 0:
+            self._note.setText(
+                f"오늘 due {self._total_due}개 중 {self._initial_count}개 (남은 {remaining}개는 다음에)"
+            )
+        else:
+            self._note.setText("")
+
         for w in (self._reading, self._meaning, self._context):
             w.hide()
         self._summary.hide()
         self._reveal_btn.show()
         self._grade_host.hide()
-        self.setFocus()  # 키 포커스 창에 유지 (버튼 숨김/표시로 떠도는 것 방지)
+        self.setFocus()
 
     def _reveal(self) -> None:
         if self._showing_back or not self._queue:
             return
         self._showing_back = True
         row = self._queue[self._idx]
-        # 한국어 설명 우선, 없으면 사전 뜻(gloss)
         self._set_field(self._reading, row["reading"] or "")
         self._set_field(self._meaning, row["explanation"] or row["gloss"] or "")
         self._set_field(self._context, row["context"] or "")
+        self._update_grade_labels(row)
         self._reveal_btn.hide()
         self._grade_host.show()
 
     @staticmethod
     def _set_field(label: QLabel, text: str) -> None:
-        """빈 필드는 숨김(생략)."""
         label.setText(text)
         label.setVisible(bool(text.strip()))
 
     def _grade(self, q: int) -> None:
         if not self._showing_back or self._idx >= len(self._queue):
-            return  # 뒤집기 전 채점·중복 클릭 방지
+            return
         row = self._queue[self._idx]
-        state = srs.CardState(
-            interval=row["srs_interval"] or 0,
-            ease=row["srs_ease"] if row["srs_ease"] is not None else srs.NEW_EASE,
-            reps=row["srs_reps"] or 0,
-            lapses=row["srs_lapses"] or 0,
-        )
-        ns = srs.schedule(state, q)
-        due = srs.due_iso(self._today, ns.interval)
-        self._vocab.update_srs(row["id"], due, ns.interval, ns.ease, ns.reps, ns.lapses)
-        self._reviewed += 1
+        row_id = row["id"]
+
+        # DB SRS 스케줄 갱신은 카드당 첫 채점 시에만 수행 (당일 재출제 통과로 간격이 부풀려지는 것 방지)
+        if row_id not in self._db_updated_ids:
+            state = self._card_state(row)
+            ns = srs.schedule(state, q)
+            due = srs.due_iso(self._today, ns.interval)
+            self._vocab.update_srs(row_id, due, ns.interval, ns.ease, ns.reps, ns.lapses)
+            self._db_updated_ids.add(row_id)
+            self._reviewed += 1
+
+        # '몰랐음(q<3)' 선택 시 현재 세션 큐 끝에 재추가 (최대 MAX_REQUEUE_PER_CARD 회)
+        if q < 3 and self._requeue_counts.get(row_id, 0) < MAX_REQUEUE_PER_CARD:
+            self._requeue_counts[row_id] = self._requeue_counts.get(row_id, 0) + 1
+            self._queue.append(row)
+
         self._idx += 1
         if self._idx < len(self._queue):
             self._show_front()
@@ -236,11 +271,15 @@ class ReviewSession(QWidget):
                   self._reveal_btn, self._grade_host):
             w.hide()
         self._note.setText("")
-        self._progress.setText(f"{self._reviewed} / {len(self._queue)}")
-        remaining = self._vocab.due_count()  # 방금 미룬 카드 빠진 오늘 남은 due
-        tail = (f"\n오늘 더 복습할 카드: {remaining}개 (다시 시작하면 이어서)"
-                if remaining > 0 else "\n오늘 복습 끝! 🎉")
-        self._summary.setText(f"{self._reviewed}개 복습 완료." + tail)
+        self._progress.setText(f"{len(self._queue)} / {len(self._queue)}")
+        remaining = self._vocab.due_count()
+        requeued_total = sum(self._requeue_counts.values())
+        requeue_info = f" (오답 재확인 {requeued_total}회 포함)" if requeued_total > 0 else ""
+        tail = (
+            f"\n오늘 더 복습할 카드: {remaining}개 (다시 시작하면 이어서)"
+            if remaining > 0 else "\n오늘 복습 끝! 🎉"
+        )
+        self._summary.setText(f"{self._reviewed}개 카드 복습 완료{requeue_info}." + tail)
         self._summary.show()
 
     # ---------- 키보드 ----------

@@ -1,26 +1,48 @@
-"""fugashi + unidic-lite 기반 일본어 형태소 분석.
+"""fugashi + unidic-lite 기반 일본어 형태소 분석 및 활용형 병합.
 
-각 형태소를 표면형/기본형/읽기/품사로 쪼개 사전 조회·표시에 쓴다.
+개선 사항:
+1. unidic-lite 에서 미등록어/기호의 kana·lemma 가 '*' 로 반환되는 버그 수정
+2. unidic lemma 에 붙는 동음이의/외래어 접미('プレイ-play' -> 'プレイ') 정제
+3. 동사·형용사 활용형(예: '食べました' -> '食べ'+'まし'+'た', '美しくない' -> '美しく'+'ない')을
+   하나의 어절 칩으로 병합하여 학습 편의성 향상
+4. 원샷 LLM 결과와 동일한 인터페이스로 다루기 위해 meaning, is_punct 필드 지원
 """
+
+from __future__ import annotations
 
 from dataclasses import dataclass
 
-import fugashi
+_PUNCT_POS = {"補助記号", "記号", "空白"}
+_PUNCT_CHARS = set("。、！？…―─「」『』（）()[]【】〈〉《》・〜~！？!?,.:;\"'　 ")
+
+# 용언(동사/형용사/형용동사) 뒤에 붙어 하나의 활용 어절을 이루는 연결조사 및 보조용언
+_INFLECTION_PARTICLES = {"て", "で", "ば", "たら", "たり", "ちゃ", "じゃ", "ても", "でも", "ながら"}
+_AUX_VERBS = {
+    "いる", "てる", "でる", "ある", "おく", "とく", "どく",
+    "みる", "しまう", "ちゃう", "じゃう", "いく", "くる",
+    "あげる", "くれる", "もらう", "くださる", "いただく",
+    "居る", "有る", "置く", "見る", "仕舞う", "行く", "来る",
+}
+_COLLOQUIAL_CONTRACTIONS = {"てる", "でる", "ちゃう", "じゃう", "とく", "どく", "てた", "でた", "ちゃった", "じゃった"}
 
 
 @dataclass
 class Morpheme:
-    surface: str   # 표면형 (화면에 보이는 형태, 예: 食べた)
-    lemma: str     # 기본형 (사전 표제어, 예: 食べる)
-    reading: str   # 읽기 (히라가나, 예: たべた)
-    pos: str       # 품사 대분류 (예: 動詞)
+    surface: str          # 표면형 (화면에 보이는 형태, 예: 食べました)
+    lemma: str            # 기본형 (사전 표제어, 예: 食べる)
+    reading: str          # 읽기 (히라가나, 예: たべました)
+    pos: str              # 품사 대분류 (예: 動詞)
+    meaning: str = ""     # 한국어 문맥 설명 또는 사전 뜻 (원샷 LLM / 사전 연동용)
+    is_punct: bool = False
 
 
 _KATA_TO_HIRA_OFFSET = ord("ぁ") - ord("ァ")
 
 
-def _to_hiragana(s: str) -> str:
+def to_hiragana(s: str) -> str:
     """가타카나 읽기를 히라가나로 변환 (그 외 문자는 그대로)."""
+    if not s:
+        return ""
     out = []
     for ch in s:
         if "ァ" <= ch <= "ヶ":
@@ -30,30 +52,141 @@ def _to_hiragana(s: str) -> str:
     return "".join(out)
 
 
+def is_punct_token(surface: str, pos: str = "") -> bool:
+    """토큰이 구두점/기호/공백인지 판별."""
+    if pos in _PUNCT_POS:
+        return True
+    s = (surface or "").strip()
+    if not s:
+        return True
+    return all(ch in _PUNCT_CHARS for ch in s)
+
+
+def _clean_feature(val: str | None) -> str:
+    """unidic-lite 의 '*' 또는 빈 값을 빈 문자열로 정제."""
+    if not val or val == "*":
+        return ""
+    return val.strip()
+
+
+def _clean_lemma(lemma: str | None, fallback: str) -> str:
+    """unidic lemma 의 부가 주석(예: '見る-일반', 'カード-card')을 제거."""
+    cleaned = _clean_feature(lemma)
+    if not cleaned:
+        return fallback
+    if "-" in cleaned and not cleaned.startswith("-"):
+        base = cleaned.split("-", 1)[0].strip()
+        if base:
+            return base
+    return cleaned
+
+
 _tagger = None
 
 
-def _get_tagger() -> fugashi.Tagger:
+def _get_tagger():
     global _tagger
     if _tagger is None:
+        import fugashi
+
         _tagger = fugashi.Tagger()  # unidic-lite 자동 사용
     return _tagger
 
 
-def tokenize(text: str) -> list[Morpheme]:
-    morphs: list[Morpheme] = []
+def _should_merge_with_prev(prev: Morpheme, curr: Morpheme, curr_pos2: str) -> bool:
+    """앞 토큰(용언 등)에 현재 토큰(조동사·연결조사·보조용언)을 합칠지 판단."""
+    if prev.is_punct or curr.is_punct:
+        return False
+
+    # 1) 동사·형용사·형상사 뒤에 붙는 활용 요소
+    if prev.pos in ("動詞", "形容詞", "形状詞"):
+        # 조동사 (ます, た, だ, ない, たい, れる, られる, よう 등)
+        if curr.pos == "助動詞":
+            return True
+        # 형용사성 부정/희망 보조용언 (美しく+ない, 食べて+ほしい 등: unidic 에서 形容詞-非自立可能)
+        if curr.pos == "形容詞" and (
+            curr_pos2 == "非自立可能" or curr.lemma in ("無い", "欲しい", "ない", "ほしい")
+        ):
+            return True
+        # 연결조사 (て, で, ば, たら, ちゃ 등)
+        if curr.pos == "助詞" and (
+            curr_pos2 == "接続助詞" or curr.surface in _INFLECTION_PARTICLES
+        ):
+            return True
+        # 활용 어미성 접미사 (さ, み, げ 등)
+        if curr.pos == "接尾辞":
+            return True
+        # 보조동사: 앞이 연결형(て/で/ちゃ/じゃ)으로 끝나거나 구어 축약형(てる/ちゃう 등)일 때만 병합
+        if curr.pos == "動詞" and (curr_pos2 == "非自立可能" or curr.lemma in _AUX_VERBS):
+            if prev.surface.endswith(("て", "で", "ちゃ", "じゃ")):
+                return True
+            if curr.lemma in _COLLOQUIAL_CONTRACTIONS or curr.surface in _COLLOQUIAL_CONTRACTIONS:
+                return True
+
+    # 2) 명사(서변명사) + する 활용 (예: 勉強 + する -> 勉強する)
+    if prev.pos == "名詞" and curr.lemma in ("為る", "する") and curr.surface in (
+        "する", "し", "さ", "せ", "すれ", "しろ", "せよ"
+    ):
+        return True
+
+    return False
+
+
+def tokenize(
+    text: str,
+    merge_inflections: bool = True,
+    drop_whitespace: bool = True,
+) -> list[Morpheme]:
+    """일본어 문장을 형태소(또는 활용 병합된 어절) 리스트로 분석."""
+    if not text or not text.strip():
+        return []
+
+    raw_items: list[tuple[Morpheme, str]] = []
     for node in _get_tagger()(text):
+        surface = node.surface
+        if not surface:
+            continue
         f = node.feature
-        lemma = getattr(f, "lemma", None) or node.surface
-        # unidic-lite: kana=표면 읽기(가타카나), pron=발음. 없으면 표면형 사용.
-        reading_kata = getattr(f, "kana", None) or getattr(f, "pron", None) or node.surface
-        pos = getattr(f, "pos1", None) or ""
-        morphs.append(
-            Morpheme(
-                surface=node.surface,
-                lemma=lemma,
-                reading=_to_hiragana(reading_kata),
-                pos=pos,
+        pos1 = _clean_feature(getattr(f, "pos1", None))
+        pos2 = _clean_feature(getattr(f, "pos2", None))
+
+        if drop_whitespace and (pos1 == "空白" or not surface.strip()):
+            continue
+
+        lemma = _clean_lemma(getattr(f, "lemma", None), surface)
+        kana = (
+            _clean_feature(getattr(f, "kana", None))
+            or _clean_feature(getattr(f, "pron", None))
+            or surface
+        )
+        reading = to_hiragana(kana)
+        punct = is_punct_token(surface, pos1)
+        raw_items.append(
+            (
+                Morpheme(
+                    surface=surface,
+                    lemma=lemma,
+                    reading=reading,
+                    pos=pos1 or ("補助記号" if punct else ""),
+                    is_punct=punct,
+                ),
+                pos2,
             )
         )
-    return morphs
+
+    if not merge_inflections or not raw_items:
+        return [m for m, _ in raw_items]
+
+    merged: list[Morpheme] = []
+    for morph, pos2 in raw_items:
+        if merged and _should_merge_with_prev(merged[-1], morph, pos2):
+            prev = merged[-1]
+            if prev.pos == "名詞" and morph.lemma in ("為る", "する"):
+                prev.lemma = f"{prev.lemma}する"
+                prev.pos = "動詞"
+            prev.surface += morph.surface
+            prev.reading += morph.reading
+        else:
+            merged.append(morph)
+
+    return merged

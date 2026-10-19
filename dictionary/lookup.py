@@ -1,6 +1,7 @@
-"""오프라인 한자 풀이 (jamdict = KANJIDIC2).
+"""오프라인 사전 조회 (jamdict = JMdict 단어 사전 + KANJIDIC2 한자 사전).
 
-한자 글자별 음독/훈독 + 한국어 음(korean_h) + 영어 뜻.
+1. 한자 글자별 음독/훈독 + 한국어 음(korean_h) + 뜻(meanings).
+2. 단어 표제어(lemma/surface)의 JMdict 사전 뜻 조회(오프라인/폴백 보조용).
 DB(~/.jamdict/data/jamdict.db)는 tools/setup_jamdict_db.py 로 1회 설치.
 
 캐시는 인스턴스별 dict — 성공/안정적 '없음'만 저장하고 일시적 예외는 저장하지 않아
@@ -11,7 +12,7 @@ from __future__ import annotations
 
 
 def _is_kanji(ch: str) -> bool:
-    return "一" <= ch <= "鿿" or "㐀" <= ch <= "䶿"
+    return "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf"
 
 
 class Dictionary:
@@ -20,10 +21,11 @@ class Dictionary:
 
         self._jam = Jamdict()  # ~/.jamdict/data/jamdict.db 자동 탐지
         self._kanji_cache: dict[str, dict | None] = {}
+        self._word_cache: dict[str, str] = {}
 
     def available(self) -> bool:
         try:
-            return self._jam.is_available()
+            return bool(self._jam.is_available())
         except Exception:
             return False
 
@@ -43,15 +45,19 @@ class Dictionary:
         kun: list[str] = []
         kor: list[str] = []
         for rmg in c.rm_groups:
-            on += [r.value for r in rmg.on_readings]   # property, not method
+            on += [r.value for r in rmg.on_readings]
             kun += [r.value for r in rmg.kun_readings]
             kor += [r.value for r in rmg.readings if r.r_type == "korean_h"]
+        try:
+            meanings = list(c.meanings(english_only=True))
+        except Exception:
+            meanings = []
         info = {
             "literal": c.literal,
             "on": on,
             "kun": kun,
             "korean": kor,
-            "meanings": c.meanings(english_only=True),
+            "meanings": meanings,
         }
         self._kanji_cache[ch] = info
         return info
@@ -67,3 +73,41 @@ class Dictionary:
                 if info:
                     out.append(info)
         return out
+
+    def lookup_word(self, lemma: str, surface: str = "") -> str:
+        """JMdict 에서 단어 뜻 조회 (최대 3개 의미 요약). 없으면 빈 문자열."""
+        query = (lemma or surface).strip()
+        if not query:
+            return ""
+        if query in self._word_cache:
+            return self._word_cache[query]
+
+        candidates = [query]
+        if surface and surface.strip() and surface.strip() != query:
+            candidates.append(surface.strip())
+
+        for q in candidates:
+            try:
+                res = self._jam.lookup(q, lookup_chars=False, lookup_ne=False)
+            except Exception:
+                return ""
+            if res and getattr(res, "entries", None):
+                senses_out: list[str] = []
+                for entry in res.entries[:2]:
+                    for sense in getattr(entry, "senses", [])[:3]:
+                        glosses = [
+                            str(g) for g in getattr(sense, "gloss", []) if str(g).strip()
+                        ]
+                        if glosses:
+                            senses_out.append(", ".join(glosses[:3]))
+                        if len(senses_out) >= 3:
+                            break
+                    if len(senses_out) >= 3:
+                        break
+                if senses_out:
+                    summary = " / ".join(senses_out)
+                    self._word_cache[query] = summary
+                    return summary
+
+        self._word_cache[query] = ""
+        return ""

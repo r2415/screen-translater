@@ -1,14 +1,18 @@
-"""단어장(저장 후 복습) 저장소.
+"""단어장(저장 후 복습) 저장소 (SQLite).
 
-모르는 단어/구절을 클릭하면 개인 단어장(userdata.db)에 자동 저장한다.
-같은 lemma 는 중복 삽입하지 않고 seen_count 를 올리며(UPSERT), 비어 있던
-뜻/설명은 나중 값으로 보충한다. 사용자 데이터라 레포에 넣지 않음(*.db gitignore).
+개선 사항:
+1. ORDER BY 화이트리스트 검증으로 SQL 인젝션 취약점 제거.
+2. 스레드 안전성(check_same_thread=False + RLock) 확보.
+3. 오버레이 기등록 단어 배지(★) 표시용 has_lemma(), get_saved_lemmas() 추가.
+4. 단어장 창 인라인 편집용 update_word() 및 ★ 중요 단어 필터 지원.
+5. 검색 대상에 reading(히라가나 읽기)과 context(예문) 추가.
 """
 
 from __future__ import annotations
 
 import csv
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -41,7 +45,6 @@ CREATE TABLE IF NOT EXISTS saved_words (
 );
 """
 
-# 기존 DB 멱등 마이그레이션용 — 없는 컬럼만 ADD COLUMN. (이름, 선언) 순.
 _SRS_COLUMNS = [
     ("srs_due", "TEXT"),
     ("srs_interval", "INTEGER DEFAULT 0"),
@@ -49,6 +52,16 @@ _SRS_COLUMNS = [
     ("srs_reps", "INTEGER DEFAULT 0"),
     ("srs_lapses", "INTEGER DEFAULT 0"),
 ]
+
+_ALLOWED_ORDERS = {
+    "last_seen DESC",
+    "last_seen ASC",
+    "first_seen DESC",
+    "first_seen ASC",
+    "seen_count DESC",
+    "lemma ASC",
+    "srs_due ASC",
+}
 
 
 @dataclass
@@ -69,10 +82,12 @@ def _now() -> str:
 class VocabStore:
     def __init__(self, path: Path | str = DB_PATH):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path))
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(str(path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(_SCHEMA)
-        self._migrate()
+        with self._lock:
+            self.conn.executescript(_SCHEMA)
+            self._migrate()
 
     def _migrate(self) -> None:
         """기존 DB에 SRS 컬럼이 없으면 추가(멱등). 기존 행·데이터 보존."""
@@ -85,54 +100,115 @@ class VocabStore:
     def save(self, e: Saved) -> None:
         """있으면 seen_count+1·last_seen 갱신, 없으면 삽입(UPSERT)."""
         now = _now()
-        self.conn.execute(
-            """
-            INSERT INTO saved_words
-                (lemma, surface, reading, pos, gloss, explanation, context, first_seen, last_seen)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(lemma) DO UPDATE SET
-                seen_count  = seen_count + 1,
-                last_seen   = excluded.last_seen,
-                -- 비어 있던 필드만 새 값으로 보충 (기존 값 보존)
-                gloss       = CASE WHEN COALESCE(saved_words.gloss, '') = ''
-                                   THEN excluded.gloss ELSE saved_words.gloss END,
-                explanation = CASE WHEN excluded.explanation != ''
-                                   THEN excluded.explanation ELSE saved_words.explanation END,
-                reading     = CASE WHEN COALESCE(saved_words.reading, '') = ''
-                                   THEN excluded.reading ELSE saved_words.reading END
-            """,
-            (e.lemma, e.surface, e.reading, e.pos, e.gloss, e.explanation, e.context, now, now),
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                """
+                INSERT INTO saved_words
+                    (lemma, surface, reading, pos, gloss, explanation, context, first_seen, last_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(lemma) DO UPDATE SET
+                    seen_count  = seen_count + 1,
+                    last_seen   = excluded.last_seen,
+                    gloss       = CASE WHEN COALESCE(saved_words.gloss, '') = ''
+                                       THEN excluded.gloss ELSE saved_words.gloss END,
+                    explanation = CASE WHEN excluded.explanation != ''
+                                       THEN excluded.explanation ELSE saved_words.explanation END,
+                    reading     = CASE WHEN COALESCE(saved_words.reading, '') = ''
+                                       THEN excluded.reading ELSE saved_words.reading END,
+                    context     = CASE WHEN COALESCE(saved_words.context, '') = ''
+                                       THEN excluded.context ELSE saved_words.context END
+                """,
+                (e.lemma, e.surface, e.reading, e.pos, e.gloss, e.explanation, e.context, now, now),
+            )
+            self.conn.commit()
 
-    def all(self, order: str = "last_seen DESC") -> list[sqlite3.Row]:
-        return self.conn.execute(f"SELECT * FROM saved_words ORDER BY {order}").fetchall()
+    def has_lemma(self, lemma: str) -> bool:
+        """해당 기본형(lemma)이 이미 단어장에 저장되어 있는지 확인."""
+        if not lemma:
+            return False
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM saved_words WHERE lemma = ? LIMIT 1", (lemma,)
+            ).fetchone()
+            return row is not None
 
-    def search(self, q: str) -> list[sqlite3.Row]:
+    def get_saved_lemmas(self) -> set[str]:
+        """단어장에 등록된 모든 lemma 집합 반환 (오버레이 ★ 배지 표시용)."""
+        with self._lock:
+            rows = self.conn.execute("SELECT lemma FROM saved_words").fetchall()
+            return {r["lemma"] for r in rows if r["lemma"]}
+
+    def update_word(
+        self,
+        row_id: int,
+        reading: str | None = None,
+        explanation: str | None = None,
+        context: str | None = None,
+    ) -> None:
+        """단어장 창에서 사용자가 직접 수정한 읽기·설명·예문을 반영."""
+        updates: list[str] = []
+        params: list = []
+        if reading is not None:
+            updates.append("reading = ?")
+            params.append(reading.strip())
+        if explanation is not None:
+            updates.append("explanation = ?")
+            params.append(explanation.strip())
+        if context is not None:
+            updates.append("context = ?")
+            params.append(context.strip())
+        if not updates:
+            return
+        params.append(row_id)
+        with self._lock:
+            self.conn.execute(
+                f"UPDATE saved_words SET {', '.join(updates)} WHERE id = ?",
+                tuple(params),
+            )
+            self.conn.commit()
+
+    def all(
+        self, order: str = "last_seen DESC", starred_only: bool = False
+    ) -> list[sqlite3.Row]:
+        safe_order = order if order in _ALLOWED_ORDERS else "last_seen DESC"
+        where = "WHERE starred = 1 " if starred_only else ""
+        with self._lock:
+            return self.conn.execute(
+                f"SELECT * FROM saved_words {where}ORDER BY {safe_order}"
+            ).fetchall()
+
+    def search(self, q: str, starred_only: bool = False) -> list[sqlite3.Row]:
         like = f"%{q}%"
-        return self.conn.execute(
-            "SELECT * FROM saved_words WHERE lemma LIKE ? OR surface LIKE ? "
-            "OR gloss LIKE ? OR explanation LIKE ? ORDER BY last_seen DESC",
-            (like, like, like, like),
-        ).fetchall()
+        star_clause = "AND starred = 1 " if starred_only else ""
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM saved_words WHERE "
+                "(lemma LIKE ? OR surface LIKE ? OR reading LIKE ? "
+                "OR gloss LIKE ? OR explanation LIKE ? OR context LIKE ?) "
+                f"{star_clause}"
+                "ORDER BY last_seen DESC",
+                (like, like, like, like, like, like),
+            ).fetchall()
 
     def delete(self, row_id: int) -> None:
-        self.conn.execute("DELETE FROM saved_words WHERE id = ?", (row_id,))
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute("DELETE FROM saved_words WHERE id = ?", (row_id,))
+            self.conn.commit()
 
     def set_star(self, row_id: int, starred: bool) -> None:
-        self.conn.execute(
-            "UPDATE saved_words SET starred = ? WHERE id = ?", (int(starred), row_id)
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                "UPDATE saved_words SET starred = ? WHERE id = ?", (int(starred), row_id)
+            )
+            self.conn.commit()
 
     def count(self) -> int:
-        return self.conn.execute("SELECT COUNT(*) FROM saved_words").fetchone()[0]
+        with self._lock:
+            return self.conn.execute("SELECT COUNT(*) FROM saved_words").fetchone()[0]
 
     # ---------- SRS 복습 ----------
     def due_cards(self, limit: int | None = None, now: str | None = None) -> list[sqlite3.Row]:
-        """복습 대상 카드: srs_due 가 NULL(신규) 이거나 now 이하.
-        신규(due NULL) 먼저, 그다음 due 오름차순. limit 있으면 상한."""
+        """복습 대상 카드: srs_due 가 NULL(신규) 이거나 now 이하."""
         now = now or date.today().isoformat()
         sql = (
             "SELECT * FROM saved_words WHERE srs_due IS NULL OR srs_due <= ? "
@@ -142,25 +218,29 @@ class VocabStore:
         if limit is not None:
             sql += " LIMIT ?"
             params = (now, limit)
-        return self.conn.execute(sql, params).fetchall()
+        with self._lock:
+            return self.conn.execute(sql, params).fetchall()
 
     def due_count(self, now: str | None = None) -> int:
         """오늘 복습할 카드 수 (버튼 라벨용)."""
         now = now or date.today().isoformat()
-        return self.conn.execute(
-            "SELECT COUNT(*) FROM saved_words WHERE srs_due IS NULL OR srs_due <= ?", (now,)
-        ).fetchone()[0]
+        with self._lock:
+            return self.conn.execute(
+                "SELECT COUNT(*) FROM saved_words WHERE srs_due IS NULL OR srs_due <= ?",
+                (now,),
+            ).fetchone()[0]
 
     def update_srs(
         self, row_id: int, due: str, interval: int, ease: float, reps: int, lapses: int
     ) -> None:
         """채점 후 SRS 스케줄 영속화."""
-        self.conn.execute(
-            "UPDATE saved_words SET srs_due=?, srs_interval=?, srs_ease=?, "
-            "srs_reps=?, srs_lapses=? WHERE id=?",
-            (due, interval, ease, reps, lapses, row_id),
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                "UPDATE saved_words SET srs_due=?, srs_interval=?, srs_ease=?, "
+                "srs_reps=?, srs_lapses=? WHERE id=?",
+                (due, interval, ease, reps, lapses, row_id),
+            )
+            self.conn.commit()
 
     def export_csv(self, path: Path | str) -> int:
         rows = self.all(order="first_seen ASC")
@@ -176,4 +256,5 @@ class VocabStore:
         return len(rows)
 
     def close(self) -> None:
-        self.conn.close()
+        with self._lock:
+            self.conn.close()

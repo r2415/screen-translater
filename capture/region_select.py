@@ -1,21 +1,25 @@
-"""화면 영역 선택 + 캡처 (Qt freeze-and-crop 방식).
+"""화면 영역 선택 + 캡처 (Qt freeze-and-crop + Spotlight 하이라이트).
 
-핫키 누르면: 현재 화면을 먼저 통째로 grab(freeze) → 딤처리한 전체화면 오버레이를
-띄움 → 사용자가 드래그로 영역 지정 → 그 영역을 물리픽셀로 crop → PIL.Image 반환.
-
-화면을 먼저 얼리므로 오버레이 자신이 캡처에 안 찍히고, dpr만큼 곱해 crop 하므로
-고DPI 모니터에서도 좌표가 맞는다. (멀티모니터 혼합 DPI 보강은 Phase 3)
+핫키 누르면:
+1. 현재 커서가 위치한 모니터 화면을 통째로 grab(freeze)
+2. 딤처리한 전체화면 오버레이를 띄우고 상단에 안내 배너 표시
+3. 사용자가 드래그하는 영역 내부는 원본 밝기로 선명하게 표시(Spotlight)
+4. 마우스를 떼면 물리 픽셀(DPR 보정)로 crop → (PIL.Image, 전역 QRect) 반환
 """
 
+from __future__ import annotations
+
 from PIL import Image
-from PySide6.QtCore import QEventLoop, QPoint, QRect, QSize, Qt
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QImage, QPainter
-from PySide6.QtWidgets import QRubberBand, QWidget
+from PySide6.QtCore import QEventLoop, QPoint, QRect, Qt
+from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QImage, QPainter, QPen
+from PySide6.QtWidgets import QWidget
 
 
 def _qimage_to_pil(qimg: QImage) -> Image.Image:
     qimg = qimg.convertToFormat(QImage.Format.Format_RGB888)
     w, h = qimg.width(), qimg.height()
+    if w <= 0 or h <= 0:
+        return Image.new("RGB", (1, 1))
     bpl = qimg.bytesPerLine()  # 행 패딩 포함 stride
     buf = bytes(qimg.constBits())[: bpl * h]
     return Image.frombuffer("RGB", (w, h), buf, "raw", "RGB", bpl, 1)
@@ -25,7 +29,7 @@ class RegionSelector(QWidget):
     def __init__(self):
         super().__init__()
         self._screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
-        self._dpr = self._screen.devicePixelRatio()
+        self._dpr = self._screen.devicePixelRatio() or 1.0
         self._full = self._screen.grabWindow(0)  # 화면 동결 (QPixmap)
 
         self.setWindowFlags(
@@ -37,14 +41,14 @@ class RegionSelector(QWidget):
         self.setCursor(Qt.CursorShape.CrossCursor)
 
         self._origin = QPoint()
+        self._current = QPoint()
         self._dragging = False
-        self._rubber = QRubberBand(QRubberBand.Shape.Rectangle, self)
         self._loop = QEventLoop()
 
-        self.sel_rect = None       # 선택 영역 (전역 논리좌표 QRect) 또는 None
-        self.cropped_image = None  # 잘라낸 PIL.Image 또는 None
+        self.sel_rect: QRect | None = None        # 선택 영역 (전역 논리좌표 QRect)
+        self.cropped_image: Image.Image | None = None  # 잘라낸 PIL.Image
 
-    def get_selection(self):
+    def get_selection(self) -> QRect | None:
         """블로킹: 선택 끝날 때까지 로컬 이벤트 루프 돌고 전역 QRect(or None) 반환."""
         self.show()
         self.raise_()
@@ -52,51 +56,98 @@ class RegionSelector(QWidget):
         self._loop.exec()
         return self.sel_rect
 
-    # --- paint: 동결 화면 + 딤 ---
+    # --- paint: 동결 화면 + 딤 + 선택 영역 Spotlight ---
     def paintEvent(self, _):
         p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.drawPixmap(self.rect(), self._full)
-        p.fillRect(self.rect(), QColor(0, 0, 0, 90))
+        p.fillRect(self.rect(), QColor(10, 12, 18, 115))
+
+        if self._dragging:
+            r = QRect(self._origin, self._current).normalized().intersected(self.rect())
+            if r.width() > 2 and r.height() > 2:
+                # 선택 영역 내부는 어두운 딤을 걷어내고 원본 밝기로 그리기
+                dpr = self._dpr
+                src_rect = QRect(
+                    int(round(r.x() * dpr)),
+                    int(round(r.y() * dpr)),
+                    int(round(r.width() * dpr)),
+                    int(round(r.height() * dpr)),
+                )
+                p.drawPixmap(r, self._full, src_rect)
+                pen = QPen(QColor(110, 175, 255, 240), 2)
+                p.setPen(pen)
+                p.drawRect(r.adjusted(0, 0, -1, -1))
+        else:
+            # 드래그 시작 전 안내 배너
+            banner_w, banner_h = 420, 40
+            bx = (self.width() - banner_w) // 2
+            by = 32
+            banner_rect = QRect(bx, by, banner_w, banner_h)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(22, 25, 34, 215))
+            p.drawRoundedRect(banner_rect, 10, 10)
+            p.setPen(QColor(230, 236, 248))
+            p.setFont(QFont("Malgun Gothic", 11))
+            p.drawText(
+                banner_rect,
+                Qt.AlignmentFlag.AlignCenter,
+                "드래그하여 번역할 일본어 영역 선택  (ESC 취소 · 우클릭 취소)",
+            )
 
     # --- drag ---
     def mousePressEvent(self, e):
-        self._origin = e.position().toPoint()
-        self._dragging = True  # isNull() 대신 명시 플래그 — (0,0) 시작도 처리
-        self._rubber.setGeometry(QRect(self._origin, QSize()))
-        self._rubber.show()
+        if e.button() == Qt.MouseButton.RightButton:
+            self._finish(None, None)
+            return
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._origin = e.position().toPoint()
+            self._current = self._origin
+            self._dragging = True
+            self.update()
 
     def mouseMoveEvent(self, e):
         if self._dragging:
-            self._rubber.setGeometry(QRect(self._origin, e.position().toPoint()).normalized())
+            self._current = e.position().toPoint()
+            self.update()
 
     def mouseReleaseEvent(self, e):
-        r = QRect(self._origin, e.position().toPoint()).normalized()
-        if r.width() < 5 or r.height() < 5:
+        if e.button() != Qt.MouseButton.LeftButton or not self._dragging:
+            return
+        self._dragging = False
+        r = QRect(self._origin, e.position().toPoint()).normalized().intersected(self.rect())
+        if r.width() < 6 or r.height() < 6:
             self._finish(None, None)
             return
         dpr = self._dpr
+        full_img = self._full.toImage()
         phys = QRect(
-            int(r.x() * dpr), int(r.y() * dpr),
-            int(r.width() * dpr), int(r.height() * dpr),
-        )
-        img = _qimage_to_pil(self._full.toImage().copy(phys))
-        global_rect = QRect(self.mapToGlobal(r.topLeft()), r.size())
+            int(round(r.x() * dpr)),
+            int(round(r.y() * dpr)),
+            int(round(r.width() * dpr)),
+            int(round(r.height() * dpr)),
+        ).intersected(full_img.rect())
+        if phys.width() < 2 or phys.height() < 2:
+            self._finish(None, None)
+            return
+        img = _qimage_to_pil(full_img.copy(phys))
+        screen_top_left = self._screen.geometry().topLeft()
+        global_rect = QRect(screen_top_left + r.topLeft(), r.size())
         self._finish(global_rect, img)
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape:
             self._finish(None, None)
 
-    def _finish(self, rect, img):
+    def _finish(self, rect: QRect | None, img: Image.Image | None):
         self.sel_rect = rect
         self.cropped_image = img
-        self._rubber.hide()
         self.close()
         if self._loop.isRunning():
             self._loop.quit()
 
 
-def select_and_capture():
+def select_and_capture() -> tuple[Image.Image, QRect] | None:
     """영역 선택 후 (PIL.Image, 전역 QRect) 반환. 취소 시 None."""
     sel = RegionSelector()
     rect = sel.get_selection()
