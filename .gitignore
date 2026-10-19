@@ -2,8 +2,9 @@
 .env
 *.key
 
-# --- Claude Code 하네스 내부 파일 (프로젝트 코드 아님) ---
+# --- Claude Code / Superpowers 하네스 내부 파일 ---
 .claude/
+.superpowers/
 
 # --- python ---
 .venv/
