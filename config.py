@@ -102,5 +102,5 @@ OPENAI_MODEL = os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip() or D
 ONE_SHOT_MODE = _env_bool("ONE_SHOT_MODE", True)
 
 # 비전 LLM 전송 이미지 최적화 설정 (긴 변 최대 픽셀, WebP 품질)
-VISION_MAX_DIM = _env_int("VISION_MAX_DIM", 1280)
-VISION_WEBP_QUALITY = _env_int("VISION_WEBP_QUALITY", 85)
+VISION_MAX_DIM = _env_int("VISION_MAX_DIM", 1080)
+VISION_WEBP_QUALITY = _env_int("VISION_WEBP_QUALITY", 80)

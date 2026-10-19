@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -261,6 +262,7 @@ class GeminiExplainer(Explainer):
             or self._model
         )
         self._text_cache = _LRUCache(256)
+        self._image_cache = _LRUCache(64)
 
     def _gen(self, contents, model: str | None = None, json_mode: bool = False) -> str:
         from google.genai import types
@@ -303,9 +305,16 @@ class GeminiExplainer(Explainer):
         from google.genai import types
 
         img_bytes, mime_type = encode_image_for_vision(image)
+        img_hash = hashlib.md5(img_bytes).hexdigest()
+        cached = self._image_cache.get(img_hash)
+        if isinstance(cached, SceneAnalysis):
+            return cached
+
         part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
         raw = self._gen([part, ONE_SHOT_VISION_PROMPT], model=self._vision_model, json_mode=True)
         scene = parse_scene_json(raw)
+        if scene.sentence or scene.translation:
+            self._image_cache.put(img_hash, scene)
         self._warm_cache(scene)
         return scene
 
@@ -361,6 +370,7 @@ class OpenAICompatExplainer(Explainer):
         )
         self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
         self._text_cache = _LRUCache(256)
+        self._image_cache = _LRUCache(64)
 
     def _chat(self, messages: list[dict], json_mode: bool = False) -> str:
         url = f"{self._base_url}/chat/completions"
@@ -419,6 +429,11 @@ class OpenAICompatExplainer(Explainer):
 
     def analyze_image(self, image) -> SceneAnalysis:
         img_bytes, mime_type = encode_image_for_vision(image)
+        img_hash = hashlib.md5(img_bytes).hexdigest()
+        cached = self._image_cache.get(img_hash)
+        if isinstance(cached, SceneAnalysis):
+            return cached
+
         b64 = base64.b64encode(img_bytes).decode("ascii")
         messages = [
             {
@@ -434,6 +449,8 @@ class OpenAICompatExplainer(Explainer):
         ]
         raw = self._chat(messages, json_mode=True)
         scene = parse_scene_json(raw)
+        if scene.sentence or scene.translation:
+            self._image_cache.put(img_hash, scene)
         self._warm_cache(scene)
         return scene
 
