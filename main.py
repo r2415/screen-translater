@@ -164,6 +164,9 @@ def main() -> int:
             state["busy"] = False
             return
         image, rect = res
+        # 0.1초 즉각 로딩 오버레이 팝업
+        overlay.show_loading(rect)
+        QApplication.processEvents()
         threading.Thread(target=_ocr_worker, args=(image, rect), daemon=True).start()
 
     def _ocr_worker(image, rect) -> None:
@@ -175,6 +178,13 @@ def main() -> int:
                 bridge.capture_failed.emit("")
                 return
             bridge.result.emit(text, morphs, rect, translation)
+            # 번역문 및 단어 칩 표시 후 백그라운드에서 문맥 설명 프리페치 가동
+            if explainer is not None and hasattr(explainer, "prefetch_explanations") and morphs:
+                threading.Thread(
+                    target=explainer.prefetch_explanations,
+                    args=(text, morphs),
+                    daemon=True,
+                ).start()
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             bridge.capture_failed.emit(str(e))
@@ -188,6 +198,7 @@ def main() -> int:
     def on_capture_failed(msg) -> None:  # GUI 스레드
         if msg:
             print(f"캡처/인식 실패: {msg}", file=sys.stderr)
+        overlay.hide()
         state["busy"] = False
 
     def open_review() -> None:

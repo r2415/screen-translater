@@ -28,25 +28,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from morph.tokenizer import format_ruby_text
 from review.store import Saved
 
 _PUNCT_POS = {"補助記号", "記号", "空白"}
 
 _STYLE = """
-#card { background: rgba(24,26,34,244); border: 1px solid rgba(120,135,170,135); border-radius: 16px; }
-#sentence { color:#eef0f6; font-size:23px; font-weight:600; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#transText { color:#9fd4ff; font-size:19px; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; padding: 2px 0; }
-#chip { background: rgba(48,52,66,232); border:1px solid rgba(115,128,160,95); border-radius:11px; }
-#chip:hover { background: rgba(70,78,98,242); border:1px solid rgba(150,175,230,190); }
-#chip[selected="true"] { background: rgba(62,82,122,245); border:1.5px solid rgba(140,190,255,235); }
+#card { background: rgba(18,22,34,242); border: 1px solid rgba(100,140,240,110); border-radius: 16px; box-shadow: 0 8px 32px rgba(0,0,0,0.5); }
+#sentence { color:#ffffff; font-size:22px; font-weight:600; font-family:'Yu Gothic UI','Meiryo',sans-serif; line-height: 1.6; }
+#transText { color:#7dcfff; font-size:18px; font-weight:500; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; padding: 4px 0; }
+#chip { background: rgba(30,36,56,220); border:1px solid rgba(122,162,247,95); border-radius:10px; }
+#chip:hover { background: rgba(45,55,85,238); border:1px solid rgba(140,185,255,190); }
+#chip[selected="true"] { background: rgba(45,60,95,245); border:1.5px solid rgba(122,162,247,240); }
 #chip[saved="true"] { border:1px solid rgba(235,190,90,185); }
-#reading { color:#8fb6ff; font-size:15px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#surface { color:#ffffff; font-size:27px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#panel { background: rgba(18,20,27,242); border:1px solid rgba(95,108,142,120); border-radius:12px; }
-#detailTitle { color:#ffffff; font-size:25px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#detailKanji { color:#ffd9a0; font-size:18px; font-family:'Malgun Gothic','Yu Gothic UI','Meiryo',sans-serif; }
-#detailLlm { color:#b7f5c8; font-size:20px; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; }
-#hint { color:#9aa0ad; font-size:14px; font-family:'Malgun Gothic',sans-serif; }
+#reading { color:#8fb6ff; font-size:14px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#surface { color:#ffffff; font-size:25px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#panel { background: rgba(13,16,26,242); border:1px solid rgba(122,162,247,75); border-radius:12px; }
+#detailTitle { color:#ffffff; font-size:23px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#detailKanji { color:#ffd9a0; font-size:17px; font-family:'Malgun Gothic','Yu Gothic UI','Meiryo',sans-serif; }
+#detailLlm { color:#9ece6a; font-size:19px; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; line-height: 1.4; }
+#hint { color:#9aa5ce; font-size:13px; font-family:'Malgun Gothic',sans-serif; }
 #addBtn { background: rgba(52,115,84,238); color:#eaffea; border:1px solid rgba(115,195,145,165); border-radius:8px; padding:7px 18px; font-size:16px; font-family:'Malgun Gothic',sans-serif; }
 #addBtn:hover { background: rgba(66,142,104,245); }
 #addBtn:disabled { background: rgba(48,53,64,175); color:#8a9aa0; border:1px solid rgba(85,95,115,90); }
@@ -269,17 +270,37 @@ class Overlay(QWidget):
         self._panel.hide()
         v.addWidget(self._panel)
 
+        self._is_loading: bool = False
         self.setStyleSheet(_STYLE)
 
-    # ---------- 결과 표시 ----------
+    # ---------- 로딩 및 결과 표시 ----------
+    def show_loading(self, rect: QRect) -> None:
+        """캡처 완료 직후(0.1s) 캡처 위치에 로딩 오버레이 창을 즉시 표시."""
+        self._is_loading = True
+        self._last_anchor_rect = rect
+        self._text.setText("<span style='color:#7aa2f7;font-size:18px;'>⚡ <b>인식 및 번역 중…</b></span>")
+        self._trans_label.clear()
+        self._trans_label.hide()
+        self._trans_btn.hide()
+        self._panel.hide()
+        self._chip_host.hide()
+        self._place(rect)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
     def show_result(self, text: str, morphs: list, rect: QRect, translation: str = ""):
+        self._is_loading = False
         self._sentence = text
         self._last_anchor_rect = rect
-        self._text.setText(text)
+        # 한자 위 요미가나(루비) HTML 적용
+        ruby_html = format_ruby_text(text, morphs)
+        self._text.setText(ruby_html)
         self._panel.hide()
         self._current_saved = None
         self._active_key = ""
         self._selected_idx = -1
+        self._chip_host.show()
 
         # 번역 표시 처리: 원샷 결과나 캐시에 번역이 있으면 즉시 표시하고 버튼은 숨김
         cached_tr = (translation or "").strip() or self._trans_cache.get(text, "")
@@ -311,10 +332,13 @@ class Overlay(QWidget):
             except Exception:
                 saved_lemmas = set()
 
-        # 구두점은 단어 칩에서 제외(상단 원문에서 이미 보임). 단, 모든 토큰이 기호면 유지.
+        # 구두점 및 1글자 단순 조사는 단어 칩에서 제외(상단 원문에서 이미 보임).
+        _single_char_particles = {"の", "が", "は", "を", "に", "で", "と", "も", "へ", "か", "や"}
         display_morphs = [
             m for m in morphs
-            if not getattr(m, "is_punct", False) and getattr(m, "pos", "") not in _PUNCT_POS
+            if not getattr(m, "is_punct", False)
+            and getattr(m, "pos", "") not in _PUNCT_POS
+            and not (len(getattr(m, "surface", "")) == 1 and (getattr(m, "pos", "") == "助詞" or getattr(m, "pos", "").startswith("助詞") or getattr(m, "surface", "") in _single_char_particles))
         ]
         if not display_morphs:
             display_morphs = list(morphs)
@@ -442,7 +466,7 @@ class Overlay(QWidget):
                 self._d_llm.setText("한국어 설명: .env 에 GEMINI_API_KEY 또는 OPENAI_API_KEY 를 넣으면 표시됨")
         else:
             prefix = f"[사전] {dict_gloss}\n" if dict_gloss else ""
-            self._d_llm.setText(f"{prefix}한국어 설명: 불러오는 중…")
+            self._d_llm.setText(f"{prefix}⏳ 문맥 설명 생성 중… (완료 시 즉시 갱신)")
             threading.Thread(
                 target=self._llm_worker, args=(key, m.lemma, self._sentence), daemon=True
             ).start()

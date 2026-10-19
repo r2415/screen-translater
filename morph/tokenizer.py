@@ -190,3 +190,42 @@ def tokenize(
             merged.append(morph)
 
     return merged
+
+
+def has_kanji(text: str) -> bool:
+    """텍스트에 한자가 포함되어 있는지 판별."""
+    return any("\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf" for ch in text)
+
+
+def format_ruby_text(sentence: str, morphs: list[Morpheme]) -> str:
+    """본문 문장에서 한자가 포함된 단어에 <ruby>표면형<rt>읽기</rt></ruby> 태그를 적용해 반환.
+
+    한자가 없거나 읽기가 표면형과 동일한 단어, 또는 단순 기호/조사는 원형 그대로 유지.
+    """
+    if not sentence:
+        return ""
+    if not morphs:
+        return sentence
+
+    curr_pos = 0
+    pieces = []
+
+    for m in morphs:
+        surf = getattr(m, "surface", "")
+        if not surf:
+            continue
+        idx = sentence.find(surf, curr_pos)
+        if idx != -1:
+            pieces.append(sentence[curr_pos:idx])
+            reading = getattr(m, "reading", "")
+            valid_reading = reading and reading != "*" and reading != surf
+            if has_kanji(surf) and valid_reading:
+                pieces.append(f"<ruby>{surf}<rt>{reading}</rt></ruby>")
+            else:
+                pieces.append(surf)
+            curr_pos = idx + len(surf)
+
+    if curr_pos < len(sentence):
+        pieces.append(sentence[curr_pos:])
+
+    return "".join(pieces) if pieces else sentence
