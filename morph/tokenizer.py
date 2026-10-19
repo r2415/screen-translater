@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import html
 from dataclasses import dataclass
 
 _PUNCT_POS = {"補助記号", "記号", "空白"}
@@ -205,7 +206,7 @@ def format_ruby_text(sentence: str, morphs: list[Morpheme]) -> str:
     if not sentence:
         return ""
     if not morphs:
-        return sentence
+        return html.escape(sentence)
 
     curr_pos = 0
     pieces = []
@@ -216,16 +217,18 @@ def format_ruby_text(sentence: str, morphs: list[Morpheme]) -> str:
             continue
         idx = sentence.find(surf, curr_pos)
         if idx != -1:
-            pieces.append(sentence[curr_pos:idx])
+            if idx > curr_pos:
+                pieces.append(html.escape(sentence[curr_pos:idx]))
             reading = getattr(m, "reading", "")
             valid_reading = reading and reading != "*" and reading != surf
+            esc_surf = html.escape(surf)
             if has_kanji(surf) and valid_reading:
-                pieces.append(f"<ruby>{surf}<rt>{reading}</rt></ruby>")
+                pieces.append(f"<ruby>{esc_surf}<rt>{html.escape(reading)}</rt></ruby>")
             else:
-                pieces.append(surf)
+                pieces.append(esc_surf)
             curr_pos = idx + len(surf)
 
     if curr_pos < len(sentence):
-        pieces.append(sentence[curr_pos:])
+        pieces.append(html.escape(sentence[curr_pos:]))
 
-    return "".join(pieces) if pieces else sentence
+    return "".join(pieces) if pieces else html.escape(sentence)

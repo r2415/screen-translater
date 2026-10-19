@@ -427,6 +427,10 @@ class Overlay(QWidget):
             dict_gloss = self._dict.lookup_word(m.lemma, m.surface)
 
         cached_meaning = self._llm_cache.get(key) or getattr(m, "meaning", "")
+        if not cached_meaning and self._explainer is not None:
+            fn = getattr(self._explainer, "get_cached_explanation", None)
+            if fn is not None:
+                cached_meaning = fn(m.lemma, self._sentence) or fn(m.surface, self._sentence) or ""
         if cached_meaning:
             self._llm_cache[key] = cached_meaning
 
@@ -523,6 +527,28 @@ class Overlay(QWidget):
             if ok and self._current_saved is not None:
                 self._current_saved.explanation = text
             self._relayout()
+
+    def update_prefetched_explanations(self, sentence: str, explanations: dict[str, str]) -> None:
+        """백그라운드 프리페치가 완료되었을 때 캐시 적재 및 현재 열려있는 칩의 설명 실시간 갱신."""
+        if not explanations:
+            return
+        for word, exp in explanations.items():
+            if exp:
+                self._llm_cache[f"{word}|{sentence}"] = exp
+        # 현재 선택된 단어가 이 문장의 단어이고 설명 패널이 열려 있으면 즉시 갱신
+        if self._sentence == sentence and self._active_key in self._llm_cache:
+            val = self._llm_cache[self._active_key]
+            if val and self._panel.isVisible():
+                dict_gloss = ""
+                if self._current_saved and self._current_saved.gloss:
+                    dict_gloss = self._current_saved.gloss
+                if dict_gloss and dict_gloss not in val:
+                    self._d_llm.setText(f"{val}\n[사전] {dict_gloss}")
+                else:
+                    self._d_llm.setText(val)
+                if self._current_saved:
+                    self._current_saved.explanation = val
+                self._relayout()
 
     # ---------- 문장 전체 번역 ----------
     def _on_translate_clicked(self):
@@ -660,6 +686,8 @@ class Overlay(QWidget):
         k = e.key()
         if k == Qt.Key.Key_Escape:
             self.hide()
+            return
+        if self._is_loading:
             return
         # 숫자키 1~9로 단어 칩 바로 선택
         if Qt.Key.Key_1 <= k <= Qt.Key.Key_9:

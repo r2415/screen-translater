@@ -231,6 +231,23 @@ def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
     return SceneAnalysis(sentence=sentence, translation=translation, morphs=morphs)
 
 
+_SINGLE_CHAR_PARTICLES = {"の", "が", "は", "を", "に", "で", "と", "も", "へ", "か", "や"}
+
+
+def _is_skip_prefetch_word(w: Morpheme) -> bool:
+    if getattr(w, "is_punct", False):
+        return True
+    pos = getattr(w, "pos", "") or ""
+    if pos in ("補助記号", "記号", "空白") or is_punct_token(getattr(w, "surface", ""), pos):
+        return True
+    surf = (getattr(w, "surface", "") or "").strip()
+    if not surf:
+        return True
+    if len(surf) == 1 and (pos == "助詞" or pos.startswith("助詞") or surf in _SINGLE_CHAR_PARTICLES):
+        return True
+    return False
+
+
 class Explainer(ABC):
     @abstractmethod
     def explain(self, word: str, sentence: str) -> str: ...
@@ -249,6 +266,10 @@ class Explainer(ABC):
     def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
         """문장 내 핵심 단어들의 문맥 설명을 백그라운드 1회 배치 호출로 미리 캐시에 적재."""
         return {}
+
+    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
+        """캐시에 이미 적재된 한국어 설명이 있으면 동기 반환, 없으면 None."""
+        return None
 
 
 class GeminiExplainer(Explainer):
@@ -316,12 +337,18 @@ class GeminiExplainer(Explainer):
             self._text_cache.put(cache_key, res)
         return res
 
+    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
+        cached = self._text_cache.get(f"exp:{word}|{sentence}")
+        return cached if isinstance(cached, str) else None
+
     def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
         sentence = (sentence or "").strip()
         if not sentence or not words:
             return {}
         targets = []
         for w in words:
+            if _is_skip_prefetch_word(w):
+                continue
             lemma = getattr(w, "lemma", "") or getattr(w, "surface", "")
             if lemma and not self._text_cache.get(f"exp:{lemma}|{sentence}"):
                 targets.append(lemma)
@@ -338,12 +365,16 @@ class GeminiExplainer(Explainer):
             return {}
         result = {}
         for w in words:
+            if _is_skip_prefetch_word(w):
+                continue
             val = data.get(w.lemma) or data.get(w.surface)
             if val and isinstance(val, str):
                 cleaned = val.strip()
                 result[w.lemma] = cleaned
-                self._text_cache.put(f"exp:{w.lemma}|{sentence}", cleaned)
-                self._text_cache.put(f"exp:{w.surface}|{sentence}", cleaned)
+                if w.lemma:
+                    self._text_cache.put(f"exp:{w.lemma}|{sentence}", cleaned)
+                if w.surface:
+                    self._text_cache.put(f"exp:{w.surface}|{sentence}", cleaned)
         return result
 
     def analyze_image(self, image) -> SceneAnalysis:
@@ -472,12 +503,18 @@ class OpenAICompatExplainer(Explainer):
             self._text_cache.put(cache_key, res)
         return res
 
+    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
+        cached = self._text_cache.get(f"exp:{word}|{sentence}")
+        return cached if isinstance(cached, str) else None
+
     def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
         sentence = (sentence or "").strip()
         if not sentence or not words:
             return {}
         targets = []
         for w in words:
+            if _is_skip_prefetch_word(w):
+                continue
             lemma = getattr(w, "lemma", "") or getattr(w, "surface", "")
             if lemma and not self._text_cache.get(f"exp:{lemma}|{sentence}"):
                 targets.append(lemma)
@@ -494,12 +531,16 @@ class OpenAICompatExplainer(Explainer):
             return {}
         result = {}
         for w in words:
+            if _is_skip_prefetch_word(w):
+                continue
             val = data.get(w.lemma) or data.get(w.surface)
             if val and isinstance(val, str):
                 cleaned = val.strip()
                 result[w.lemma] = cleaned
-                self._text_cache.put(f"exp:{w.lemma}|{sentence}", cleaned)
-                self._text_cache.put(f"exp:{w.surface}|{sentence}", cleaned)
+                if w.lemma:
+                    self._text_cache.put(f"exp:{w.lemma}|{sentence}", cleaned)
+                if w.surface:
+                    self._text_cache.put(f"exp:{w.surface}|{sentence}", cleaned)
         return result
 
     def analyze_image(self, image) -> SceneAnalysis:
@@ -624,6 +665,14 @@ class GeminiFallbackExplainer(Explainer):
 
     def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
         return self._fb.run(lambda b: b.prefetch_explanations(sentence, words))
+
+    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
+        free_fn = getattr(self._fb._free, "get_cached_explanation", None)
+        res = free_fn(word, sentence) if free_fn else None
+        if not res and self._fb._paid:
+            paid_fn = getattr(self._fb._paid, "get_cached_explanation", None)
+            res = paid_fn(word, sentence) if paid_fn else None
+        return res
 
 
 def _is_quota_error(e: Exception) -> bool:

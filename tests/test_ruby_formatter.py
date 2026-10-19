@@ -27,5 +27,18 @@ class TestRubyFormatter(unittest.TestCase):
         html_out = format_ruby_text(sentence, morphs)
         self.assertEqual(html_out, "あいうえお")
 
+    def test_escapes_html_characters(self):
+        sentence = "<君 & 僕>"
+        morphs = [
+            Morpheme(surface="君", lemma="君", reading="きみ", pos="名詞"),
+            Morpheme(surface="僕", lemma="僕", reading="ぼく", pos="名詞"),
+        ]
+        html_out = format_ruby_text(sentence, morphs)
+        self.assertIn("&lt;", html_out)
+        self.assertIn("&amp;", html_out)
+        self.assertIn("&gt;", html_out)
+        self.assertIn("<ruby>君<rt>きみ</rt></ruby>", html_out)
+        self.assertIn("<ruby>僕<rt>ぼく</rt></ruby>", html_out)
+
 if __name__ == "__main__":
     unittest.main()

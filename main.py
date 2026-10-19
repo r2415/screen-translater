@@ -71,6 +71,7 @@ class Bridge(QObject):
     quit = Signal()
     result = Signal(str, object, object, str)  # (text, morphs, rect, translation)
     capture_failed = Signal(str)               # 인식 실패/빈결과 — GUI 에서 busy 해제
+    prefetch_done = Signal(str, object)        # (sentence, dict[str, str]) 백그라운드 프리페치 완료
 
 
 def _analyze_capture(image, ocr, explainer, one_shot: bool):
@@ -180,8 +181,16 @@ def main() -> int:
             bridge.result.emit(text, morphs, rect, translation)
             # 번역문 및 단어 칩 표시 후 백그라운드에서 문맥 설명 프리페치 가동
             if explainer is not None and hasattr(explainer, "prefetch_explanations") and morphs:
+                def _prefetch_task(sent: str, m_list: list):
+                    try:
+                        res = explainer.prefetch_explanations(sent, m_list)
+                        if res:
+                            bridge.prefetch_done.emit(sent, res)
+                    except Exception as ex:  # noqa: BLE001
+                        print(f"프리페치 실패: {ex}", file=sys.stderr)
+
                 threading.Thread(
-                    target=explainer.prefetch_explanations,
+                    target=_prefetch_task,
                     args=(text, morphs),
                     daemon=True,
                 ).start()
@@ -217,6 +226,7 @@ def main() -> int:
     bridge.quit.connect(app.quit)
     bridge.result.connect(on_result)
     bridge.capture_failed.connect(on_capture_failed)
+    bridge.prefetch_done.connect(overlay.update_prefetched_explanations)
 
     listener = keyboard.GlobalHotKeys({
         CAPTURE_HOTKEY: bridge.capture.emit,
