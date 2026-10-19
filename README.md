@@ -23,8 +23,14 @@ Alt+C (영역 드래그)
 | 전역 핫키 | pynput |
 
 ## 요구사항
-- **Windows 10/11**
+- **Windows 10/11** (권장 및 공식 지원 대상)
 - **Python 3.11** (python.org 64bit — Microsoft Store 빌드는 PyTorch DLL 로드 실패)
+
+> ⚠️ **모바일 리눅스(Android / Termux) 환경 안내**:
+> 본 도구는 데스크톱 GUI 환경(X11/Display, 전역 핫키 `pynput`, 화면 캡처 `mss`)에 특화되어 있어, Android/Termux 모바일 콘솔 환경에서는 다음 제약이 있습니다:
+> - **화면 캡처 & 핫키 제한**: Android 샌드박스 정책상 다른 앱 화면 캡처 및 전역 핫키 가로채기 불가 (별도 MediaProjection 구현 필요).
+> - **GUI 디스플레이 부재**: X11 서버(`Termux-X11` 또는 VNC) 없이 PySide6 그래픽 창 직접 렌더링 불가.
+> - 모바일 리눅스에서는 단위 테스트(헤드리스 Mock 기반) 및 파서/API 백엔드 개발 목적으로만 동작합니다.
 
 ## 설치
 ```powershell

@@ -105,3 +105,19 @@
 - Qt QLabel에서의 루비(Ruby/Furigana) 렌더링 최적 구현 방식 (HTML `<ruby><rt>` 지원 여부에 따라 서브스팬 레이아웃 또는 QPainter/RichText 폴백 결정).
 - 백그라운드 프리페치 호출 시 단어별 개별 요청 vs 한 문장의 단어 일괄 배치 요청 중 API 효율성에 따른 최종 형태 결정.
 - 세부 CSS 여백 및 폰트 크기 미세 조정.
+
+---
+
+## 6. 모바일 리눅스(Android/Termux) 환경 제약 사항 (Mobile Linux Limitations)
+
+본 프로젝트는 데스크톱(Windows/Linux GUI) 환경을 주 타깃으로 개발되었으나, 모바일 리눅스(Android/Termux) 환경에서 실행하거나 테스트할 경우 다음과 같은 기술적 제약이 존재함:
+
+1. **GUI 디스플레이 제약 (PySide6 / Qt)**:
+   - Android 기본 콘솔에는 X11/Wayland 디스플레이 서버가 없으므로 GUI 창을 직접 띄울 수 없음.
+   - 모바일에서 실행하려면 `Termux-X11` 또는 VNC 환경이 필수이며, 테스트 실행 시에는 `QT_QPA_PLATFORM=offscreen` 또는 모의(Mock) 객체를 사용해야 함.
+2. **화면 캡처 및 전역 핫키 제약 (`pynput`, `mss`)**:
+   - Android의 보안 샌드박스 정책으로 인해 데스크톱용 라이브러리(`pynput`, `mss`)가 외부 앱의 화면을 직접 캡처하거나 백그라운드 전역 키를 감지할 수 없음 (Android MediaProjection API 또는 루트 권한 필요).
+3. **로컬 무거운 딥러닝 모델 부하 (PyTorch / manga-ocr)**:
+   - 모바일 기기의 메모리 및 발열 제한으로 인해 로컬 PyTorch 모델 구동 시 Android LMK(Low Memory Killer)에 의해 프로세스가 강제 종료될 위험이 큼. 클라우드 비전 API 사용이 강력히 권장됨.
+4. **파일시스템 권한 제약 (`/storage/emulated/0`)**:
+   - Android 공유 저장소는 Unix 파일 퍼미션(`chmod 600`), 소켓, 심볼릭 링크를 온전히 지원하지 않음. 런타임 소켓, DB, 캐시는 Termux 내부 홈 디렉터리(`$HOME`)에 보관해야 함.
