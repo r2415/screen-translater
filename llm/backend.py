@@ -53,27 +53,25 @@ TRANSLATE_PROMPT = (
 )
 
 ONE_SHOT_VISION_PROMPT = (
-    "이미지에 보이는 일본어 텍스트를 전사하고 한국어로 번역한 뒤, 학습용 어절/단어 단위로 분석해 JSON으로만 답해줘.\n"
+    "이미지에 보이는 일본어 텍스트를 전사하고 한국어로 번역한 뒤, 핵심 단어를 추출해 JSON으로 답해줘.\n"
     "규칙:\n"
-    "1. sentence: 이미지의 일본어 원문 그대로 전사 (한 문장이 여러 줄로 접혀 있으면 한 줄로 잇고, 서로 다른 대사·말풍선만 \\n 으로 구분. 후리가나는 제외).\n"
+    "1. sentence: 이미지의 일본어 원문 그대로 전사 (한 문장이 여러 줄로 접혀 있으면 한 줄로 잇고, 서로 다른 대사·말풍선만 \\n 구분. 후리가나는 제외).\n"
     "2. translation: 문맥에 맞는 자연스러운 한국어 번역 (강조 기호 없이).\n"
-    "3. words: 문장을 구성하는 주요 단어·구절 배열 (구두점 제외, 동사·형용사 활용형은 어미까지 한 덩어리로 묶음. 예: 食べちゃった -> s:'食べちゃった', l:'食べる', r:'たべちゃった', p:'動詞', m:'먹어버렸다 (완료·아쉬움)').\n"
-    "   - s: 문장 내 표면형\n"
-    "   - l: 사전 기본형(표제어)\n"
-    "   - r: 히라가나 읽기\n"
-    "   - p: 품사(名詞, 動詞, 形容詞, 副詞, 助詞, 表現 등)\n"
-    "   - m: 이 문맥에서의 한국어 뜻과 활용/뉘앙스 1줄 설명 (한자어면 한국 한자음 포함)\n"
-    "일본어 텍스트가 전혀 없으면 sentence, translation을 빈 문자열로, words를 빈 배열로 반환해.\n"
-    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"...","m":"..."}]}'
+    "3. words: 학습 가치가 있는 주요 어절/단어 배열.\n"
+    "   - 필수 제외: 1글자 단순 조사(の, が, は, を, に, で, と 등) 및 단순 구두점은 절대 포함하지 말 것.\n"
+    "   - 동사·형용사 활용형은 어미까지 한 덩어리로 묶음 (예: 食べちゃった -> s:'食べちゃった', l:'食べる', r:'たべちゃった', p:'動詞').\n"
+    "   - s: 문장 내 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사\n"
+    "일본어 텍스트가 없으면 sentence, translation은 빈 문자열, words는 빈 배열로 반환.\n"
+    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"..."}]}'
 )
 
 ONE_SHOT_TEXT_PROMPT = (
-    "다음 일본어 문장을 자연스러운 한국어로 번역하고, 학습용 어절/단어 단위로 분석해 JSON으로만 답해줘.\n"
+    "다음 일본어 문장을 자연스러운 한국어로 번역하고, 핵심 단어를 추출해 JSON으로 답해줘.\n"
     "규칙:\n"
     "1. translation: 문맥에 맞는 자연스러운 한국어 번역 (강조 기호 없이).\n"
-    "2. words: 문장을 구성하는 주요 단어·구절 배열 (구두점 제외, 동사·형용사 활용형은 어미까지 한 덩어리로 묶음).\n"
-    "   - s: 문장 내 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻·설명(한자음 포함)\n"
-    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"...","m":"..."}]}\n'
+    "2. words: 학습 가치가 있는 주요 어절/단어 배열 (1글자 단순 조사 및 구두점 제외, 동사·형용사 활용형은 한 덩어리).\n"
+    "   - s: 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사\n"
+    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"..."}]}\n'
     "문장: {sentence}"
 )
 
@@ -186,6 +184,7 @@ def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
 
     words_raw = data.get("words")
     morphs: list[Morpheme] = []
+    _single_char_particles = {"の", "が", "は", "を", "に", "で", "と", "も", "へ", "か", "や"}
     if isinstance(words_raw, list):
         for item in words_raw:
             if not isinstance(item, dict):
@@ -193,14 +192,17 @@ def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
             surface = str(item.get("s") or item.get("surface") or "").strip()
             if not surface:
                 continue
+            pos = str(item.get("p") or item.get("pos") or "").strip()
+            if pos == "*":
+                pos = ""
+            # 1글자 단순 조사(の, が, は, を, に, で, と 등)는 칩 및 단어 목록에서 제외
+            if len(surface) == 1 and (pos == "助詞" or pos.startswith("助詞") or surface in _single_char_particles):
+                continue
             lemma = str(item.get("l") or item.get("lemma") or surface).strip()
             if not lemma or lemma == "*":
                 lemma = surface
             reading_raw = str(item.get("r") or item.get("reading") or surface).strip()
             reading = to_hiragana(reading_raw) if reading_raw and reading_raw != "*" else surface
-            pos = str(item.get("p") or item.get("pos") or "").strip()
-            if pos == "*":
-                pos = ""
             meaning = str(item.get("m") or item.get("meaning") or item.get("explanation") or "").strip()
             punct = is_punct_token(surface, pos)
             morphs.append(
