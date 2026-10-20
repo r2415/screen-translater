@@ -8,8 +8,6 @@
 
 from __future__ import annotations
 
-from functools import partial
-
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -145,12 +143,14 @@ class ReviewWindow(QWidget):
 
         star = QPushButton("★" if r["starred"] else "☆")
         star.setFlat(True)
-        star.clicked.connect(partial(self._toggle_star, row_id, not r["starred"]))
+        star.clicked.connect(
+            lambda _checked=False, rid=row_id, val=not r["starred"]: self._toggle_star(rid, val)
+        )
         self._table.setCellWidget(i, 8, star)
 
         dele = QPushButton("✕")
         dele.setFlat(True)
-        dele.clicked.connect(partial(self._delete, row_id))
+        dele.clicked.connect(lambda _checked=False, rid=row_id: self._delete(rid))
         self._table.setCellWidget(i, 9, dele)
 
     def _on_item_changed(self, item: QTableWidgetItem):

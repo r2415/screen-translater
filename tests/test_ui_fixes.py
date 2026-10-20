@@ -1,0 +1,662 @@
+import inspect
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from morph.tokenizer import Morpheme
+from review.store import Saved, VocabStore
+
+
+def _install_qt_stubs_if_needed():
+    if "PySide6" in sys.modules:
+        return
+    try:
+        import PySide6  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    qt_mod = types.ModuleType("PySide6")
+    qt_core = types.ModuleType("PySide6.QtCore")
+    qt_gui = types.ModuleType("PySide6.QtGui")
+    qt_widgets = types.ModuleType("PySide6.QtWidgets")
+
+    class _SignalInstance:
+        def __init__(self, pass_checked: bool = False):
+            self._slots = []
+            self._pass_checked = pass_checked
+
+        def connect(self, slot):
+            self._slots.append(slot)
+
+        def emit(self, *args):
+            for slot in list(self._slots):
+                if self._pass_checked and not args:
+                    # Emulate libpyside QAbstractButton.clicked(bool checked = false):
+                    # 0-arg Python functions/methods get (), partial or >=1-arg callables get (False,)
+                    if hasattr(slot, "__code__"):
+                        bound = 1 if getattr(slot, "__self__", None) is not None else 0
+                        argcount = slot.__code__.co_argcount - bound
+                        has_varargs = bool(slot.__code__.co_flags & inspect.CO_VARARGS)
+                        if argcount == 0 and not has_varargs:
+                            slot()
+                            continue
+                    slot(False)
+                else:
+                    slot(*args)
+
+    class Signal:
+        def __init__(self, *_types):
+            self._name = ""
+
+        def __set_name__(self, owner, name):
+            self._name = f"_sig_{name}"
+
+        def __get__(self, instance, owner=None):
+            if instance is None:
+                return self
+            sig = getattr(instance, self._name, None)
+            if sig is None:
+                sig = _SignalInstance()
+                setattr(instance, self._name, sig)
+            return sig
+
+    class QObject:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class QPoint:
+        def __init__(self, x=0, y=0):
+            self._x = x
+            self._y = y
+
+        def x(self):
+            return self._x
+
+        def y(self):
+            return self._y
+
+        def __add__(self, other):
+            return QPoint(self._x + other.x(), self._y + other.y())
+
+        def __sub__(self, other):
+            return QPoint(self._x - other.x(), self._y - other.y())
+
+    class QSize:
+        def __init__(self, w=0, h=0):
+            self._w = w
+            self._h = h
+
+        def width(self):
+            return self._w
+
+        def height(self):
+            return self._h
+
+        def expandedTo(self, other):
+            return QSize(max(self._w, other.width()), max(self._h, other.height()))
+
+        def __iadd__(self, other):
+            self._w += other.width()
+            self._h += other.height()
+            return self
+
+    class QRect:
+        def __init__(self, *args):
+            if len(args) == 4:
+                self._x, self._y, self._w, self._h = args
+            elif len(args) == 2 and isinstance(args[0], QPoint) and isinstance(args[1], QSize):
+                self._x, self._y = args[0].x(), args[0].y()
+                self._w, self._h = args[1].width(), args[1].height()
+            else:
+                self._x = self._y = self._w = self._h = 0
+
+        def x(self):
+            return self._x
+
+        def y(self):
+            return self._y
+
+        def width(self):
+            return self._w
+
+        def height(self):
+            return self._h
+
+        def left(self):
+            return self._x
+
+        def top(self):
+            return self._y
+
+        def right(self):
+            return self._x + self._w
+
+        def bottom(self):
+            return self._y + self._h
+
+        def center(self):
+            return QPoint(self._x + self._w // 2, self._y + self._h // 2)
+
+        def adjusted(self, dx1, dy1, dx2, dy2):
+            return QRect(self._x + dx1, self._y + dy1, self._w + dx2 - dx1, self._h + dy2 - dy1)
+
+    class Qt:
+        class WindowType:
+            FramelessWindowHint = 1
+            WindowStaysOnTopHint = 2
+            Tool = 4
+
+        class WidgetAttribute:
+            WA_TranslucentBackground = 1
+
+        class FocusPolicy:
+            StrongFocus = 1
+            NoFocus = 0
+
+        class TextInteractionFlag:
+            TextSelectableByMouse = 1
+
+        class CursorShape:
+            PointingHandCursor = 1
+            CrossCursor = 2
+
+        class TextFormat:
+            RichText = 1
+            PlainText = 0
+
+        class AlignmentFlag:
+            AlignCenter = 1
+
+        class Orientation:
+            def __init__(self, v=0):
+                pass
+
+        class MouseButton:
+            LeftButton = 1
+            RightButton = 2
+
+        class Key:
+            Key_Escape = 27
+            Key_1 = 49
+            Key_2 = 50
+            Key_3 = 51
+            Key_9 = 57
+            Key_Left = 37
+            Key_Right = 39
+            Key_S = 83
+            Key_T = 84
+            Key_Return = 13
+            Key_Enter = 14
+            Key_Space = 32
+
+        class ItemDataRole:
+            UserRole = 32
+
+        class ItemFlag:
+            ItemIsEditable = 2
+
+    class _Style:
+        def unpolish(self, _w):
+            pass
+
+        def polish(self, _w):
+            pass
+
+    class _Margins:
+        def left(self):
+            return 0
+
+        def top(self):
+            return 0
+
+        def right(self):
+            return 0
+
+        def bottom(self):
+            return 0
+
+    class QWidget(QObject):
+        def __init__(self, parent=None):
+            super().__init__()
+            self._visible = False
+            self._enabled = True
+            self._props = {}
+            self._style = _Style()
+            self._layout = MagicMock()
+            self._pos = QPoint(0, 0)
+            self._w = 500
+            self._h = 200
+
+        def setWindowFlags(self, _f):
+            pass
+
+        def setAttribute(self, _a):
+            pass
+
+        def setFocusPolicy(self, _p):
+            pass
+
+        def setObjectName(self, _n):
+            pass
+
+        def setStyleSheet(self, _s):
+            pass
+
+        def setCursor(self, _c):
+            pass
+
+        def setSizePolicy(self, *_a):
+            pass
+
+        def setToolTip(self, _t):
+            pass
+
+        def setProperty(self, k, v):
+            self._props[k] = v
+
+        def property(self, k):
+            return self._props.get(k)
+
+        def style(self):
+            return self._style
+
+        def show(self):
+            self._visible = True
+
+        def hide(self):
+            self._visible = False
+
+        def close(self):
+            self._visible = False
+
+        def isVisible(self):
+            return self._visible
+
+        def setVisible(self, v):
+            self._visible = bool(v)
+
+        def setEnabled(self, v):
+            self._enabled = bool(v)
+
+        def isEnabled(self):
+            return self._enabled
+
+        def raise_(self):
+            pass
+
+        def activateWindow(self):
+            pass
+
+        def setFocus(self):
+            pass
+
+        def deleteLater(self):
+            pass
+
+        def layout(self):
+            return self._layout
+
+        def adjustSize(self):
+            pass
+
+        def setFixedWidth(self, w):
+            self._w = w
+
+        def width(self):
+            return self._w
+
+        def height(self):
+            return self._h
+
+        def move(self, *args):
+            if len(args) == 2:
+                self._pos = QPoint(args[0], args[1])
+            elif len(args) == 1:
+                self._pos = args[0]
+
+        def pos(self):
+            return self._pos
+
+        def setWindowTitle(self, _t):
+            pass
+
+        def resize(self, w, h):
+            self._w, self._h = w, h
+
+    class QFrame(QWidget):
+        pass
+
+    class QLabel(QWidget):
+        def __init__(self, text="", parent=None):
+            super().__init__(parent)
+            self._text = str(text)
+
+        def setText(self, t):
+            self._text = str(t)
+
+        def text(self):
+            return self._text
+
+        def clear(self):
+            self._text = ""
+
+        def setWordWrap(self, _w):
+            pass
+
+        def setTextInteractionFlags(self, _f):
+            pass
+
+        def setTextFormat(self, _f):
+            pass
+
+        def setAlignment(self, _a):
+            pass
+
+    class QPushButton(QWidget):
+        def __init__(self, text="", parent=None):
+            super().__init__(parent)
+            self._text = str(text)
+            self._checkable = False
+            self._checked = False
+            self.clicked = _SignalInstance(pass_checked=True)
+            self.toggled = _SignalInstance(pass_checked=True)
+
+        def setText(self, t):
+            self._text = str(t)
+
+        def text(self):
+            return self._text
+
+        def setCheckable(self, c):
+            self._checkable = bool(c)
+
+        def isChecked(self):
+            return self._checked
+
+        def setFlat(self, _f):
+            pass
+
+    class QLineEdit(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self._text = ""
+            self.textChanged = _SignalInstance()
+
+        def setPlaceholderText(self, _t):
+            pass
+
+        def text(self):
+            return self._text
+
+        def setText(self, t):
+            self._text = str(t)
+            self.textChanged.emit(self._text)
+
+    class QLayout(QObject):
+        def __init__(self, parent=None):
+            super().__init__()
+            self._margins = _Margins()
+
+        def setContentsMargins(self, *_a):
+            pass
+
+        def contentsMargins(self):
+            return self._margins
+
+        def setSpacing(self, _s):
+            pass
+
+        def addWidget(self, w, *_a):
+            item = MagicMock()
+            item.widget.return_value = w
+            item.sizeHint.return_value = QSize(80, 40)
+            item.minimumSize.return_value = QSize(40, 20)
+            if hasattr(self, "addItem"):
+                self.addItem(item)
+
+        def addLayout(self, _l):
+            pass
+
+        def addStretch(self, *_a):
+            pass
+
+        def setGeometry(self, _r):
+            pass
+
+    class QVBoxLayout(QLayout):
+        pass
+
+    class QHBoxLayout(QLayout):
+        pass
+
+    class QSizePolicy:
+        class Policy:
+            Expanding = 1
+            Preferred = 2
+
+    class QAbstractItemView:
+        class EditTrigger:
+            DoubleClicked = 1
+            EditKeyPressed = 2
+            NoEditTriggers = 0
+
+        class SelectionBehavior:
+            SelectRows = 1
+
+    class QHeaderView:
+        class ResizeMode:
+            Stretch = 1
+
+    class QTableWidgetItem:
+        def __init__(self, text=""):
+            self._text = str(text)
+            self._data = {}
+            self._flags = Qt.ItemFlag.ItemIsEditable
+            self._col = 0
+
+        def setData(self, role, val):
+            self._data[role] = val
+
+        def data(self, role):
+            return self._data.get(role)
+
+        def setToolTip(self, _t):
+            pass
+
+        def flags(self):
+            return self._flags
+
+        def setFlags(self, f):
+            self._flags = f
+
+        def text(self):
+            return self._text
+
+        def column(self):
+            return self._col
+
+    class QTableWidget(QWidget):
+        def __init__(self, rows=0, cols=0, parent=None):
+            super().__init__(parent)
+            self._rows = []
+            self._cols = cols
+            self.itemChanged = _SignalInstance()
+
+        def setHorizontalHeaderLabels(self, _l):
+            pass
+
+        def setEditTriggers(self, _t):
+            pass
+
+        def setSelectionBehavior(self, _b):
+            pass
+
+        def verticalHeader(self):
+            return MagicMock()
+
+        def horizontalHeader(self):
+            return MagicMock()
+
+        def setRowCount(self, n):
+            if n == 0:
+                self._rows.clear()
+
+        def rowCount(self):
+            return len(self._rows)
+
+        def insertRow(self, idx):
+            self._rows.insert(idx, {"items": {}, "widgets": {}})
+
+        def setItem(self, row, col, item):
+            item._col = col
+            self._rows[row]["items"][col] = item
+
+        def setCellWidget(self, row, col, widget):
+            self._rows[row]["widgets"][col] = widget
+
+        def cellWidget(self, row, col):
+            return self._rows[row]["widgets"].get(col)
+
+    class QFileDialog:
+        @staticmethod
+        def getSaveFileName(*_a):
+            return ("", "")
+
+    class QGuiApplication:
+        @staticmethod
+        def screenAt(_pos):
+            return None
+
+        @staticmethod
+        def primaryScreen():
+            return None
+
+    qt_core.QObject = QObject
+    qt_core.QPoint = QPoint
+    qt_core.QRect = QRect
+    qt_core.QSize = QSize
+    qt_core.Qt = Qt
+    qt_core.Signal = Signal
+
+    qt_gui.QGuiApplication = QGuiApplication
+
+    qt_widgets.QAbstractItemView = QAbstractItemView
+    qt_widgets.QFileDialog = QFileDialog
+    qt_widgets.QFrame = QFrame
+    qt_widgets.QHBoxLayout = QHBoxLayout
+    qt_widgets.QHeaderView = QHeaderView
+    qt_widgets.QLabel = QLabel
+    qt_widgets.QLayout = QLayout
+    qt_widgets.QLineEdit = QLineEdit
+    qt_widgets.QPushButton = QPushButton
+    qt_widgets.QSizePolicy = QSizePolicy
+    qt_widgets.QTableWidget = QTableWidget
+    qt_widgets.QTableWidgetItem = QTableWidgetItem
+    qt_widgets.QVBoxLayout = QVBoxLayout
+    qt_widgets.QWidget = QWidget
+
+    sys.modules["PySide6"] = qt_mod
+    sys.modules["PySide6.QtCore"] = qt_core
+    sys.modules["PySide6.QtGui"] = qt_gui
+    sys.modules["PySide6.QtWidgets"] = qt_widgets
+
+
+_install_qt_stubs_if_needed()
+
+from PySide6.QtCore import QRect, Qt  # noqa: E402
+from review.view import ReviewWindow  # noqa: E402
+from ui.overlay import Overlay  # noqa: E402
+
+
+class TestUiFixes(unittest.TestCase):
+    def test_overlay_sentence_has_no_unsupported_ruby_tags(self):
+        overlay = Overlay()
+        morphs = [
+            Morpheme(surface="君", lemma="君", reading="きみ", pos="名詞"),
+            Morpheme(surface="が", lemma="が", reading="が", pos="助詞"),
+            Morpheme(surface="好きだった", lemma="好きだ", reading="すきだった", pos="形容動詞"),
+        ]
+        overlay.show_result("君が好きだった", morphs, QRect(0, 0, 200, 50), translation="너를 좋아했어")
+        rendered = overlay._text.text()
+        self.assertNotIn("<ruby>", rendered)
+        self.assertNotIn("<rt>", rendered)
+        self.assertIn("君が好きだった", rendered)
+
+    def test_review_window_star_and_delete_buttons_handle_clicked_bool(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "test.db")
+            try:
+                store.save(Saved(lemma="食べる", surface="食べた", reading="たべた", pos="動詞"))
+                win = ReviewWindow(store)
+                win.reload()
+                self.assertEqual(win._table.rowCount(), 1)
+
+                # Star button is at column 8; clicked emits checked=False
+                star_btn = win._table.cellWidget(0, 8)
+                star_btn.clicked.emit()
+                self.assertEqual(store.all()[0]["starred"], 1)
+
+                # Delete button is at column 9; clicked emits checked=False
+                del_btn = win._table.cellWidget(0, 9)
+                del_btn.clicked.emit()
+                self.assertEqual(store.count(), 0)
+            finally:
+                store.close()
+
+    def test_prefetch_completes_pending_vocab_save(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "test.db")
+            try:
+                explainer = MagicMock()
+                explainer.get_cached_explanation.return_value = None
+                # Block single-word explain so prefetch resolves it first
+                overlay = Overlay(dictionary=None, explainer=explainer, vocab=store)
+                overlay._llm_worker = MagicMock()
+
+                m = Morpheme(surface="食べた", lemma="食べる", reading="たべた", pos="動詞")
+                overlay.show_result("ご飯を食べた", [m], QRect(0, 0, 200, 50), translation="밥을 먹었다")
+
+                # 1. User clicks word chip -> explanation not yet in cache
+                overlay._on_chip_clicked(m)
+                # 2. User immediately clicks "＋ 단어장 추가 (S)" while explanation is pending
+                overlay._on_add_clicked()
+                self.assertIn("食べる|ご飯を食べた", overlay._pending)
+                self.assertFalse(overlay._add_btn.isEnabled())
+
+                # 3. Background prefetch finishes and delivers explanation
+                overlay.update_prefetched_explanations("ご飯を食べた", {"食べる": "먹다 (과거형)"})
+
+                # Pending save must now be committed automatically
+                self.assertNotIn("食べる|ご飯を食べた", overlay._pending)
+                self.assertEqual(store.count(), 1)
+                self.assertEqual(store.all()[0]["explanation"], "먹다 (과거형)")
+                self.assertEqual(overlay._add_btn.text(), "✓ 추가됨")
+            finally:
+                store.close()
+
+    def test_esc_during_loading_cancels_subsequent_show_result(self):
+        overlay = Overlay()
+        rect = QRect(100, 100, 300, 80)
+        overlay.show_loading(rect)
+        self.assertTrue(overlay.isVisible())
+        self.assertTrue(overlay._is_loading)
+
+        # User presses ESC while loading
+        esc_event = MagicMock()
+        esc_event.key.return_value = Qt.Key.Key_Escape
+        overlay.keyPressEvent(esc_event)
+        self.assertFalse(overlay.isVisible())
+
+        # Background worker finishes later and calls show_result
+        m = Morpheme(surface="君", lemma="君", reading="きみ", pos="名詞")
+        overlay.show_result("君", [m], rect, translation="너")
+        # Overlay must remain hidden because user cancelled loading with ESC
+        self.assertFalse(overlay.isVisible())
+
+
+if __name__ == "__main__":
+    unittest.main()

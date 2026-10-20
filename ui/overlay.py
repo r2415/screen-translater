@@ -28,7 +28,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from morph.tokenizer import format_ruby_text
 from review.store import Saved
 
 _PUNCT_POS = {"補助記号", "記号", "空白"}
@@ -271,12 +270,15 @@ class Overlay(QWidget):
         v.addWidget(self._panel)
 
         self._is_loading: bool = False
+        self._cancelled: bool = False
+        self._inflight_keys: set[str] = set()
         self.setStyleSheet(_STYLE)
 
     # ---------- 로딩 및 결과 표시 ----------
     def show_loading(self, rect: QRect) -> None:
         """캡처 완료 직후(0.1s) 캡처 위치에 로딩 오버레이 창을 즉시 표시."""
         self._is_loading = True
+        self._cancelled = False
         self._last_anchor_rect = rect
         self._text.setText("<span style='color:#7aa2f7;font-size:18px;'>⚡ <b>인식 및 번역 중…</b></span>")
         self._trans_label.clear()
@@ -290,12 +292,15 @@ class Overlay(QWidget):
         self.activateWindow()
 
     def show_result(self, text: str, morphs: list, rect: QRect, translation: str = ""):
+        if self._cancelled:
+            self._is_loading = False
+            self._cancelled = False
+            return
         self._is_loading = False
         self._sentence = text
         self._last_anchor_rect = rect
-        # 한자 위 요미가나(루비) HTML 적용
-        ruby_html = format_ruby_text(text, morphs)
-        self._text.setText(ruby_html)
+        # Qt QLabel은 HTML5 <ruby>/<rt>를 지원하지 않아 본문이 뭉개지므로 깨끗한 원문 표시(후리가나는 하단 칩에 표시)
+        self._text.setText(html.escape(text).replace("\n", "<br>"))
         self._panel.hide()
         self._current_saved = None
         self._active_key = ""
@@ -471,9 +476,11 @@ class Overlay(QWidget):
         else:
             prefix = f"[사전] {dict_gloss}\n" if dict_gloss else ""
             self._d_llm.setText(f"{prefix}⏳ 문맥 설명 생성 중… (완료 시 즉시 갱신)")
-            threading.Thread(
-                target=self._llm_worker, args=(key, m.lemma, self._sentence), daemon=True
-            ).start()
+            if key not in self._inflight_keys:
+                self._inflight_keys.add(key)
+                threading.Thread(
+                    target=self._llm_worker, args=(key, m.lemma, self._sentence), daemon=True
+                ).start()
 
         self._panel.show()
         self._relayout()
@@ -511,6 +518,7 @@ class Overlay(QWidget):
         self._llm_sig.done.emit(key, txt, ok)
 
     def _on_llm_done(self, key: str, text: str, ok: bool):
+        self._inflight_keys.discard(key)
         if ok:
             self._llm_cache[key] = text
         pending = self._pending.pop(key, None)
@@ -534,7 +542,12 @@ class Overlay(QWidget):
             return
         for word, exp in explanations.items():
             if exp:
-                self._llm_cache[f"{word}|{sentence}"] = exp
+                key = f"{word}|{sentence}"
+                self._llm_cache[key] = exp
+                pending = self._pending.pop(key, None)
+                if pending is not None and self._vocab is not None:
+                    pending.explanation = exp
+                    self._commit_save(pending, announce=(key == self._active_key))
         # 현재 선택된 단어가 이 문장의 단어이고 설명 패널이 열려 있으면 즉시 갱신
         if self._sentence == sentence and self._active_key in self._llm_cache:
             val = self._llm_cache[self._active_key]
@@ -609,6 +622,13 @@ class Overlay(QWidget):
             self._add_btn.setEnabled(False)
             self._add_btn.setText("⏳ 설명 기다리는 중…")
             self._add_status.setText("")
+            if key not in self._inflight_keys:
+                self._inflight_keys.add(key)
+                threading.Thread(
+                    target=self._llm_worker,
+                    args=(key, self._current_saved.lemma, self._sentence),
+                    daemon=True,
+                ).start()
         else:
             self._commit_save(self._current_saved, announce=True)
 
@@ -685,6 +705,9 @@ class Overlay(QWidget):
     def keyPressEvent(self, e):
         k = e.key()
         if k == Qt.Key.Key_Escape:
+            if self._is_loading:
+                self._cancelled = True
+                self._is_loading = False
             self.hide()
             return
         if self._is_loading:
