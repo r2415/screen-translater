@@ -83,14 +83,19 @@ def _clean_lemma(lemma: str | None, fallback: str) -> str:
 
 
 _tagger = None
+_tagger_checked = False
 
 
 def _get_tagger():
-    global _tagger
-    if _tagger is None:
-        import fugashi
+    global _tagger, _tagger_checked
+    if not _tagger_checked:
+        _tagger_checked = True
+        try:
+            import fugashi
 
-        _tagger = fugashi.Tagger()  # unidic-lite 자동 사용
+            _tagger = fugashi.Tagger()  # unidic-lite 자동 사용
+        except (ImportError, Exception):
+            _tagger = None
     return _tagger
 
 
@@ -142,8 +147,23 @@ def tokenize(
     if not text or not text.strip():
         return []
 
+    tagger = _get_tagger()
+    if tagger is None:
+        # fugashi 미설치 환경(모바일 등) 폴백: 단일 어절로 안전하게 반환
+        stripped = text.strip()
+        punct = is_punct_token(stripped)
+        return [
+            Morpheme(
+                surface=stripped,
+                lemma=stripped,
+                reading=stripped,
+                pos="補助記号" if punct else "名詞",
+                is_punct=punct,
+            )
+        ]
+
     raw_items: list[tuple[Morpheme, str]] = []
-    for node in _get_tagger()(text):
+    for node in tagger(text):
         surface = node.surface
         if not surface:
             continue

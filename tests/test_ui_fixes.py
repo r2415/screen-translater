@@ -4,7 +4,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from morph.tokenizer import Morpheme
 from review.store import Saved, VocabStore
@@ -269,6 +269,10 @@ def _install_qt_stubs_if_needed():
 
         def hide(self):
             self._visible = False
+            self.hideEvent(None)
+
+        def hideEvent(self, _e):
+            pass
 
         def close(self):
             self._visible = False
@@ -351,7 +355,10 @@ def _install_qt_stubs_if_needed():
             pass
 
         def setTextFormat(self, _f):
-            pass
+            self._text_format = _f
+
+        def textFormat(self):
+            return getattr(self, "_text_format", None)
 
         def setAlignment(self, _a):
             pass
@@ -535,6 +542,25 @@ def _install_qt_stubs_if_needed():
         def primaryScreen():
             return None
 
+    class QFont:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class QApplication:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def setQuitOnLastWindowClosed(self, _v):
+            pass
+
+        def setFont(self, _f):
+            pass
+
+        @staticmethod
+        def processEvents():
+            pass
+
+    qt_core.QEventLoop = MagicMock
     qt_core.QObject = QObject
     qt_core.QPoint = QPoint
     qt_core.QRect = QRect
@@ -542,8 +568,15 @@ def _install_qt_stubs_if_needed():
     qt_core.Qt = Qt
     qt_core.Signal = Signal
 
+    qt_gui.QColor = MagicMock
+    qt_gui.QCursor = MagicMock
     qt_gui.QGuiApplication = QGuiApplication
+    qt_gui.QFont = QFont
+    qt_gui.QImage = MagicMock
+    qt_gui.QPainter = MagicMock
+    qt_gui.QPen = MagicMock
 
+    qt_widgets.QApplication = QApplication
     qt_widgets.QAbstractItemView = QAbstractItemView
     qt_widgets.QFileDialog = QFileDialog
     qt_widgets.QFrame = QFrame
@@ -656,6 +689,72 @@ class TestUiFixes(unittest.TestCase):
         overlay.show_result("君", [m], rect, translation="너")
         # Overlay must remain hidden because user cancelled loading with ESC
         self.assertFalse(overlay.isVisible())
+
+    def test_all_particles_or_empty_morphs_renders_without_crash(self):
+        overlay = Overlay()
+        rect = QRect(10, 10, 200, 50)
+        # Empty morphs
+        overlay.show_result("...", [], rect, translation="...")
+        self.assertTrue(overlay.isVisible())
+        self.assertEqual(len(overlay._chips), 0)
+
+        # All 1-char particles
+        particles = [
+            Morpheme(surface="の", lemma="の", reading="の", pos="助詞"),
+            Morpheme(surface="が", lemma="が", reading="が", pos="助詞"),
+        ]
+        overlay.show_result("のが", particles, rect, translation="~의 가")
+        self.assertTrue(overlay.isVisible())
+        # Falls back to display particles so user still has interactive chips
+        self.assertEqual(len(overlay._chips), 2)
+
+    def test_labels_use_plain_text_to_avoid_html_eating(self):
+        overlay = Overlay()
+        self.assertEqual(overlay._trans_label.textFormat(), Qt.TextFormat.PlainText)
+        self.assertEqual(overlay._d_kanji.textFormat(), Qt.TextFormat.PlainText)
+        self.assertEqual(overlay._d_llm.textFormat(), Qt.TextFormat.PlainText)
+
+    def test_rapid_chip_clicks_prevent_duplicate_inflight_workers(self):
+        explainer = MagicMock()
+        explainer.get_cached_explanation.return_value = None
+        overlay = Overlay(dictionary=None, explainer=explainer, vocab=None)
+        overlay._llm_worker = MagicMock()
+
+        m = Morpheme(surface="行く", lemma="行く", reading="いく", pos="動詞")
+        overlay.show_result("学校へ行く", [m], QRect(0, 0, 200, 50))
+
+        # Click the same chip 5 times quickly
+        for _ in range(5):
+            overlay._on_chip_clicked(m)
+
+        key = "行く|学校へ行く"
+        self.assertIn(key, overlay._inflight_keys)
+
+    @patch.dict("sys.modules", {"pynput": MagicMock(), "pynput.keyboard": MagicMock()})
+    def test_analyze_capture_falls_back_when_vision_fails(self):
+        from main import _analyze_capture
+
+        ocr = MagicMock()
+        ocr.ocr.return_value = "フォールバックテキスト"
+        explainer = MagicMock()
+        explainer.analyze_image.side_effect = RuntimeError("Vision API 500 error")
+        explainer.analyze_text.return_value = None
+
+        text, morphs, trans = _analyze_capture("fake_img", ocr, explainer, one_shot=True)
+        self.assertEqual(text, "フォールバックテキスト")
+        ocr.ocr.assert_called_once_with("fake_img")
+
+    def test_empty_capture_closes_loading_overlay_and_resets_loading_flag(self):
+        overlay = Overlay()
+        rect = QRect(0, 0, 100, 100)
+        overlay.show_loading(rect)
+        self.assertTrue(overlay.isVisible())
+        self.assertTrue(overlay._is_loading)
+
+        # When capture yields no text or fails, overlay.hide() is called
+        overlay.hide()
+        self.assertFalse(overlay.isVisible())
+        self.assertFalse(overlay._is_loading)
 
 
 if __name__ == "__main__":

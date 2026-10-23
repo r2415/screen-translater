@@ -205,6 +205,7 @@ class Overlay(QWidget):
         # 2) 한국어 번역 라벨 (원샷 모드에선 즉시 표시, 오프라인/온디맨드에선 버튼으로 요청)
         self._trans_label = QLabel()
         self._trans_label.setObjectName("transText")
+        self._trans_label.setTextFormat(Qt.TextFormat.PlainText)
         self._trans_label.setWordWrap(True)
         self._trans_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._trans_label.hide()
@@ -243,10 +244,12 @@ class Overlay(QWidget):
 
         self._d_kanji = QLabel()
         self._d_kanji.setObjectName("detailKanji")
+        self._d_kanji.setTextFormat(Qt.TextFormat.PlainText)
         self._d_kanji.setWordWrap(True)
 
         self._d_llm = QLabel()
         self._d_llm.setObjectName("detailLlm")
+        self._d_llm.setTextFormat(Qt.TextFormat.PlainText)
         self._d_llm.setWordWrap(True)
         self._d_llm.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
@@ -687,6 +690,10 @@ class Overlay(QWidget):
         y = max(sg.top() + 8, min(pos.y(), sg.bottom() - self.height() - 8))
         if x != pos.x() or y != pos.y():
             self.move(x, y)
+
+    def hideEvent(self, e):
+        self._is_loading = False
+        super().hideEvent(e)
 
     # ---------- 창 드래그 이동 & 키보드 단축키 ----------
     def mousePressEvent(self, e):

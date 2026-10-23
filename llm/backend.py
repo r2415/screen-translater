@@ -132,6 +132,8 @@ def encode_image_for_vision(
         image = PILImage.open(image)
     img = image.convert("RGB")
     w, h = img.size
+    if w <= 0 or h <= 0:
+        return b"", "image/png"
     if max_dim > 0 and max(w, h) > max_dim:
         scale = max_dim / float(max(w, h))
         new_w = max(1, int(round(w * scale)))
@@ -168,15 +170,27 @@ def _extract_json_dict(raw: str) -> dict | None:
     except Exception:
         pass
 
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        try:
-            obj = json.loads(text[start : end + 1])
-            if isinstance(obj, dict):
-                return obj
-        except Exception:
-            pass
+    # 주석(//, /* */) 및 trailing comma 제거 방어 처리
+    cleaned = re.sub(r"//.*$", "", text, flags=re.MULTILINE)
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+
+    for candidate in (text, cleaned):
+        start = candidate.find("{")
+        end = candidate.rfind("}")
+        if start != -1 and end > start:
+            try:
+                obj = json.loads(candidate[start : end + 1])
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
     return None
 
 
@@ -603,6 +617,7 @@ class GeminiKeyFallback:
     """무료키 백엔드로 시도, 실패 시 쿨다운 동안 유료키로 전환 후 무료키 자동 복귀."""
 
     def __init__(self, free, paid, cooldown_sec: float = FREE_KEY_COOLDOWN_SEC):
+        self._lock = threading.Lock()
         self._free = free
         self._paid = paid
         self._cooldown_sec = max(0.0, float(cooldown_sec))
@@ -611,32 +626,39 @@ class GeminiKeyFallback:
 
     @property
     def _active(self):
-        if self._free_permanently_dead:
-            return self._paid
-        if time.monotonic() < self._free_blocked_until:
-            return self._paid
-        return self._free
+        with self._lock:
+            if self._paid is None:
+                return self._free
+            if self._free_permanently_dead:
+                return self._paid
+            if time.monotonic() < self._free_blocked_until:
+                return self._paid
+            return self._free
 
     def run(self, fn):
-        use_paid = self._free_permanently_dead or (
-            time.monotonic() < self._free_blocked_until
-        )
+        with self._lock:
+            use_paid = (self._paid is not None) and (
+                self._free_permanently_dead or (time.monotonic() < self._free_blocked_until)
+            )
         if use_paid:
             return fn(self._paid)
 
         try:
             return fn(self._free)
         except Exception as e:
-            if _is_auth_error(e):
-                self._free_permanently_dead = True
-                print(f"무료키 인증 오류({e}) → 유료키로 영구 전환", file=sys.stderr)
-            else:
-                reason = "할당량 제한(429)" if _is_quota_error(e) else f"에러: {e}"
-                self._free_blocked_until = time.monotonic() + self._cooldown_sec
-                print(
-                    f"무료키 실패({reason}) → {int(self._cooldown_sec)}초간 유료키로 전환",
-                    file=sys.stderr,
-                )
+            if self._paid is None:
+                raise
+            with self._lock:
+                if _is_auth_error(e):
+                    self._free_permanently_dead = True
+                    print(f"무료키 인증 오류({e}) → 유료키로 영구 전환", file=sys.stderr)
+                else:
+                    reason = "할당량 제한(429)" if _is_quota_error(e) else f"에러: {e}"
+                    self._free_blocked_until = time.monotonic() + self._cooldown_sec
+                    print(
+                        f"무료키 실패({reason}) → {int(self._cooldown_sec)}초간 유료키로 전환",
+                        file=sys.stderr,
+                    )
             return fn(self._paid)
 
 
