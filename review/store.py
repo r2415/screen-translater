@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS saved_words (
   srs_interval INTEGER DEFAULT 0,
   srs_ease     REAL DEFAULT 2.5,
   srs_reps     INTEGER DEFAULT 0,
-  srs_lapses   INTEGER DEFAULT 0
+  srs_lapses   INTEGER DEFAULT 0,
+  jlpt         TEXT DEFAULT ''
 );
 """
 
@@ -51,6 +52,7 @@ _SRS_COLUMNS = [
     ("srs_ease", "REAL DEFAULT 2.5"),
     ("srs_reps", "INTEGER DEFAULT 0"),
     ("srs_lapses", "INTEGER DEFAULT 0"),
+    ("jlpt", "TEXT DEFAULT ''"),
 ]
 
 _ALLOWED_ORDERS = {
@@ -73,6 +75,7 @@ class Saved:
     gloss: str = ""
     explanation: str = ""
     context: str = ""
+    jlpt: str = ""
 
 
 def _now() -> str:
@@ -100,12 +103,13 @@ class VocabStore:
     def save(self, e: Saved) -> None:
         """있으면 seen_count+1·last_seen 갱신, 없으면 삽입(UPSERT)."""
         now = _now()
+        jlpt_val = getattr(e, "jlpt", "") or ""
         with self._lock:
             self.conn.execute(
                 """
                 INSERT INTO saved_words
-                    (lemma, surface, reading, pos, gloss, explanation, context, first_seen, last_seen)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (lemma, surface, reading, pos, gloss, explanation, context, first_seen, last_seen, jlpt)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(lemma) DO UPDATE SET
                     seen_count  = seen_count + 1,
                     last_seen   = excluded.last_seen,
@@ -116,11 +120,14 @@ class VocabStore:
                     reading     = CASE WHEN COALESCE(saved_words.reading, '') = ''
                                        THEN excluded.reading ELSE saved_words.reading END,
                     context     = CASE WHEN COALESCE(saved_words.context, '') = ''
-                                       THEN excluded.context ELSE saved_words.context END
+                                       THEN excluded.context ELSE saved_words.context END,
+                    jlpt        = CASE WHEN COALESCE(saved_words.jlpt, '') = ''
+                                       THEN excluded.jlpt ELSE saved_words.jlpt END
                 """,
-                (e.lemma, e.surface, e.reading, e.pos, e.gloss, e.explanation, e.context, now, now),
+                (e.lemma, e.surface, e.reading, e.pos, e.gloss, e.explanation, e.context, now, now, jlpt_val),
             )
             self.conn.commit()
+
 
     def has_lemma(self, lemma: str) -> bool:
         """해당 기본형(lemma)이 이미 단어장에 저장되어 있는지 확인."""
@@ -144,8 +151,9 @@ class VocabStore:
         reading: str | None = None,
         explanation: str | None = None,
         context: str | None = None,
+        jlpt: str | None = None,
     ) -> None:
-        """단어장 창에서 사용자가 직접 수정한 읽기·설명·예문을 반영."""
+        """단어장 창에서 사용자가 직접 수정한 읽기·설명·예문·JLPT를 반영."""
         updates: list[str] = []
         params: list = []
         if reading is not None:
@@ -157,6 +165,9 @@ class VocabStore:
         if context is not None:
             updates.append("context = ?")
             params.append(context.strip())
+        if jlpt is not None:
+            updates.append("jlpt = ?")
+            params.append(jlpt.strip())
         if not updates:
             return
         params.append(row_id)
@@ -167,28 +178,81 @@ class VocabStore:
             )
             self.conn.commit()
 
+    def update_refined(self, row_id: int, jlpt: str, explanation: str) -> None:
+        """AI 단어 정밀화 결과(JLPT 등급, 문맥 기반 심층 설명)를 저장."""
+        with self._lock:
+            self.conn.execute(
+                "UPDATE saved_words SET jlpt = ?, explanation = ? WHERE id = ?",
+                (jlpt.strip(), explanation.strip(), row_id),
+            )
+            self.conn.commit()
+
+    def get_unrefined_words(self, limit: int = 20) -> list[sqlite3.Row]:
+        """미정제(JLPT 정보가 없는) 단어 목록을 반환."""
+        with self._lock:
+            sql = "SELECT * FROM saved_words WHERE COALESCE(jlpt, '') = '' ORDER BY last_seen DESC"
+            if limit > 0:
+                sql += " LIMIT ?"
+                return self.conn.execute(sql, (limit,)).fetchall()
+            return self.conn.execute(sql).fetchall()
+
     def all(
-        self, order: str = "last_seen DESC", starred_only: bool = False
+        self,
+        order: str = "last_seen DESC",
+        starred_only: bool = False,
+        jlpt_filter: str | None = None,
     ) -> list[sqlite3.Row]:
         safe_order = order if order in _ALLOWED_ORDERS else "last_seen DESC"
-        where = "WHERE starred = 1 " if starred_only else ""
+        conditions: list[str] = []
+        params: list = []
+
+        if starred_only:
+            conditions.append("starred = 1")
+
+        if jlpt_filter and jlpt_filter != "전체":
+            if jlpt_filter == "기타":
+                conditions.append("(jlpt = '기타' OR (jlpt != '' AND jlpt NOT IN ('N1', 'N2', 'N3', 'N4', 'N5')))")
+            else:
+                conditions.append("jlpt = ?")
+                params.append(jlpt_filter)
+
+        where = f"WHERE {' AND '.join(conditions)} " if conditions else ""
         with self._lock:
             return self.conn.execute(
-                f"SELECT * FROM saved_words {where}ORDER BY {safe_order}"
+                f"SELECT * FROM saved_words {where}ORDER BY {safe_order}",
+                tuple(params),
             ).fetchall()
 
-    def search(self, q: str, starred_only: bool = False) -> list[sqlite3.Row]:
+    def search(
+        self,
+        q: str,
+        starred_only: bool = False,
+        jlpt_filter: str | None = None,
+    ) -> list[sqlite3.Row]:
         like = f"%{q}%"
-        star_clause = "AND starred = 1 " if starred_only else ""
+        conditions: list[str] = [
+            "(lemma LIKE ? OR surface LIKE ? OR reading LIKE ? "
+            "OR gloss LIKE ? OR explanation LIKE ? OR context LIKE ?)"
+        ]
+        params: list = [like, like, like, like, like, like]
+
+        if starred_only:
+            conditions.append("starred = 1")
+
+        if jlpt_filter and jlpt_filter != "전체":
+            if jlpt_filter == "기타":
+                conditions.append("(jlpt = '기타' OR (jlpt != '' AND jlpt NOT IN ('N1', 'N2', 'N3', 'N4', 'N5')))")
+            else:
+                conditions.append("jlpt = ?")
+                params.append(jlpt_filter)
+
+        where = f"WHERE {' AND '.join(conditions)} "
         with self._lock:
             return self.conn.execute(
-                "SELECT * FROM saved_words WHERE "
-                "(lemma LIKE ? OR surface LIKE ? OR reading LIKE ? "
-                "OR gloss LIKE ? OR explanation LIKE ? OR context LIKE ?) "
-                f"{star_clause}"
-                "ORDER BY last_seen DESC",
-                (like, like, like, like, like, like),
+                f"SELECT * FROM saved_words {where}ORDER BY last_seen DESC",
+                tuple(params),
             ).fetchall()
+
 
     def delete(self, row_id: int) -> None:
         with self._lock:
@@ -247,6 +311,7 @@ class VocabStore:
         cols = [
             "lemma", "surface", "reading", "pos", "gloss",
             "explanation", "context", "seen_count", "first_seen", "last_seen", "starred",
+            "jlpt",
         ]
         with open(path, "w", newline="", encoding="utf-8-sig") as f:  # utf-8-sig: Excel 호환
             w = csv.writer(f)

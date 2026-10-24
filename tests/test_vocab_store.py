@@ -1,4 +1,5 @@
 import csv
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -78,6 +79,83 @@ class TestVocabStore(unittest.TestCase):
                 self.assertFalse(store.has_lemma("見る"))
             finally:
                 store.close()
+
+    def test_jlpt_column_and_unrefined_query(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "test_jlpt.db")
+            try:
+                store.save(Saved(lemma="裏切り", surface="裏切り", reading="うらぎり", explanation="배신"))
+                rows = store.all()
+                self.assertIn("jlpt", rows[0].keys())
+                self.assertEqual(rows[0]["jlpt"], "")
+
+                # Unrefined words query
+                unrefined = store.get_unrefined_words()
+                self.assertEqual(len(unrefined), 1)
+                self.assertEqual(unrefined[0]["lemma"], "裏切り")
+
+                # Update refined
+                row_id = rows[0]["id"]
+                store.update_refined(row_id, jlpt="N1", explanation="[핵심] 배신\n[문맥] 동료를 버림")
+                updated = store.all()[0]
+                self.assertEqual(updated["jlpt"], "N1")
+                self.assertIn("[문맥]", updated["explanation"])
+
+                # Filter by JLPT
+                self.assertEqual(len(store.all(jlpt_filter="N1")), 1)
+                self.assertEqual(len(store.all(jlpt_filter="N2")), 0)
+                self.assertEqual(len(store.get_unrefined_words()), 0)
+
+                # Search with JLPT filter
+                self.assertEqual(len(store.search("裏切り", jlpt_filter="N1")), 1)
+                self.assertEqual(len(store.search("裏切り", jlpt_filter="N2")), 0)
+
+                # Filter "전체" (should return all)
+                self.assertEqual(len(store.all(jlpt_filter="전체")), 1)
+
+                # Update with "기타" and test filter
+                store.update_word(row_id, jlpt="기타")
+                self.assertEqual(len(store.all(jlpt_filter="기타")), 1)
+                self.assertEqual(len(store.all(jlpt_filter="N1")), 0)
+                self.assertEqual(len(store.search("裏切り", jlpt_filter="기타")), 1)
+            finally:
+                store.close()
+
+    def test_migration_adds_jlpt_to_legacy_db(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE saved_words (
+                  id INTEGER PRIMARY KEY,
+                  lemma TEXT UNIQUE,
+                  surface TEXT,
+                  reading TEXT,
+                  pos TEXT,
+                  gloss TEXT,
+                  explanation TEXT,
+                  context TEXT,
+                  seen_count INTEGER DEFAULT 1,
+                  first_seen TEXT,
+                  last_seen TEXT,
+                  starred INTEGER DEFAULT 0
+                )
+                """
+            )
+            conn.execute("INSERT INTO saved_words (lemma) VALUES ('テスト')")
+            conn.commit()
+            conn.close()
+
+            store = VocabStore(db_path)
+            try:
+                row = store.all()[0]
+                self.assertIn("jlpt", row.keys())
+                self.assertEqual(row["jlpt"], "")
+            finally:
+                store.close()
+
+
 
 
 if __name__ == "__main__":
