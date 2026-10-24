@@ -87,6 +87,40 @@ ONE_SHOT_TEXT_PROMPT = (
     "문장: {sentence}"
 )
 
+VOCAB_REFINE_PROMPT = (
+    "다음 일본어 단어 목록에 대해 각 단어의 JLPT 등급(N1~N5 또는 기타)과 문맥을 반영한 정제된 사전식 의미를 JSON으로 답해줘.\n"
+    "규칙:\n"
+    "1. jlpt: N1, N2, N3, N4, N5 중 하나 (해당 없거나 불명확하면 기타).\n"
+    "2. meaning: 단어의 핵심 의미/한국어 표제어 뜻 (간결하게 1~2개).\n"
+    "3. nuance: 주어진 문맥에서의 뉘앙스나 용법 (1줄, 없으면 빈 문자열).\n"
+    "4. kanji: 한자어인 경우 각 한자의 한국 한자음과 뜻 (예: 裏(속 리) · 切(끊을 절), 없으면 빈 문자열).\n"
+    "5. 강조 표시(*, **) 쓰지 말 것.\n"
+    '출력 JSON 형식: {{"단어": {{"jlpt": "N1", "meaning": "...", "nuance": "...", "kanji": "..."}}}}\n'
+    "단어 및 문맥 목록:\n{items}"
+)
+
+
+@dataclass
+class RefinedEntry:
+    """단어 정제 결과: JLPT 등급 + 사전식 의미 + 문맥 뉘앙스 + 한자 풀이 + 포맷된 설명."""
+
+    jlpt: str
+    meaning: str
+    nuance: str = ""
+    kanji: str = ""
+    formatted_explanation: str = ""
+
+    def __post_init__(self):
+        if not self.formatted_explanation:
+            parts = []
+            if self.meaning:
+                parts.append(f"[핵심] {self.meaning}")
+            if self.nuance:
+                parts.append(f"[문맥] {self.nuance}")
+            if self.kanji:
+                parts.append(f"[한자] {self.kanji}")
+            self.formatted_explanation = "\n".join(parts)
+
 
 @dataclass
 class SceneAnalysis:
@@ -245,6 +279,36 @@ def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
     return SceneAnalysis(sentence=sentence, translation=translation, morphs=morphs)
 
 
+def parse_refine_json(raw: str) -> dict[str, RefinedEntry]:
+    """LLM 정제 JSON 응답을 파싱하여 {단어: RefinedEntry} 매핑 생성."""
+    data = _extract_json_dict(raw)
+    if not isinstance(data, dict):
+        return {}
+    result: dict[str, RefinedEntry] = {}
+    for key, val in data.items():
+        word = str(key).strip()
+        if not word:
+            continue
+        if isinstance(val, dict):
+            jlpt = str(val.get("jlpt") or "").strip()
+            meaning = str(val.get("meaning") or "").strip()
+            nuance = str(val.get("nuance") or "").strip()
+            kanji = str(val.get("kanji") or "").strip()
+            result[word] = RefinedEntry(
+                jlpt=jlpt,
+                meaning=meaning,
+                nuance=nuance,
+                kanji=kanji,
+            )
+        elif isinstance(val, str):
+            meaning = val.strip()
+            result[word] = RefinedEntry(
+                jlpt="",
+                meaning=meaning,
+            )
+    return result
+
+
 _SINGLE_CHAR_PARTICLES = {"の", "が", "は", "を", "に", "で", "と", "も", "へ", "か", "や"}
 
 
@@ -284,6 +348,10 @@ class Explainer(ABC):
     def get_cached_explanation(self, word: str, sentence: str) -> str | None:
         """캐시에 이미 적재된 한국어 설명이 있으면 동기 반환, 없으면 None."""
         return None
+
+    def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
+        """단어 목록(단어, 문맥 문장)의 JLPT 등급 및 사전식 의미를 배치 정제."""
+        return {}
 
 
 class GeminiExplainer(Explainer):
@@ -390,6 +458,21 @@ class GeminiExplainer(Explainer):
                 if w.surface:
                     self._text_cache.put(f"exp:{w.surface}|{sentence}", cleaned)
         return result
+
+    def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
+        if not items:
+            return {}
+        lines = [f"- {w} (문맥: {s})" if s else f"- {w}" for w, s in items if w]
+        if not lines:
+            return {}
+        prompt = VOCAB_REFINE_PROMPT.format(items="\n".join(lines))
+        try:
+            raw = self._gen(prompt, json_mode=True)
+            return parse_refine_json(raw)
+        except Exception as e:
+            if _is_quota_error(e) or _is_auth_error(e):
+                raise
+            return {}
 
     def analyze_image(self, image) -> SceneAnalysis:
         from google.genai import types
@@ -557,6 +640,19 @@ class OpenAICompatExplainer(Explainer):
                     self._text_cache.put(f"exp:{w.surface}|{sentence}", cleaned)
         return result
 
+    def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
+        if not items:
+            return {}
+        lines = [f"- {w} (문맥: {s})" if s else f"- {w}" for w, s in items if w]
+        if not lines:
+            return {}
+        prompt = VOCAB_REFINE_PROMPT.format(items="\n".join(lines))
+        try:
+            raw = self._chat([{"role": "user", "content": prompt}], json_mode=True)
+            return parse_refine_json(raw)
+        except Exception:
+            return {}
+
     def analyze_image(self, image) -> SceneAnalysis:
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
@@ -687,6 +783,9 @@ class GeminiFallbackExplainer(Explainer):
 
     def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
         return self._fb.run(lambda b: b.prefetch_explanations(sentence, words))
+
+    def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
+        return self._fb.run(lambda b: b.refine_words_batch(items))
 
     def get_cached_explanation(self, word: str, sentence: str) -> str | None:
         free_fn = getattr(self._fb._free, "get_cached_explanation", None)
