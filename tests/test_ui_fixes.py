@@ -267,6 +267,10 @@ def _install_qt_stubs_if_needed():
 
         def show(self):
             self._visible = True
+            self.showEvent(None)
+
+        def showEvent(self, _e):
+            pass
 
         def hide(self):
             self._visible = False
@@ -277,6 +281,10 @@ def _install_qt_stubs_if_needed():
 
         def close(self):
             self._visible = False
+            self.closeEvent(None)
+
+        def closeEvent(self, _e):
+            pass
 
         def isVisible(self):
             return self._visible
@@ -591,6 +599,36 @@ def _install_qt_stubs_if_needed():
         def setWidgetResizable(self, b):
             self._resizable = bool(b)
 
+    class QProgressBar(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self._min = 0
+            self._max = 100
+            self._value = 0
+            self._format = "%p%"
+
+        def setRange(self, minimum, maximum):
+            self._min = minimum
+            self._max = maximum
+
+        def setValue(self, v):
+            self._value = v
+
+        def value(self):
+            return self._value
+
+        def maximum(self):
+            return self._max
+
+        def minimum(self):
+            return self._min
+
+        def setFormat(self, fmt):
+            self._format = fmt
+
+        def format(self):
+            return self._format
+
     class QTextEdit(QWidget):
         def __init__(self, text="", parent=None):
             super().__init__(parent)
@@ -661,6 +699,7 @@ def _install_qt_stubs_if_needed():
     qt_widgets.QLabel = QLabel
     qt_widgets.QLayout = QLayout
     qt_widgets.QLineEdit = QLineEdit
+    qt_widgets.QProgressBar = QProgressBar
     qt_widgets.QPushButton = QPushButton
     qt_widgets.QScrollArea = QScrollArea
     qt_widgets.QSizePolicy = QSizePolicy

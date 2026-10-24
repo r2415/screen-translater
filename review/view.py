@@ -12,13 +12,14 @@ from __future__ import annotations
 import sqlite3
 import threading
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QTextEdit,
@@ -165,12 +166,27 @@ class WordEditDialog(QDialog):
         self.accept()
 
 
+class _RefineSignal(QObject):
+    """비동기 단어 정제 진행 상태 시그널."""
+
+    progress = Signal(int, int)
+    finished = Signal(int)
+
+
 class ReviewWindow(QWidget):
     """모던 카드 리스트 뷰 및 JLPT 필터를 갖춘 단어장 창."""
 
-    def __init__(self, vocab):
+    def __init__(self, vocab, explainer=None):
         super().__init__()
         self._vocab = vocab
+        self._explainer = explainer
+        self._is_refining = False
+        self._cancel_refine = False
+        self._refine_thread: threading.Thread | None = None
+        self._refine_signals = _RefineSignal()
+        self._refine_signals.progress.connect(self._on_refine_progress)
+        self._refine_signals.finished.connect(self._on_refine_finished)
+
         self._session = None  # 복습 세션 창 참조 (GC 방지)
         self._loading = False
         self._jlpt_filter: str | None = None
@@ -218,6 +234,20 @@ class ReviewWindow(QWidget):
                 color: #a9b1d6;
                 font-size: 13px;
             }
+            QProgressBar {
+                background-color: #24283b;
+                border: 1px solid #3b4261;
+                border-radius: 6px;
+                text-align: center;
+                color: #c0caf5;
+                font-size: 11px;
+                min-height: 18px;
+                max-height: 18px;
+            }
+            QProgressBar::chunk {
+                background-color: #7aa2f7;
+                border-radius: 5px;
+            }
             """
         )
 
@@ -225,7 +255,7 @@ class ReviewWindow(QWidget):
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
 
-        # 상단 바 1행: 복습 시작 + 검색 + ★필터 + 개수 + 새로고침 + CSV
+        # 상단 바 1행: 복습 시작 + 검색 + ★필터 + AI 일괄 정제 + 개수 + 새로고침 + CSV
         top1 = QHBoxLayout()
         top1.setSpacing(8)
 
@@ -243,6 +273,9 @@ class ReviewWindow(QWidget):
         self._btn_star_filter.setCheckable(True)
         self._btn_star_filter.toggled.connect(lambda _checked: self.reload())
 
+        self._btn_refine = QPushButton("✨ AI 일괄 정제")
+        self._btn_refine.clicked.connect(self._on_btn_refine_clicked)
+
         self._count = QLabel("")
         btn_refresh = QPushButton("새로고침")
         btn_refresh.clicked.connect(self.reload)
@@ -252,10 +285,26 @@ class ReviewWindow(QWidget):
         top1.addWidget(self._btn_study)
         top1.addWidget(self._search, 1)
         top1.addWidget(self._btn_star_filter)
+        top1.addWidget(self._btn_refine)
         top1.addWidget(self._count)
         top1.addWidget(btn_refresh)
         top1.addWidget(btn_csv)
         root.addLayout(top1)
+
+        # 정제 진행률 바 영역 (진행 시에만 표시)
+        refine_bar_layout = QHBoxLayout()
+        refine_bar_layout.setContentsMargins(0, 0, 0, 0)
+        refine_bar_layout.setSpacing(8)
+
+        self._refine_bar = QProgressBar()
+        self._refine_bar.hide()
+        self._refine_status = QLabel("")
+        self._refine_status.setStyleSheet("color: #7aa2f7; font-size: 12px;")
+        self._refine_status.hide()
+
+        refine_bar_layout.addWidget(self._refine_bar, 1)
+        refine_bar_layout.addWidget(self._refine_status)
+        root.addLayout(refine_bar_layout)
 
         # 상단 바 2행: JLPT 필터 탭 바
         top2 = QHBoxLayout()
@@ -410,3 +459,128 @@ class ReviewWindow(QWidget):
     def keyPressEvent(self, e) -> None:
         if e is not None and hasattr(e, "key") and e.key() == Qt.Key.Key_Escape:
             self.hide()
+
+    # ---------- 비동기 AI 정제 파이프라인 ----------
+    def has_unrefined_words(self) -> bool:
+        """미정제 단어가 존재하는지 확인."""
+        if hasattr(self._vocab, "get_unrefined_words"):
+            return len(self._vocab.get_unrefined_words(limit=1)) > 0
+        return False
+
+    def is_refining(self) -> bool:
+        """현재 AI 정제 작업이 진행 중인지 여부."""
+        return self._is_refining
+
+    def start_auto_refine(self) -> None:
+        """미정제 단어 백그라운드 AI 정제 시작."""
+        if self._explainer is None:
+            return
+        if self._is_refining:
+            return
+        if not self.has_unrefined_words():
+            return
+
+        self._is_refining = True
+        self._cancel_refine = False
+        self._btn_refine.setText("정지")
+
+        total = 0
+        if hasattr(self._vocab, "get_unrefined_words"):
+            total = len(self._vocab.get_unrefined_words(limit=0))
+
+        if total == 0:
+            self._is_refining = False
+            self._btn_refine.setText("✨ AI 일괄 정제")
+            return
+
+        self._refine_bar.setRange(0, total)
+        self._refine_bar.setValue(0)
+        self._refine_bar.setFormat(f"%v/{total} (%p%)")
+        self._refine_bar.show()
+        self._refine_status.setText(f"0/{total} 정제 중…")
+        self._refine_status.show()
+
+        def _worker() -> None:
+            refined_count = 0
+            try:
+                all_unrefined = self._vocab.get_unrefined_words(limit=0)
+                tot = len(all_unrefined)
+                chunk_size = 10
+                processed = 0
+
+                for i in range(0, tot, chunk_size):
+                    if self._cancel_refine:
+                        break
+                    chunk = all_unrefined[i : i + chunk_size]
+                    batch_items = [
+                        (_get_row_val(r, "lemma"), _get_row_val(r, "context"))
+                        for r in chunk
+                    ]
+                    try:
+                        res_dict = self._explainer.refine_words_batch(batch_items)
+                    except Exception as ex:  # noqa: BLE001
+                        print(f"AI 일괄 정제 실패: {ex}")
+                        res_dict = {}
+
+                    for r in chunk:
+                        if self._cancel_refine:
+                            break
+                        try:
+                            row_id = r["id"]
+                        except (KeyError, IndexError, TypeError):
+                            row_id = getattr(r, "id", None)
+                        lemma = _get_row_val(r, "lemma")
+                        entry = res_dict.get(lemma)
+                        if entry is not None and row_id is not None:
+                            jlpt = getattr(entry, "jlpt", "") or ""
+                            exp = getattr(entry, "formatted_explanation", "") or ""
+                            if hasattr(self._vocab, "update_refined"):
+                                self._vocab.update_refined(row_id, jlpt, exp)
+                                refined_count += 1
+                        processed += 1
+                        self._refine_signals.progress.emit(processed, tot)
+            finally:
+                self._refine_signals.finished.emit(refined_count)
+
+        self._refine_thread = threading.Thread(target=_worker, daemon=True)
+        self._refine_thread.start()
+
+    def stop_refine(self) -> None:
+        """정제 작업 취소 플래그 설정."""
+        self._cancel_refine = True
+
+    def _on_btn_refine_clicked(self) -> None:
+        if self._is_refining:
+            self.stop_refine()
+            self._btn_refine.setText("중지 중…")
+        else:
+            if not self.has_unrefined_words():
+                self._refine_status.setText("모든 단어가 이미 정제되어 있습니다.")
+                self._refine_status.show()
+                return
+            self.start_auto_refine()
+
+    def _on_refine_progress(self, current: int, total: int) -> None:
+        self._refine_bar.setRange(0, total)
+        self._refine_bar.setValue(current)
+        self._refine_status.setText(f"{current}/{total} 정제 중…")
+
+    def _on_refine_finished(self, _count: int) -> None:
+        self._is_refining = False
+        self._btn_refine.setText("✨ AI 일괄 정제")
+        self._refine_bar.hide()
+        self._refine_status.hide()
+        self.reload()
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        if self._explainer is not None and self.has_unrefined_words() and not self._is_refining:
+            self.start_auto_refine()
+
+    def hideEvent(self, e) -> None:
+        self._cancel_refine = True
+        super().hideEvent(e)
+
+    def closeEvent(self, e) -> None:
+        self._cancel_refine = True
+        super().closeEvent(e)

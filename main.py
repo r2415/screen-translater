@@ -214,7 +214,7 @@ def main() -> int:
         if state["busy"]:
             return
         if review_window["w"] is None:
-            review_window["w"] = ReviewWindow(vocab)
+            review_window["w"] = ReviewWindow(vocab, explainer=explainer)
         w = review_window["w"]
         w.reload()
         w.show()

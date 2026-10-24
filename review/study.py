@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from review import srs
+from review.card import get_jlpt_color
 
 SESSION_CAP = 20        # 한 세션 최대 신규/due 카드 수
 MAX_REQUEUE_PER_CARD = 2  # 한 세션 내 오답 카드 최대 재출제 횟수
@@ -84,10 +85,13 @@ class ReviewSession(QWidget):
         top = QHBoxLayout()
         self._note = QLabel("")
         self._note.setObjectName("note")
+        self._jlpt_badge = QLabel("")
+        self._jlpt_badge.setObjectName("jlptBadge")
         self._progress = QLabel("")
         self._progress.setObjectName("progress")
         top.addWidget(self._note)
         top.addStretch()
+        top.addWidget(self._jlpt_badge)
         top.addWidget(self._progress)
         v.addLayout(top)
 
@@ -159,7 +163,7 @@ class ReviewSession(QWidget):
 
     def _show_empty(self) -> None:
         for w in (self._surface, self._reading, self._meaning, self._context,
-                  self._reveal_btn, self._grade_host):
+                  self._reveal_btn, self._grade_host, self._jlpt_badge):
             w.hide()
         self._note.setText("")
         self._progress.setText("")
@@ -216,7 +220,7 @@ class ReviewSession(QWidget):
         else:
             self._note.setText("")
 
-        for w in (self._reading, self._meaning, self._context):
+        for w in (self._reading, self._meaning, self._context, self._jlpt_badge):
             w.hide()
         self._summary.hide()
         self._reveal_btn.show()
@@ -231,6 +235,29 @@ class ReviewSession(QWidget):
         self._set_field(self._reading, row["reading"] or "")
         self._set_field(self._meaning, row["explanation"] or row["gloss"] or "")
         self._set_field(self._context, row["context"] or "")
+
+        jlpt_val = ""
+        try:
+            jlpt_val = str(row["jlpt"] or "").strip()
+        except (KeyError, IndexError, TypeError):
+            pass
+
+        if jlpt_val:
+            clean_jlpt = jlpt_val.upper()
+            color = get_jlpt_color(clean_jlpt)
+            text_color = (
+                "#1a1b26" if clean_jlpt in ("N1", "N2", "N3", "N4", "N5") else "#ffffff"
+            )
+            self._jlpt_badge.setText(f"[JLPT {clean_jlpt}]")
+            self._jlpt_badge.setStyleSheet(
+                f"background-color: {color}; color: {text_color}; font-weight: bold; "
+                "font-size: 13px; padding: 2px 8px; border-radius: 4px;"
+            )
+            self._jlpt_badge.show()
+        else:
+            self._jlpt_badge.setText("")
+            self._jlpt_badge.hide()
+
         self._update_grade_labels(row)
         self._reveal_btn.hide()
         self._grade_host.show()
@@ -268,7 +295,7 @@ class ReviewSession(QWidget):
 
     def _show_summary(self) -> None:
         for w in (self._surface, self._reading, self._meaning, self._context,
-                  self._reveal_btn, self._grade_host):
+                  self._reveal_btn, self._grade_host, self._jlpt_badge):
             w.hide()
         self._note.setText("")
         self._progress.setText(f"{len(self._queue)} / {len(self._queue)}")
