@@ -170,6 +170,7 @@ def _install_qt_stubs_if_needed():
 
         class AlignmentFlag:
             AlignCenter = 1
+            AlignTop = 2
 
         class Orientation:
             def __init__(self, v=0):
@@ -298,6 +299,9 @@ def _install_qt_stubs_if_needed():
         def setFocus(self):
             pass
 
+        def setParent(self, _p):
+            pass
+
         def deleteLater(self):
             pass
 
@@ -309,6 +313,9 @@ def _install_qt_stubs_if_needed():
 
         def setFixedWidth(self, w):
             self._w = w
+
+        def setFixedHeight(self, h):
+            self._h = h
 
         def width(self):
             return self._w
@@ -384,6 +391,10 @@ def _install_qt_stubs_if_needed():
         def isChecked(self):
             return self._checked
 
+        def setChecked(self, c):
+            self._checked = bool(c)
+            self.toggled.emit(self._checked)
+
         def setFlat(self, _f):
             pass
 
@@ -429,6 +440,12 @@ def _install_qt_stubs_if_needed():
             pass
 
         def addStretch(self, *_a):
+            pass
+
+        def removeWidget(self, _w):
+            pass
+
+        def setAlignment(self, _a):
             pass
 
         def setGeometry(self, _r):
@@ -533,6 +550,64 @@ def _install_qt_stubs_if_needed():
         def getSaveFileName(*_a):
             return ("", "")
 
+    class QDialog(QWidget):
+        Accepted = 1
+        Rejected = 0
+
+        class DialogCode:
+            Accepted = 1
+            Rejected = 0
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self._result = 0
+
+        def exec(self):
+            return self._result
+
+        def exec_(self):
+            return self.exec()
+
+        def accept(self):
+            self._result = getattr(self, "Accepted", 1)
+            self.hide()
+
+        def reject(self):
+            self._result = getattr(self, "Rejected", 0)
+            self.hide()
+
+    class QScrollArea(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self._widget = None
+            self._resizable = False
+
+        def setWidget(self, w):
+            self._widget = w
+
+        def widget(self):
+            return self._widget
+
+        def setWidgetResizable(self, b):
+            self._resizable = bool(b)
+
+    class QTextEdit(QWidget):
+        def __init__(self, text="", parent=None):
+            super().__init__(parent)
+            self._text = str(text)
+
+        def toPlainText(self):
+            return self._text
+
+        def setPlainText(self, t):
+            self._text = str(t)
+
+        def setText(self, t):
+            self._text = str(t)
+
+        def setPlaceholderText(self, _t):
+            pass
+
     class QGuiApplication:
         @staticmethod
         def screenAt(_pos):
@@ -578,6 +653,7 @@ def _install_qt_stubs_if_needed():
 
     qt_widgets.QApplication = QApplication
     qt_widgets.QAbstractItemView = QAbstractItemView
+    qt_widgets.QDialog = QDialog
     qt_widgets.QFileDialog = QFileDialog
     qt_widgets.QFrame = QFrame
     qt_widgets.QHBoxLayout = QHBoxLayout
@@ -586,9 +662,11 @@ def _install_qt_stubs_if_needed():
     qt_widgets.QLayout = QLayout
     qt_widgets.QLineEdit = QLineEdit
     qt_widgets.QPushButton = QPushButton
+    qt_widgets.QScrollArea = QScrollArea
     qt_widgets.QSizePolicy = QSizePolicy
     qt_widgets.QTableWidget = QTableWidget
     qt_widgets.QTableWidgetItem = QTableWidgetItem
+    qt_widgets.QTextEdit = QTextEdit
     qt_widgets.QVBoxLayout = QVBoxLayout
     qt_widgets.QWidget = QWidget
 
@@ -626,15 +704,15 @@ class TestUiFixes(unittest.TestCase):
                 store.save(Saved(lemma="食べる", surface="食べた", reading="たべた", pos="動詞"))
                 win = ReviewWindow(store)
                 win.reload()
-                self.assertEqual(win._table.rowCount(), 1)
+                self.assertEqual(len(win._card_widgets), 1)
 
-                # Star button is at column 8; clicked emits checked=False
-                star_btn = win._table.cellWidget(0, 8)
+                # Star button on card; clicked emits checked=False
+                star_btn = win._card_widgets[0].star_button
                 star_btn.clicked.emit()
                 self.assertEqual(store.all()[0]["starred"], 1)
 
-                # Delete button is at column 9; clicked emits checked=False
-                del_btn = win._table.cellWidget(0, 9)
+                # Delete button on card; clicked emits checked=False
+                del_btn = win._card_widgets[0].delete_button
                 del_btn.clicked.emit()
                 self.assertEqual(store.count(), 0)
             finally:

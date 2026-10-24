@@ -1,48 +1,238 @@
 """단어장 리뷰 및 관리 창 (PySide6).
 
 개선 사항:
-1. 인라인 편집 지원: 표의 '읽기', '한국어 설명', '예문' 셀을 더블클릭해 직접 수정하면 즉시 DB 저장.
-2. ★ 중요 단어만 보기 토글 필터 추가.
-3. 검색 대상 확장(단어·읽기·뜻·설명·예문) + CSV 내보내기.
+1. 카드 리스트 뷰: 표(QTableWidget) 대신 스크롤 영역(QScrollArea) 내 모던 카드(WordCardWidget) 목록 표시.
+2. JLPT 탭 필터: 전체, N1, N2, N3, N4, N5, 기타 탭으로 필터링.
+3. 단어 수정 대화상자: WordEditDialog를 통한 읽기, 설명, 예문 편집.
+4. 검색 대상 확장 및 ★ 중요 단어 토글 필터 유지.
 """
 
 from __future__ import annotations
 
+import sqlite3
+import threading
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView,
+    QDialog,
     QFileDialog,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
-    QTableWidget,
-    QTableWidgetItem,
+    QScrollArea,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from review.card import WordCardWidget
 from review.study import ReviewSession
 
-_COLS = ["단어", "읽기 (편집)", "품사", "한국어 설명 (편집)", "예문 (편집)", "횟수", "최근", "다음 복습일", "★", "삭제"]
-_EDITABLE_COLS = {1: "reading", 3: "explanation", 4: "context"}
+JLPT_TABS = ["전체", "N1", "N2", "N3", "N4", "N5", "기타"]
+
+
+def _get_row_val(row: sqlite3.Row | dict, key: str, default: str = "") -> str:
+    try:
+        val = row[key]
+        return "" if val is None else str(val)
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+class WordEditDialog(QDialog):
+    """단어 정보(읽기, 한국어 설명, 예문) 수정 대화상자."""
+
+    def __init__(self, vocab, row: sqlite3.Row | dict, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._vocab = vocab
+        self._row = row
+        try:
+            self.row_id = int(row["id"])
+        except (KeyError, IndexError, TypeError, ValueError):
+            self.row_id = 0
+
+        self.setWindowTitle("단어 정보 수정")
+        self.resize(520, 480)
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #1a1b26;
+                color: #c0caf5;
+            }
+            QLabel {
+                color: #a9b1d6;
+                font-size: 13px;
+                font-weight: bold;
+            }
+            QLineEdit, QTextEdit {
+                background-color: #24283b;
+                border: 1px solid #414868;
+                border-radius: 6px;
+                color: #c0caf5;
+                padding: 6px;
+                font-size: 13px;
+            }
+            QLineEdit:focus, QTextEdit:focus {
+                border: 1px solid #7aa2f7;
+            }
+            QPushButton {
+                background-color: #24283b;
+                border: 1px solid #414868;
+                border-radius: 6px;
+                color: #c0caf5;
+                padding: 6px 14px;
+                font-size: 13px;
+            }
+            QPushButton:hover {
+                background-color: #2f354f;
+                border-color: #7aa2f7;
+            }
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        # 표제어 표시
+        lemma = _get_row_val(row, "lemma")
+        surface = _get_row_val(row, "surface")
+        word = surface or lemma
+        if lemma and lemma != word:
+            word_str = f"{word} ({lemma})"
+        else:
+            word_str = word
+
+        word_label = QLabel(f"단어: {word_str}")
+        word_label.setStyleSheet("color: #7aa2f7; font-size: 16px; font-weight: bold;")
+        root.addWidget(word_label)
+
+        # 읽기 (요미가나)
+        root.addWidget(QLabel("읽기 (요미가나)"))
+        self._reading_edit = QLineEdit()
+        self._reading_edit.setPlaceholderText("예: たべる, うらぎり")
+        self._reading_edit.setText(_get_row_val(row, "reading"))
+        root.addWidget(self._reading_edit)
+
+        # 한국어 설명
+        root.addWidget(QLabel("한국어 설명 ([핵심] / [문맥] / [한자] 구조 권장)"))
+        self._explanation_edit = QTextEdit()
+        self._explanation_edit.setPlaceholderText(
+            "[핵심] 뜻\n[문맥] 뉘앙스/상황\n[한자] 한자 풀이"
+        )
+        exp_val = _get_row_val(row, "explanation") or _get_row_val(row, "gloss")
+        self._explanation_edit.setPlainText(exp_val)
+        root.addWidget(self._explanation_edit, 1)
+
+        # 예문
+        root.addWidget(QLabel("예문"))
+        self._context_edit = QTextEdit()
+        self._context_edit.setPlaceholderText("예문 문장을 입력하세요")
+        self._context_edit.setPlainText(_get_row_val(row, "context"))
+        if hasattr(self._context_edit, "setFixedHeight"):
+            self._context_edit.setFixedHeight(75)
+        root.addWidget(self._context_edit)
+
+        # 버튼 (취소, 저장)
+        btn_layout = QHBoxLayout()
+        btn_layout.addStretch(1)
+
+        self._btn_cancel = QPushButton("취소")
+        self._btn_cancel.clicked.connect(self.reject)
+        btn_layout.addWidget(self._btn_cancel)
+
+        self._btn_save = QPushButton("저장")
+        self._btn_save.setStyleSheet(
+            "background-color: #7aa2f7; color: #1a1b26; font-weight: bold; border: none; border-radius: 6px; padding: 6px 16px;"
+        )
+        self._btn_save.clicked.connect(self._on_save)
+        btn_layout.addWidget(self._btn_save)
+
+        root.addLayout(btn_layout)
+
+    def _on_save(self) -> None:
+        reading = self._reading_edit.text().strip()
+        explanation = self._explanation_edit.toPlainText().strip()
+        context = self._context_edit.toPlainText().strip()
+        if hasattr(self._vocab, "update_word"):
+            self._vocab.update_word(
+                self.row_id,
+                reading=reading,
+                explanation=explanation,
+                context=context,
+            )
+        self.accept()
 
 
 class ReviewWindow(QWidget):
+    """모던 카드 리스트 뷰 및 JLPT 필터를 갖춘 단어장 창."""
+
     def __init__(self, vocab):
         super().__init__()
         self._vocab = vocab
         self._session = None  # 복습 세션 창 참조 (GC 방지)
         self._loading = False
-        self.setWindowTitle("단어장 (읽기·설명·예문 더블클릭 수정 가능)")
-        self.resize(1160, 580)
+        self._jlpt_filter: str | None = None
+        self._card_widgets: list[WordCardWidget] = []
+        self._jlpt_buttons: dict[str, QPushButton] = {}
+
+        self.setWindowTitle("단어장 (카드 뷰)")
+        self.resize(1000, 680)
+        self.setStyleSheet(
+            """
+            QWidget {
+                background-color: #1a1b26;
+                color: #c0caf5;
+            }
+            QLineEdit {
+                background-color: #24283b;
+                border: 1px solid #3b4261;
+                border-radius: 6px;
+                color: #c0caf5;
+                padding: 6px 10px;
+                font-size: 13px;
+            }
+            QLineEdit:focus {
+                border-color: #7aa2f7;
+            }
+            QPushButton {
+                background-color: #24283b;
+                border: 1px solid #3b4261;
+                border-radius: 6px;
+                color: #c0caf5;
+                padding: 6px 12px;
+                font-size: 13px;
+            }
+            QPushButton:hover {
+                background-color: #2f354f;
+                border-color: #7aa2f7;
+            }
+            QPushButton:checked {
+                background-color: #3d59a1;
+                color: #ffffff;
+                border-color: #7aa2f7;
+                font-weight: bold;
+            }
+            QLabel {
+                color: #a9b1d6;
+                font-size: 13px;
+            }
+            """
+        )
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
 
-        # 상단 바: 복습 시작 + 검색 + ★필터 + 개수 + 새로고침 + CSV
-        top = QHBoxLayout()
+        # 상단 바 1행: 복습 시작 + 검색 + ★필터 + 개수 + 새로고침 + CSV
+        top1 = QHBoxLayout()
+        top1.setSpacing(8)
+
         self._btn_study = QPushButton("복습 시작")
+        self._btn_study.setStyleSheet(
+            "background-color: #7aa2f7; color: #1a1b26; font-weight: bold; border: none; padding: 6px 14px;"
+        )
         self._btn_study.clicked.connect(self._open_study)
 
         self._search = QLineEdit()
@@ -54,51 +244,110 @@ class ReviewWindow(QWidget):
         self._btn_star_filter.toggled.connect(lambda _checked: self.reload())
 
         self._count = QLabel("")
-        btn_csv = QPushButton("CSV 내보내기")
-        btn_csv.clicked.connect(self._export_csv)
         btn_refresh = QPushButton("새로고침")
         btn_refresh.clicked.connect(self.reload)
+        btn_csv = QPushButton("CSV 내보내기")
+        btn_csv.clicked.connect(self._export_csv)
 
-        top.addWidget(self._btn_study)
-        top.addWidget(self._search, 1)
-        top.addWidget(self._btn_star_filter)
-        top.addWidget(self._count)
-        top.addWidget(btn_refresh)
-        top.addWidget(btn_csv)
-        root.addLayout(top)
+        top1.addWidget(self._btn_study)
+        top1.addWidget(self._search, 1)
+        top1.addWidget(self._btn_star_filter)
+        top1.addWidget(self._count)
+        top1.addWidget(btn_refresh)
+        top1.addWidget(btn_csv)
+        root.addLayout(top1)
 
-        # 표
-        self._table = QTableWidget(0, len(_COLS))
-        self._table.setHorizontalHeaderLabels(_COLS)
-        self._table.setEditTriggers(
-            QAbstractItemView.EditTrigger.DoubleClicked
-            | QAbstractItemView.EditTrigger.EditKeyPressed
-        )
-        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._table.verticalHeader().setVisible(False)
-        hh = self._table.horizontalHeader()
-        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)  # 한국어 설명
-        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)  # 예문
-        self._table.itemChanged.connect(self._on_item_changed)
-        root.addWidget(self._table)
+        # 상단 바 2행: JLPT 필터 탭 바
+        top2 = QHBoxLayout()
+        top2.setSpacing(6)
 
-    # ---------- 데이터 ----------
-    def reload(self):
+        lbl_jlpt = QLabel("JLPT 등급:")
+        lbl_jlpt.setStyleSheet("color: #7aa2f7; font-weight: bold; font-size: 12px;")
+        top2.addWidget(lbl_jlpt)
+
+        for tab in JLPT_TABS:
+            btn = QPushButton(tab)
+            btn.setCheckable(True)
+            if tab == "전체":
+                btn.setChecked(True)
+            btn.clicked.connect(lambda _checked=False, t=tab: self._set_jlpt_filter(t))
+            self._jlpt_buttons[tab] = btn
+            top2.addWidget(btn)
+
+        top2.addStretch(1)
+        root.addLayout(top2)
+
+        # 카드 리스트 스크롤 영역
+        self._scroll_area = QScrollArea()
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setStyleSheet("QScrollArea { border: none; background-color: #1a1b26; }")
+
+        self._scroll_widget = QWidget()
+        self._scroll_widget.setStyleSheet("background-color: #1a1b26;")
+        self._cards_layout = QVBoxLayout(self._scroll_widget)
+        self._cards_layout.setContentsMargins(2, 6, 2, 6)
+        self._cards_layout.setSpacing(8)
+        if hasattr(Qt, "AlignmentFlag") and hasattr(Qt.AlignmentFlag, "AlignTop"):
+            self._cards_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        self._scroll_area.setWidget(self._scroll_widget)
+        root.addWidget(self._scroll_area, 1)
+
+    # ---------- 데이터 로드 및 필터 ----------
+    def _set_jlpt_filter(self, val: str | None) -> None:
+        """JLPT 등급 필터 설정 및 카드 목록 갱신."""
+        if val in (None, "", "전체"):
+            self._jlpt_filter = None
+            active_key = "전체"
+        else:
+            val_clean = str(val).strip()
+            val_upper = val_clean.upper()
+            self._jlpt_filter = val_upper if val_upper in JLPT_TABS else val_clean
+            active_key = self._jlpt_filter
+
+        for key, btn in self._jlpt_buttons.items():
+            btn.setChecked(key == active_key)
+
+        self.reload()
+
+    def reload(self) -> None:
         self._loading = True
         try:
             q = self._search.text().strip()
             starred_only = self._btn_star_filter.isChecked()
-            if q:
-                rows = self._vocab.search(q, starred_only=starred_only)
-            else:
-                rows = self._vocab.all(starred_only=starred_only)
+            jlpt_filter = self._jlpt_filter
 
-            self._table.setRowCount(0)
+            try:
+                if q:
+                    rows = self._vocab.search(q, starred_only=starred_only, jlpt_filter=jlpt_filter)
+                else:
+                    rows = self._vocab.all(starred_only=starred_only, jlpt_filter=jlpt_filter)
+            except TypeError:
+                if q:
+                    rows = self._vocab.search(q, starred_only=starred_only)
+                else:
+                    rows = self._vocab.all(starred_only=starred_only)
+
+            # 기존 카드 위젯 제거
+            for card in self._card_widgets:
+                card.setParent(None)
+                if hasattr(card, "deleteLater"):
+                    card.deleteLater()
+            self._card_widgets.clear()
+
+            # 신규 카드 위젯 생성 및 시그널 연결
             for r in rows:
-                self._add_row(r)
+                card = WordCardWidget(r)
+                card.star_clicked.connect(lambda rid, val: self._toggle_star(rid, val))
+                card.delete_clicked.connect(lambda rid: self._delete(rid))
+                card.edit_clicked.connect(lambda rid: self._open_edit_dialog(rid))
+                card.double_clicked.connect(lambda rid: self._open_edit_dialog(rid))
+                self._cards_layout.addWidget(card)
+                self._card_widgets.append(card)
 
             total = self._vocab.count()
-            if q or starred_only:
+            has_filter = bool(q or starred_only or (jlpt_filter and jlpt_filter != "전체"))
+            if has_filter:
                 self._count.setText(f"{len(rows)}개 (필터) / 총 {total}개")
             else:
                 self._count.setText(f"총 {len(rows)}개")
@@ -108,89 +357,56 @@ class ReviewWindow(QWidget):
         finally:
             self._loading = False
 
-    def _on_search(self, _text):
+    def _on_search(self, _text: str) -> None:
         self.reload()
 
-    def _add_row(self, r):
-        i = self._table.rowCount()
-        self._table.insertRow(i)
-        row_id = r["id"]
-        word = r["surface"] or r["lemma"]
-        if r["lemma"] and r["lemma"] != word:
-            word = f"{word} ({r['lemma']})"
-        last = (r["last_seen"] or "")[:10]
-        due = (r["srs_due"] or "")[:10] or "신규"
-        meaning_txt = r["explanation"] or r["gloss"] or ""
-        context_txt = r["context"] or ""
-        cells = [
-            word,
-            r["reading"] or "",
-            r["pos"] or "",
-            meaning_txt,
-            context_txt,
-            str(r["seen_count"]),
-            last,
-            due,
-        ]
-        for c, text in enumerate(cells):
-            item = QTableWidgetItem(text)
-            item.setData(Qt.ItemDataRole.UserRole, row_id)
-            if c in (3, 4):
-                item.setToolTip(text)
-            if c not in _EDITABLE_COLS:
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self._table.setItem(i, c, item)
+    # ---------- 동작 및 이벤트 ----------
+    def _open_edit_dialog(self, row_id: int) -> None:
+        """단어 편집 다이얼로그 호출."""
+        row = None
+        for card in self._card_widgets:
+            if getattr(card, "row_id", None) == row_id:
+                row = card._row
+                break
+        if row is None and hasattr(self._vocab, "conn"):
+            with getattr(self._vocab, "_lock", threading.RLock()):
+                row = self._vocab.conn.execute(
+                    "SELECT * FROM saved_words WHERE id = ?", (row_id,)
+                ).fetchone()
 
-        star = QPushButton("★" if r["starred"] else "☆")
-        star.setFlat(True)
-        star.clicked.connect(
-            lambda _checked=False, rid=row_id, val=not r["starred"]: self._toggle_star(rid, val)
+        if not row:
+            return
+
+        dlg = WordEditDialog(self._vocab, row, self)
+        res = dlg.exec()
+        accepted = getattr(
+            getattr(QDialog, "DialogCode", None), "Accepted", getattr(QDialog, "Accepted", 1)
         )
-        self._table.setCellWidget(i, 8, star)
+        if res == accepted or res == 1:
+            self.reload()
 
-        dele = QPushButton("✕")
-        dele.setFlat(True)
-        dele.clicked.connect(lambda _checked=False, rid=row_id: self._delete(rid))
-        self._table.setCellWidget(i, 9, dele)
-
-    def _on_item_changed(self, item: QTableWidgetItem):
-        if self._loading:
-            return
-        col = item.column()
-        field_name = _EDITABLE_COLS.get(col)
-        if not field_name:
-            return
-        row_id = item.data(Qt.ItemDataRole.UserRole)
-        if row_id is None:
-            return
-        new_text = item.text().strip()
-        item.setToolTip(new_text)
-        if hasattr(self._vocab, "update_word"):
-            self._vocab.update_word(int(row_id), **{field_name: new_text})
-
-    # ---------- 동작 ----------
-    def _open_study(self):
+    def _open_study(self) -> None:
         self._session = ReviewSession(self._vocab)
         self._session.closed.connect(self.reload)
         self._session.show()
         self._session.raise_()
         self._session.activateWindow()
 
-    def _toggle_star(self, row_id, value):
+    def _toggle_star(self, row_id: int, value: bool) -> None:
         self._vocab.set_star(row_id, value)
         self.reload()
 
-    def _delete(self, row_id):
+    def _delete(self, row_id: int) -> None:
         self._vocab.delete(row_id)
         self.reload()
 
-    def _export_csv(self):
+    def _export_csv(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "CSV로 내보내기", "vocab.csv", "CSV (*.csv)")
         if not path:
             return
         n = self._vocab.export_csv(path)
         self._count.setText(f"총 {self._vocab.count()}개 · {n}개 내보냄 → {path}")
 
-    def keyPressEvent(self, e):
-        if e.key() == Qt.Key.Key_Escape:
+    def keyPressEvent(self, e) -> None:
+        if e is not None and hasattr(e, "key") and e.key() == Qt.Key.Key_Escape:
             self.hide()
