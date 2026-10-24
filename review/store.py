@@ -180,10 +180,11 @@ class VocabStore:
 
     def update_refined(self, row_id: int, jlpt: str, explanation: str) -> None:
         """AI 단어 정밀화 결과(JLPT 등급, 문맥 기반 심층 설명)를 저장."""
+        norm_jlpt = (jlpt or "").strip().upper() or "기타"
         with self._lock:
             self.conn.execute(
                 "UPDATE saved_words SET jlpt = ?, explanation = ? WHERE id = ?",
-                (jlpt.strip(), explanation.strip(), row_id),
+                (norm_jlpt, explanation.strip(), row_id),
             )
             self.conn.commit()
 
@@ -211,9 +212,9 @@ class VocabStore:
 
         if jlpt_filter and jlpt_filter != "전체":
             if jlpt_filter == "기타":
-                conditions.append("(jlpt = '기타' OR (jlpt != '' AND jlpt NOT IN ('N1', 'N2', 'N3', 'N4', 'N5')))")
+                conditions.append("(jlpt = '기타' OR (jlpt != '' AND UPPER(jlpt) NOT IN ('N1', 'N2', 'N3', 'N4', 'N5')))")
             else:
-                conditions.append("jlpt = ?")
+                conditions.append("jlpt = ? COLLATE NOCASE")
                 params.append(jlpt_filter)
 
         where = f"WHERE {' AND '.join(conditions)} " if conditions else ""
@@ -241,9 +242,9 @@ class VocabStore:
 
         if jlpt_filter and jlpt_filter != "전체":
             if jlpt_filter == "기타":
-                conditions.append("(jlpt = '기타' OR (jlpt != '' AND jlpt NOT IN ('N1', 'N2', 'N3', 'N4', 'N5')))")
+                conditions.append("(jlpt = '기타' OR (jlpt != '' AND UPPER(jlpt) NOT IN ('N1', 'N2', 'N3', 'N4', 'N5')))")
             else:
-                conditions.append("jlpt = ?")
+                conditions.append("jlpt = ? COLLATE NOCASE")
                 params.append(jlpt_filter)
 
         where = f"WHERE {' AND '.join(conditions)} "

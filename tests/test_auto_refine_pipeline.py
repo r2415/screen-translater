@@ -174,6 +174,63 @@ class TestAutoRefinePipeline(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_empty_jlpt_refined_defaults_to_other(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "test_default_jlpt.db")
+            try:
+                store.save(Saved(lemma="言葉", surface="言葉", reading="ことば", explanation="말"))
+                explainer = MagicMock()
+                # Empty jlpt from LLM
+                mock_entry = MagicMock(jlpt="", formatted_explanation="[핵심] 말")
+                explainer.refine_words_batch.return_value = {"言葉": mock_entry}
+
+                win = ReviewWindow(store, explainer=explainer)
+                win.start_auto_refine()
+                if win._refine_thread:
+                    win._refine_thread.join(timeout=2.0)
+
+                rows = store.all()
+                self.assertEqual(rows[0]["jlpt"], "기타")
+                # Ensure no longer unrefined
+                self.assertFalse(win.has_unrefined_words())
+            finally:
+                store.close()
+
+    def test_btn_refine_without_explainer_shows_message(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "test_no_explainer.db")
+            try:
+                store.save(Saved(lemma="本", surface="本", reading="ほん", explanation="책"))
+                win = ReviewWindow(store, explainer=None)
+                win._on_btn_refine_clicked()
+                self.assertIn("API", win._refine_status.text())
+            finally:
+                store.close()
+
+    def test_refine_preserves_scroll_position(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "test_scroll.db")
+            try:
+                win = ReviewWindow(store, explainer=None)
+                scroll_bar = win._scroll_area.verticalScrollBar()
+                scroll_bar.setValue(150)
+                win._on_refine_finished(0)
+                self.assertEqual(scroll_bar.value(), 150)
+            finally:
+                store.close()
+
+    def test_store_jlpt_case_insensitive_filter(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "test_case.db")
+            try:
+                store.save(Saved(lemma="猫", surface="猫", reading="ねこ", explanation="고양이"))
+                store.update_refined(1, jlpt="n1", explanation="[핵심] 고양이")
+                self.assertEqual(len(store.all(jlpt_filter="N1")), 1)
+                self.assertEqual(len(store.all(jlpt_filter="n1")), 1)
+                self.assertEqual(len(store.search("猫", jlpt_filter="n1")), 1)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

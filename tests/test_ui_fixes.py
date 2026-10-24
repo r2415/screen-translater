@@ -584,11 +584,22 @@ def _install_qt_stubs_if_needed():
             self._result = getattr(self, "Rejected", 0)
             self.hide()
 
+    class _ScrollBar:
+        def __init__(self):
+            self._val = 0
+
+        def value(self):
+            return self._val
+
+        def setValue(self, v):
+            self._val = int(v)
+
     class QScrollArea(QWidget):
         def __init__(self, parent=None):
             super().__init__(parent)
             self._widget = None
             self._resizable = False
+            self._scroll_bar = _ScrollBar()
 
         def setWidget(self, w):
             self._widget = w
@@ -598,6 +609,9 @@ def _install_qt_stubs_if_needed():
 
         def setWidgetResizable(self, b):
             self._resizable = bool(b)
+
+        def verticalScrollBar(self):
+            return self._scroll_bar
 
     class QProgressBar(QWidget):
         def __init__(self, parent=None):

@@ -290,7 +290,7 @@ def parse_refine_json(raw: str) -> dict[str, RefinedEntry]:
         if not word:
             continue
         if isinstance(val, dict):
-            jlpt = str(val.get("jlpt") or "").strip()
+            jlpt = str(val.get("jlpt") or "").strip().upper() or "기타"
             meaning = str(val.get("meaning") or "").strip()
             nuance = str(val.get("nuance") or "").strip()
             kanji = str(val.get("kanji") or "").strip()
@@ -303,7 +303,7 @@ def parse_refine_json(raw: str) -> dict[str, RefinedEntry]:
         elif isinstance(val, str):
             meaning = val.strip()
             result[word] = RefinedEntry(
-                jlpt="",
+                jlpt="기타",
                 meaning=meaning,
             )
     return result

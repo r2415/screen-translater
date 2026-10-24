@@ -532,7 +532,7 @@ class ReviewWindow(QWidget):
                         lemma = _get_row_val(r, "lemma")
                         entry = res_dict.get(lemma)
                         if entry is not None and row_id is not None:
-                            jlpt = getattr(entry, "jlpt", "") or ""
+                            jlpt = getattr(entry, "jlpt", "").strip().upper() or "기타"
                             exp = getattr(entry, "formatted_explanation", "") or ""
                             if hasattr(self._vocab, "update_refined"):
                                 self._vocab.update_refined(row_id, jlpt, exp)
@@ -554,6 +554,10 @@ class ReviewWindow(QWidget):
             self.stop_refine()
             self._btn_refine.setText("중지 중…")
         else:
+            if self._explainer is None:
+                self._refine_status.setText("LLM API 키가 설정되지 않았습니다.")
+                self._refine_status.show()
+                return
             if not self.has_unrefined_words():
                 self._refine_status.setText("모든 단어가 이미 정제되어 있습니다.")
                 self._refine_status.show()
@@ -570,7 +574,19 @@ class ReviewWindow(QWidget):
         self._btn_refine.setText("✨ AI 일괄 정제")
         self._refine_bar.hide()
         self._refine_status.hide()
+        scroll_bar = (
+            self._scroll_area.verticalScrollBar()
+            if hasattr(self._scroll_area, "verticalScrollBar")
+            else None
+        )
+        scroll_pos = (
+            scroll_bar.value()
+            if (scroll_bar and hasattr(scroll_bar, "value"))
+            else 0
+        )
         self.reload()
+        if scroll_bar and hasattr(scroll_bar, "setValue"):
+            scroll_bar.setValue(scroll_pos)
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
