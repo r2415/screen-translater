@@ -49,3 +49,70 @@ def chunk_wide(
         if b - a >= 4:
             chunks.append(img.crop((a, 0, b, h)))
     return chunks if len(chunks) > 1 else [img]
+
+
+def _find_valley_cuts(activity: np.ndarray, total_len: int, min_seg: int) -> list[int]:
+    """활동량이 임계치 미만인 연속 여백 구간의 중앙을 절단 좌표로 추출."""
+    if len(activity) < min_seg * 2:
+        return [0, total_len]
+    peak = float(np.max(activity))
+    if peak <= 0.0:
+        return [0, total_len]
+    thresh = max(peak * 0.06, float(np.percentile(activity, 15)) * 1.1)
+    low = activity <= thresh
+    cuts = [0]
+    i = 0
+    n = len(low)
+    min_gap = max(2, min_seg // 6)
+    while i < n:
+        if low[i]:
+            j = i
+            while j < n and low[j]:
+                j += 1
+            if i > 0 and j < n and (j - i) >= min_gap:
+                mid = (i + j) // 2
+                if mid - cuts[-1] >= min_seg and (total_len - mid) >= min_seg:
+                    cuts.append(mid)
+            i = j
+        else:
+            i += 1
+    cuts.append(total_len)
+    return cuts
+
+
+def segment_lines(img: Image.Image) -> list[Image.Image]:
+    """세로쓰기 열(우→좌) 및 다중 가로줄(상→하)을 분할한 뒤 chunk_wide를 적용."""
+    w, h = img.size
+    if w < 4 or h < 4:
+        return [img]
+
+    g = np.asarray(img.convert("L"), dtype=np.float32)
+
+    # 1) 세로쓰기 말풍선/텍스트 (높이가 폭의 2.2배 이상): 열 단위로 우→좌 분할
+    if h / w >= 2.2 and w >= 24:
+        col_act = np.abs(np.diff(g, axis=0)).sum(axis=0)
+        cuts = _find_valley_cuts(col_act, w, min_seg=max(12, w // 6))
+        if len(cuts) > 2:
+            cols = [
+                img.crop((cuts[i], 0, cuts[i + 1], h))
+                for i in reversed(range(len(cuts) - 1))
+                if cuts[i + 1] - cuts[i] >= 6
+            ]
+            if cols:
+                return cols
+
+    # 2) 가로 다중 줄 대사창: 행 단위로 상→하 분할 후 각 줄에 chunk_wide 적용
+    if h >= 60 and (w / h) <= 9.0:
+        row_act = np.abs(np.diff(g, axis=1)).sum(axis=1)
+        cuts = _find_valley_cuts(row_act, h, min_seg=max(14, h // 8))
+        if len(cuts) > 2:
+            out: list[Image.Image] = []
+            for i in range(len(cuts) - 1):
+                a, b = cuts[i], cuts[i + 1]
+                if b - a >= 8:
+                    line_img = img.crop((0, a, w, b))
+                    out.extend(chunk_wide(line_img))
+            if out:
+                return out
+
+    return chunk_wide(img)

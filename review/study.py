@@ -9,6 +9,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import threading
 from datetime import date
 
 from PySide6.QtCore import Qt, Signal
@@ -23,9 +26,61 @@ from PySide6.QtWidgets import (
 
 from review import srs
 from review.card import get_jlpt_color
+from review.store import LEECH_LAPSE_THRESHOLD
 
 SESSION_CAP = 20        # 한 세션 최대 신규/due 카드 수
 MAX_REQUEUE_PER_CARD = 2  # 한 세션 내 오답 카드 최대 재출제 횟수
+STUDY_MODES = [
+    ("standard", "일→한"),
+    ("cloze", "빈칸(Cloze)"),
+    ("reverse", "한→일"),
+]
+
+
+def mask_cloze_context(context: str, surface: str, lemma: str = "") -> str:
+    """예문(context)에서 대상 단어(surface/lemma)를 [ ___ ]로 마스킹."""
+    ctx = (context or "").strip()
+    if not ctx:
+        return "[ ___ ]"
+    first_line = ctx.splitlines()[0].strip()
+    for target in (surface, lemma):
+        t = (target or "").strip()
+        if t and t in first_line:
+            return first_line.replace(t, "[ ___ ]", 1)
+    return f"{first_line}\n( [ ___ ] )"
+
+
+def speak_japanese(text: str) -> bool:
+    """OS 내장 음성 합성(Windows SAPI / macOS say / Linux espeak)으로 일본어 발음 비동기 재생."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+
+    def _run():
+        try:
+            if sys.platform == "win32":
+                escaped = clean.replace("'", "''")
+                ps_cmd = (
+                    "Add-Type -AssemblyName System.Speech; "
+                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'ja*' } | Select-Object -First 1; "
+                    "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
+                    f"$s.Speak('{escaped}')"
+                )
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                    check=False,
+                    timeout=10,
+                )
+            elif sys.platform == "darwin":
+                subprocess.run(["say", "-v", "Kyoko", clean], check=False, timeout=10)
+            else:
+                subprocess.run(["espeak-ng", "-v", "ja", clean], check=False, timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+    return True
 
 _STYLE = """
 #card { background:#1e2026; border:1px solid #3a3f4b; border-radius:14px; }
@@ -66,7 +121,10 @@ class ReviewSession(QWidget):
         self._reviewed = 0
         self._requeue_counts: dict[int, int] = {}  # row_id -> 당일 재출제 횟수
         self._db_updated_ids: set[int] = set()     # 첫 채점 시에만 DB SRS 업데이트
+        self._leech_ids: set[int] = set()          # 반복 오답(Leech) 감지 카드
         self._showing_back = False
+        self._mode = "standard"
+        self._mode_buttons: dict[str, QPushButton] = {}
         self._grade_buttons: dict[int, QPushButton] = {}
 
         self._build()
@@ -90,6 +148,27 @@ class ReviewSession(QWidget):
         self._progress = QLabel("")
         self._progress.setObjectName("progress")
         top.addWidget(self._note)
+        for mode_id, mode_label in STUDY_MODES:
+            mb = QPushButton(mode_label)
+            mb.setCheckable(True)
+            mb.setChecked(mode_id == self._mode)
+            mb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            mb.setStyleSheet(
+                "QPushButton { background:#252936; color:#9aa5ce; border:1px solid #3a3f4b; "
+                "border-radius:6px; padding:3px 9px; font-size:12px; }"
+                "QPushButton:checked { background:#3d59a1; color:#ffffff; border-color:#7aa2f7; font-weight:bold; }"
+            )
+            mb.clicked.connect(lambda _checked=False, m=mode_id: self.set_mode(m))
+            self._mode_buttons[mode_id] = mb
+            top.addWidget(mb)
+        self._tts_btn = QPushButton("🔊 발음 (P)")
+        self._tts_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._tts_btn.setStyleSheet(
+            "QPushButton { background:#252936; color:#7dcfff; border:1px solid #3a3f4b; "
+            "border-radius:6px; padding:3px 9px; font-size:12px; }"
+        )
+        self._tts_btn.clicked.connect(self._speak_current)
+        top.addWidget(self._tts_btn)
         top.addStretch()
         top.addWidget(self._jlpt_badge)
         top.addWidget(self._progress)
@@ -202,16 +281,54 @@ class ReviewSession(QWidget):
                 sub = f"{ns.interval}일"
             btn.setText(f"{idx_btn}. {label} ({sub})")
 
+    def set_mode(self, mode: str) -> None:
+        """복습 모드 변경 (standard / cloze / reverse) 및 현재 카드 다시 표시."""
+        if mode not in {m[0] for m in STUDY_MODES}:
+            return
+        self._mode = mode
+        for m_id, btn in self._mode_buttons.items():
+            btn.setChecked(m_id == mode)
+        if self._queue and self._idx < len(self._queue):
+            self._show_front()
+
+    def _cycle_mode(self) -> None:
+        order = [m[0] for m in STUDY_MODES]
+        idx = order.index(self._mode) if self._mode in order else 0
+        self.set_mode(order[(idx + 1) % len(order)])
+
+    def _speak_current(self) -> bool:
+        if not self._queue or self._idx >= len(self._queue):
+            return False
+        row = self._queue[self._idx]
+        text = row["surface"] or row["lemma"] or row["reading"] or ""
+        return speak_japanese(text)
+
     def _show_front(self) -> None:
         self._showing_back = False
         row = self._queue[self._idx]
-        self._surface.setText(row["surface"] or row["lemma"] or "")
+        surf = row["surface"] or row["lemma"] or ""
+        if self._mode == "cloze":
+            ctx = row["context"] or ""
+            front_txt = mask_cloze_context(ctx, surf, row["lemma"] or "") if ctx.strip() else surf
+            self._surface.setStyleSheet("font-size:26px;" if ctx.strip() else "")
+        elif self._mode == "reverse":
+            meaning = (row["explanation"] or row["gloss"] or "").strip()
+            front_txt = meaning if meaning else surf
+            self._surface.setStyleSheet("font-size:24px; color:#b7f5c8;" if meaning else "")
+        else:
+            front_txt = surf
+            self._surface.setStyleSheet("")
+        self._surface.setText(front_txt)
         self._surface.show()
         self._progress.setText(f"{self._idx + 1} / {len(self._queue)}")
 
         is_retry = row["id"] in self._db_updated_ids
+        lapses = row["srs_lapses"] or 0
+        is_leech = row["id"] in self._leech_ids or lapses >= LEECH_LAPSE_THRESHOLD
         remaining = max(0, self._total_due - self._initial_count)
-        if is_retry:
+        if is_leech:
+            self._note.setText("⚠ 취약 단어(Leech) · ★ 자동 중요 표시")
+        elif is_retry:
             self._note.setText("오답 재확인 카드")
         elif remaining > 0:
             self._note.setText(
@@ -232,6 +349,9 @@ class ReviewSession(QWidget):
             return
         self._showing_back = True
         row = self._queue[self._idx]
+        # Cloze / Reverse 모드에서도 뒷면엔 원 일본어 단어를 명확히 복원
+        self._surface.setStyleSheet("")
+        self._surface.setText(row["surface"] or row["lemma"] or "")
         self._set_field(self._reading, row["reading"] or "")
         self._set_field(self._meaning, row["explanation"] or row["gloss"] or "")
         self._set_field(self._context, row["context"] or "")
@@ -281,6 +401,10 @@ class ReviewSession(QWidget):
             self._vocab.update_srs(row_id, due, ns.interval, ns.ease, ns.reps, ns.lapses)
             self._db_updated_ids.add(row_id)
             self._reviewed += 1
+            if q < 3 and ns.lapses >= LEECH_LAPSE_THRESHOLD:
+                self._leech_ids.add(row_id)
+                if hasattr(self._vocab, "set_star"):
+                    self._vocab.set_star(row_id, True)
 
         # '몰랐음(q<3)' 선택 시 현재 세션 큐 끝에 재추가 (최대 MAX_REQUEUE_PER_CARD 회)
         if q < 3 and self._requeue_counts.get(row_id, 0) < MAX_REQUEUE_PER_CARD:
@@ -316,6 +440,12 @@ class ReviewSession(QWidget):
             self.close()
             return
         if not self._queue or self._idx >= len(self._queue):
+            return
+        if k == getattr(Qt.Key, "Key_M", 77):
+            self._cycle_mode()
+            return
+        if k == getattr(Qt.Key, "Key_P", 80):
+            self._speak_current()
             return
         if not self._showing_back:
             if k in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):

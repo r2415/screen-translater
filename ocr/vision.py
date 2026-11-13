@@ -9,10 +9,8 @@ OCR + 번역 + 단어 분해를 단 1회 호출로 수행하며,
 from __future__ import annotations
 
 import base64
-import json
 import os
 import sys
-import urllib.request
 
 from config import (
     DEFAULT_GEMINI_MODEL,
@@ -20,7 +18,12 @@ from config import (
     GEMINI_TIMEOUT_MS,
     LLM_BACKEND,
 )
-from llm.backend import GeminiKeyFallback, encode_image_for_vision
+from llm.backend import (
+    SHARED_GEMINI_KEY_STATE,
+    GeminiKeyFallback,
+    encode_image_for_vision,
+    post_openai_chat,
+)
 
 from .base import OcrEngine
 
@@ -91,7 +94,6 @@ class OpenAIVisionOcr(OcrEngine):
     def ocr(self, image) -> str:
         img_bytes, mime_type = encode_image_for_vision(image)
         b64 = base64.b64encode(img_bytes).decode("ascii")
-        url = f"{self._base_url}/chat/completions"
         payload = {
             "model": self._model,
             "temperature": 0.0,
@@ -108,18 +110,7 @@ class OpenAIVisionOcr(OcrEngine):
                 }
             ],
         }
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self._api_key}",
-            "User-Agent": "screen-translater/2.0",
-        }
-        req = urllib.request.Request(
-            url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-            obj = json.loads(resp.read().decode("utf-8"))
-        choices = obj.get("choices") or []
-        raw = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+        raw = post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         return "\n".join(lines)
 
@@ -127,8 +118,8 @@ class OpenAIVisionOcr(OcrEngine):
 class GeminiVisionFallbackOcr(OcrEngine):
     """무료키로 시도, 실패 시 쿨다운 동안 유료/보조 키로 전환 (GeminiKeyFallback 공유)."""
 
-    def __init__(self, free: OcrEngine, paid: OcrEngine):
-        self._fb = GeminiKeyFallback(free, paid)
+    def __init__(self, free: OcrEngine, paid: OcrEngine, shared_state=None):
+        self._fb = GeminiKeyFallback(free, paid, shared_state=shared_state)
 
     def ocr(self, image) -> str:
         return self._fb.run(lambda b: b.ocr(image))
@@ -159,7 +150,9 @@ def build_vision_ocr() -> OcrEngine | None:
     free = _make_gemini(os.environ.get("GEMINI_API_KEY"))
     paid = _make_gemini(os.environ.get("GEMINI_API_KEY_PAID"))
     gemini_ocr: OcrEngine | None = (
-        GeminiVisionFallbackOcr(free, paid) if (free and paid) else (free or paid)
+        GeminiVisionFallbackOcr(free, paid, shared_state=SHARED_GEMINI_KEY_STATE)
+        if (free and paid)
+        else (free or paid)
     )
     openai_ocr = _make_openai(os.environ.get("OPENAI_API_KEY"))
 

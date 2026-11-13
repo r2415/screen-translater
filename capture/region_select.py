@@ -154,3 +154,28 @@ def select_and_capture() -> tuple[Image.Image, QRect] | None:
     if rect is None or sel.cropped_image is None:
         return None
     return sel.cropped_image, rect
+
+
+def capture_rect(rect: QRect) -> tuple[Image.Image, QRect] | None:
+    """지정된 전역 논리좌표 QRect 영역을 드래그 없이 즉시 캡처하여 (PIL.Image, QRect) 반환."""
+    if rect is None or rect.width() < 6 or rect.height() < 6:
+        return None
+    screen = QGuiApplication.screenAt(rect.center()) or QGuiApplication.primaryScreen()
+    if screen is None:
+        return None
+    dpr = screen.devicePixelRatio() or 1.0
+    full_pix = screen.grabWindow(0)
+    full_img = full_pix.toImage()
+    screen_geo = screen.geometry()
+    local_x = rect.x() - screen_geo.x()
+    local_y = rect.y() - screen_geo.y()
+    phys = QRect(
+        int(round(local_x * dpr)),
+        int(round(local_y * dpr)),
+        int(round(rect.width() * dpr)),
+        int(round(rect.height() * dpr)),
+    ).intersected(full_img.rect())
+    if phys.width() < 2 or phys.height() < 2:
+        return None
+    img = _qimage_to_pil(full_img.copy(phys))
+    return img, rect

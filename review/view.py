@@ -14,6 +14,7 @@ import threading
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -31,6 +32,7 @@ from review.card import WordCardWidget
 from review.study import ReviewSession
 
 JLPT_TABS = ["전체", "N1", "N2", "N3", "N4", "N5", "기타"]
+PAGE_SIZE = 50
 
 
 def _get_row_val(row: sqlite3.Row | dict, key: str, default: str = "") -> str:
@@ -191,7 +193,20 @@ class ReviewWindow(QWidget):
         self._loading = False
         self._jlpt_filter: str | None = None
         self._card_widgets: list[WordCardWidget] = []
+        self._filtered_rows: list = []
+        self._rendered_count: int = 0
         self._jlpt_buttons: dict[str, QPushButton] = {}
+        self._search_timer = None
+        try:
+            from PySide6.QtCore import QTimer
+
+            if callable(QTimer):
+                self._search_timer = QTimer(self)
+                self._search_timer.setSingleShot(True)
+                self._search_timer.setInterval(150)
+                self._search_timer.timeout.connect(self.reload)
+        except Exception:  # noqa: BLE001
+            self._search_timer = None
 
         self.setWindowTitle("단어장 (카드 뷰)")
         self.resize(1000, 680)
@@ -281,6 +296,10 @@ class ReviewWindow(QWidget):
         btn_refresh.clicked.connect(self.reload)
         btn_csv = QPushButton("CSV 내보내기")
         btn_csv.clicked.connect(self._export_csv)
+        btn_anki = QPushButton("Anki 내보내기")
+        btn_anki.clicked.connect(self._export_anki)
+        btn_ankiconnect = QPushButton("AnkiConnect 동기화")
+        btn_ankiconnect.clicked.connect(self._sync_ankiconnect)
 
         top1.addWidget(self._btn_study)
         top1.addWidget(self._search, 1)
@@ -289,6 +308,8 @@ class ReviewWindow(QWidget):
         top1.addWidget(self._count)
         top1.addWidget(btn_refresh)
         top1.addWidget(btn_csv)
+        top1.addWidget(btn_anki)
+        top1.addWidget(btn_ankiconnect)
         root.addLayout(top1)
 
         # 정제 진행률 바 영역 (진행 시에만 표시)
@@ -342,6 +363,11 @@ class ReviewWindow(QWidget):
         self._scroll_area.setWidget(self._scroll_widget)
         root.addWidget(self._scroll_area, 1)
 
+        self._btn_load_more = QPushButton("더 보기")
+        self._btn_load_more.clicked.connect(lambda _checked=False: self.load_more_cards())
+        self._btn_load_more.hide()
+        root.addWidget(self._btn_load_more)
+
     # ---------- 데이터 로드 및 필터 ----------
     def _set_jlpt_filter(self, val: str | None) -> None:
         """JLPT 등급 필터 설정 및 카드 목록 갱신."""
@@ -358,6 +384,14 @@ class ReviewWindow(QWidget):
             btn.setChecked(key == active_key)
 
         self.reload()
+
+    def _make_card_widget(self, r) -> WordCardWidget:
+        card = WordCardWidget(r)
+        card.star_clicked.connect(lambda rid, val: self._toggle_star(rid, val))
+        card.delete_clicked.connect(lambda rid: self._delete(rid))
+        card.edit_clicked.connect(lambda rid: self._open_edit_dialog(rid))
+        card.double_clicked.connect(lambda rid: self._open_edit_dialog(rid))
+        return card
 
     def reload(self) -> None:
         self._loading = True
@@ -383,31 +417,111 @@ class ReviewWindow(QWidget):
                 if hasattr(card, "deleteLater"):
                     card.deleteLater()
             self._card_widgets.clear()
+            self._filtered_rows = list(rows)
+            self._rendered_count = 0
 
-            # 신규 카드 위젯 생성 및 시그널 연결
-            for r in rows:
-                card = WordCardWidget(r)
-                card.star_clicked.connect(lambda rid, val: self._toggle_star(rid, val))
-                card.delete_clicked.connect(lambda rid: self._delete(rid))
-                card.edit_clicked.connect(lambda rid: self._open_edit_dialog(rid))
-                card.double_clicked.connect(lambda rid: self._open_edit_dialog(rid))
-                self._cards_layout.addWidget(card)
-                self._card_widgets.append(card)
-
-            total = self._vocab.count()
-            has_filter = bool(q or starred_only or (jlpt_filter and jlpt_filter != "전체"))
-            if has_filter:
-                self._count.setText(f"{len(rows)}개 (필터) / 총 {total}개")
-            else:
-                self._count.setText(f"총 {len(rows)}개")
-
-            due = self._vocab.due_count()
-            self._btn_study.setText(f"복습 시작 ({due})" if due else "복습 시작")
+            self.load_more_cards(PAGE_SIZE)
+            self._update_counts_and_due(len(self._filtered_rows))
         finally:
             self._loading = False
 
+    def load_more_cards(self, batch_size: int | None = None) -> int:
+        """대용량 단어장에서 카드 위젯을 배치(PAGE_SIZE) 단위로 지연 렌더링."""
+        step = PAGE_SIZE if batch_size is None else max(1, int(batch_size))
+        total = len(self._filtered_rows)
+        if self._rendered_count >= total:
+            self._btn_load_more.hide()
+            return 0
+        end = min(total, self._rendered_count + step)
+        added = 0
+        for r in self._filtered_rows[self._rendered_count : end]:
+            card = self._make_card_widget(r)
+            self._cards_layout.addWidget(card)
+            self._card_widgets.append(card)
+            added += 1
+        self._rendered_count = end
+        remaining = total - self._rendered_count
+        if remaining > 0:
+            self._btn_load_more.setText(f"더 보기 ({remaining}개 남음)")
+            self._btn_load_more.show()
+        else:
+            self._btn_load_more.hide()
+        return added
+
+    def _row_matches_current_filter(self, row) -> bool:
+        if self._btn_star_filter.isChecked() and not bool(row["starred"]):
+            return False
+        jlpt_filter = self._jlpt_filter
+        if jlpt_filter and jlpt_filter != "전체":
+            jlpt_val = (_get_row_val(row, "jlpt") or "").strip().upper()
+            if jlpt_filter == "기타":
+                if jlpt_val and jlpt_val in ("N1", "N2", "N3", "N4", "N5"):
+                    return False
+            elif jlpt_val != jlpt_filter.upper():
+                return False
+        q = self._search.text().strip().lower()
+        if q:
+            haystack = " ".join(
+                _get_row_val(row, col)
+                for col in ("lemma", "surface", "reading", "gloss", "explanation", "context")
+            ).lower()
+            if q not in haystack:
+                return False
+        return True
+
+    def _update_card_widget_in_place(self, row_id: int) -> bool:
+        """단건 수정 후 전체 reload() 없이 해당 카드 위젯만 인플레이스 교체."""
+        row = None
+        if hasattr(self._vocab, "get_by_id"):
+            row = self._vocab.get_by_id(row_id)
+        elif hasattr(self._vocab, "conn"):
+            with getattr(self._vocab, "_lock", threading.RLock()):
+                row = self._vocab.conn.execute(
+                    "SELECT * FROM saved_words WHERE id = ?", (row_id,)
+                ).fetchone()
+        if row is None or not self._row_matches_current_filter(row):
+            self._remove_card_widget(row_id)
+            self._update_counts_and_due()
+            return False
+
+        for idx, old_card in enumerate(self._card_widgets):
+            if getattr(old_card, "row_id", None) == row_id:
+                new_card = self._make_card_widget(row)
+                old_card.setParent(None)
+                if hasattr(old_card, "deleteLater"):
+                    old_card.deleteLater()
+                self._card_widgets[idx] = new_card
+                if hasattr(self._cards_layout, "insertWidget"):
+                    self._cards_layout.insertWidget(idx, new_card)
+                else:
+                    self._cards_layout.addWidget(new_card)
+                if idx < len(self._filtered_rows):
+                    self._filtered_rows[idx] = row
+                self._update_counts_and_due()
+                return True
+        return False
+
+    def _update_counts_and_due(self, shown_count: int | None = None) -> None:
+        q = self._search.text().strip()
+        starred_only = self._btn_star_filter.isChecked()
+        jlpt_filter = self._jlpt_filter
+        shown = len(self._card_widgets) if shown_count is None else shown_count
+        total = self._vocab.count()
+        has_filter = bool(q or starred_only or (jlpt_filter and jlpt_filter != "전체"))
+        if has_filter:
+            self._count.setText(f"{shown}개 (필터) / 총 {total}개")
+        else:
+            self._count.setText(f"총 {shown}개")
+
+        due = self._vocab.due_count()
+        self._btn_study.setText(f"복습 시작 ({due})" if due else "복습 시작")
+
     def _on_search(self, _text: str) -> None:
-        self.reload()
+        has_app = hasattr(QApplication, "instance") and QApplication.instance() is not None
+        if self._search_timer is not None and has_app:
+            self._search_timer.start()
+        else:
+            self.reload()
 
     # ---------- 동작 및 이벤트 ----------
     def _open_edit_dialog(self, row_id: int) -> None:
@@ -432,7 +546,8 @@ class ReviewWindow(QWidget):
             getattr(QDialog, "DialogCode", None), "Accepted", getattr(QDialog, "Accepted", 1)
         )
         if res == accepted or res == 1:
-            self.reload()
+            if not self._update_card_widget_in_place(row_id):
+                self.reload()
 
     def _open_study(self) -> None:
         self._session = ReviewSession(self._vocab)
@@ -441,13 +556,31 @@ class ReviewWindow(QWidget):
         self._session.raise_()
         self._session.activateWindow()
 
+    def _remove_card_widget(self, row_id: int) -> None:
+        for idx, card in enumerate(self._card_widgets):
+            if getattr(card, "row_id", None) == row_id:
+                self._card_widgets.pop(idx)
+                card.setParent(None)
+                if hasattr(card, "deleteLater"):
+                    card.deleteLater()
+                break
+
     def _toggle_star(self, row_id: int, value: bool) -> None:
         self._vocab.set_star(row_id, value)
-        self.reload()
+        if self._btn_star_filter.isChecked() and not value:
+            self._remove_card_widget(row_id)
+            self._update_counts_and_due()
+            return
+        for card in self._card_widgets:
+            if getattr(card, "row_id", None) == row_id:
+                card._starred = bool(value)
+                card.star_button.setText("★" if value else "☆")
+                break
 
     def _delete(self, row_id: int) -> None:
         self._vocab.delete(row_id)
-        self.reload()
+        self._remove_card_widget(row_id)
+        self._update_counts_and_due()
 
     def _export_csv(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "CSV로 내보내기", "vocab.csv", "CSV (*.csv)")
@@ -455,6 +588,29 @@ class ReviewWindow(QWidget):
             return
         n = self._vocab.export_csv(path)
         self._count.setText(f"총 {self._vocab.count()}개 · {n}개 내보냄 → {path}")
+
+    def _export_anki(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Anki TSV로 내보내기", "vocab_anki.tsv", "TSV (*.tsv);;Text (*.txt)"
+        )
+        if not path:
+            return
+        if hasattr(self._vocab, "export_anki_tsv"):
+            n = self._vocab.export_anki_tsv(path)
+            self._count.setText(f"총 {self._vocab.count()}개 · Anki {n}개 내보냄 → {path}")
+
+    def _sync_ankiconnect(self) -> dict[str, int] | None:
+        if not hasattr(self._vocab, "sync_ankiconnect"):
+            return None
+        try:
+            res = self._vocab.sync_ankiconnect()
+            self._count.setText(
+                f"총 {self._vocab.count()}개 · AnkiConnect 추가 {res['added']} / 갱신 {res['updated']}"
+            )
+            return res
+        except Exception as e:  # noqa: BLE001
+            self._count.setText(f"AnkiConnect 연결 실패: {e}")
+            return None
 
     def keyPressEvent(self, e) -> None:
         if e is not None and hasattr(e, "key") and e.key() == Qt.Key.Key_Escape:

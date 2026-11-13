@@ -9,6 +9,7 @@
 
 핫키 (기본값, .env 로 변경 가능):
     Alt+C  영역 캡처
+    Alt+R  직전 영역 재캡처
     Alt+V  단어장 / SRS 복습
     Alt+X  종료
 """
@@ -28,10 +29,25 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 from pynput import keyboard
 
-from capture.region_select import select_and_capture
-from config import CAPTURE_HOTKEY, ONE_SHOT_MODE, QUIT_HOTKEY, REVIEW_HOTKEY
+from capture.region_select import capture_rect, select_and_capture
+from config import (
+    CAPTURE_HOTKEY,
+    ONE_SHOT_MODE,
+    QUIT_HOTKEY,
+    RECAPTURE_HOTKEY,
+    REVIEW_HOTKEY,
+)
 from dictionary.lookup import Dictionary
-from llm.backend import build_explainer
+from llm.backend import (
+    Explainer,
+    build_explainer,
+    compute_dhash,
+    hamming_distance,
+    needs_prefetch,
+)
+
+AUTO_WATCH_INTERVAL_MS = 1200
+AUTO_WATCH_DIFF_THRESHOLD = 6
 from morph.tokenizer import tokenize
 from ocr import build_ocr
 from review.store import VocabStore
@@ -67,24 +83,252 @@ class Bridge(QObject):
     """핫키 리스너 스레드 / OCR·LLM 워커 스레드 → GUI 스레드로 안전하게 넘기는 시그널 다리."""
 
     capture = Signal()
+    recapture = Signal()
     review = Signal()
     quit = Signal()
-    result = Signal(str, object, object, str)  # (text, morphs, rect, translation)
-    capture_failed = Signal(str)               # 인식 실패/빈결과 — GUI 에서 busy 해제
-    prefetch_done = Signal(str, object)        # (sentence, dict[str, str]) 백그라운드 프리페치 완료
+    partial_result = Signal(int, str, str, object)  # (req_id, sentence, translation, rect)
+    result = Signal(int, str, object, object, str)  # (req_id, text, morphs, rect, translation)
+    capture_failed = Signal(int, str)               # (req_id, msg) — 인식 실패/빈결과
+    prefetch_done = Signal(int, str, object)        # (req_id, sentence, dict[str, str])
 
 
-def _analyze_capture(image, ocr, explainer, one_shot: bool):
+class CaptureCoordinator:
+    """캡처·재캡처·취소 및 요청 세대(req_id) 기반 상태 관리."""
+
+    def __init__(
+        self,
+        overlay: Overlay,
+        ocr,
+        explainer,
+        bridge: Bridge,
+        select_fn=select_and_capture,
+        capture_rect_fn=capture_rect,
+        one_shot: bool = ONE_SHOT_MODE,
+    ):
+        self.overlay = overlay
+        self.ocr = ocr
+        self.explainer = explainer
+        self.bridge = bridge
+        self._select_fn = select_fn
+        self._capture_rect_fn = capture_rect_fn
+        self._one_shot = one_shot
+        self.busy = False
+        self.req_id = 0
+        self.auto_watch_enabled = False
+        self._last_watch_dhash: int | None = None
+
+        self.bridge.partial_result.connect(self.on_partial_result)
+        self.bridge.result.connect(self.on_result)
+        self.bridge.capture_failed.connect(self.on_capture_failed)
+        self.bridge.prefetch_done.connect(self.on_prefetch_done)
+        if hasattr(self.overlay, "cancelled"):
+            self.overlay.cancelled.connect(self.on_cancelled)
+        if hasattr(self.overlay, "recapture_requested"):
+            self.overlay.recapture_requested.connect(self.do_recapture)
+        if hasattr(self.overlay, "auto_watch_toggled"):
+            self.overlay.auto_watch_toggled.connect(self.set_auto_watch)
+
+    def _hide_overlay_for_capture(self) -> None:
+        if self.overlay.isVisible():
+            self.overlay.hide()
+            QApplication.processEvents()
+
+    def do_capture(self) -> None:
+        if self.busy:
+            return
+        self.busy = True
+        self._hide_overlay_for_capture()
+        try:
+            res = self._select_fn()
+        except Exception as e:  # noqa: BLE001
+            print(f"캡처 실패: {e}", file=sys.stderr)
+            traceback.print_exc()
+            self.busy = False
+            return
+        if res is None:  # 사용자가 ESC/우클릭 취소
+            self.busy = False
+            return
+        image, rect = res
+        self._start_analysis(image, rect)
+
+    def do_recapture(self, rect=None) -> None:
+        if self.busy:
+            return
+        target = rect if rect is not None else getattr(self.overlay, "_last_anchor_rect", None)
+        if target is None:
+            self.do_capture()
+            return
+        self.busy = True
+        self._hide_overlay_for_capture()
+        try:
+            res = self._capture_rect_fn(target)
+        except Exception as e:  # noqa: BLE001
+            print(f"재캡처 실패: {e}", file=sys.stderr)
+            traceback.print_exc()
+            self.busy = False
+            return
+        if res is None:
+            self.busy = False
+            return
+        image, captured_rect = res
+        self._start_analysis(image, captured_rect)
+
+    def set_auto_watch(self, enabled: bool) -> None:
+        self.auto_watch_enabled = bool(enabled)
+        if not self.auto_watch_enabled:
+            self._last_watch_dhash = None
+
+    def poll_watch_region(self) -> bool:
+        """고정 대사창 영역을 주기 폴링해 화면 변화(dHash 차이)가 있을 때만 자동 재번역."""
+        if not self.auto_watch_enabled or self.busy:
+            return False
+        target = getattr(self.overlay, "_last_anchor_rect", None)
+        if target is None:
+            return False
+        try:
+            res = self._capture_rect_fn(target)
+        except Exception:  # noqa: BLE001
+            return False
+        if res is None:
+            return False
+        image, rect = res
+        cur_dhash = compute_dhash(image)
+        if (
+            self._last_watch_dhash is not None
+            and hamming_distance(cur_dhash, self._last_watch_dhash) < AUTO_WATCH_DIFF_THRESHOLD
+        ):
+            return False
+        self._last_watch_dhash = cur_dhash
+        self.busy = True
+        self._start_analysis(image, rect)
+        return True
+
+    def _start_analysis(self, image, rect) -> None:
+        self.req_id += 1
+        current_id = self.req_id
+        self.overlay.show_loading(rect)
+        QApplication.processEvents()
+        threading.Thread(
+            target=self._ocr_worker,
+            args=(current_id, image, rect),
+            daemon=True,
+        ).start()
+
+    def _ocr_worker(self, req_id: int, image, rect) -> None:
+        def _on_partial(sent: str, trans: str) -> None:
+            if req_id == self.req_id and (sent or trans):
+                self.bridge.partial_result.emit(req_id, sent, trans, rect)
+
+        try:
+            text, morphs, translation = _analyze_capture(
+                image, self.ocr, self.explainer, self._one_shot, on_partial=_on_partial
+            )
+            if req_id != self.req_id:
+                return
+            if not text.strip():
+                self.bridge.capture_failed.emit(req_id, "")
+                return
+            self.bridge.result.emit(req_id, text, morphs, rect, translation)
+            if (
+                self.explainer is not None
+                and hasattr(self.explainer, "prefetch_explanations")
+                and needs_prefetch(morphs)
+            ):
+                def _prefetch_task(rid: int, sent: str, m_list: list):
+                    try:
+                        if rid != self.req_id:
+                            return
+                        res = self.explainer.prefetch_explanations(sent, m_list)
+                        if res and rid == self.req_id:
+                            self.bridge.prefetch_done.emit(rid, sent, res)
+                    except Exception as ex:  # noqa: BLE001
+                        print(f"프리페치 실패: {ex}", file=sys.stderr)
+
+                threading.Thread(
+                    target=_prefetch_task,
+                    args=(req_id, text, morphs),
+                    daemon=True,
+                ).start()
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            self.bridge.capture_failed.emit(req_id, str(e))
+
+    def on_cancelled(self) -> None:
+        """로딩 중 사용자가 Esc로 취소한 즉시 busy 잠금을 풀고 진행 중 요청 무효화."""
+        self.req_id += 1
+        self.busy = False
+
+    def on_partial_result(self, req_id: int, sentence: str, translation: str, rect) -> None:
+        if req_id != self.req_id:
+            return
+        if hasattr(self.overlay, "show_partial_translation"):
+            self.overlay.show_partial_translation(sentence, translation, rect)
+
+    def on_result(self, req_id: int, text: str, morphs, rect, translation: str) -> None:
+        if req_id != self.req_id:
+            return
+        try:
+            self.overlay.show_result(text, morphs, rect, translation=translation)
+        finally:
+            self.busy = False
+
+    def on_capture_failed(self, req_id: int, msg: str) -> None:
+        if req_id != self.req_id:
+            return
+        if msg:
+            print(f"캡처/인식 실패: {msg}", file=sys.stderr)
+        self.overlay.hide()
+        self.busy = False
+
+    def on_prefetch_done(self, req_id: int, sentence: str, explanations) -> None:
+        if req_id != self.req_id:
+            return
+        self.overlay.update_prefetched_explanations(sentence, explanations)
+
+
+def _setup_tray(app: QApplication, overlay: Overlay, bridge: Bridge, open_review_fn):
+    """시스템 트레이 아이콘 및 컨텍스트 메뉴 구성 (미지원 환경에선 조용히 생략)."""
+    try:
+        from PySide6.QtWidgets import QMenu, QStyle, QSystemTrayIcon
+
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return None
+        icon = app.style().standardIcon(QStyle.StandardPixmap.SP_DesktopIcon)
+        tray = QSystemTrayIcon(icon, app)
+        tray.setToolTip("Screen Translater (일본어 번역·단어장)")
+        menu = QMenu()
+        act_capture = menu.addAction(f"영역 캡처 ({CAPTURE_HOTKEY})")
+        act_capture.triggered.connect(bridge.capture.emit)
+        act_recapture = menu.addAction(f"직전 영역 재캡처 ({RECAPTURE_HOTKEY})")
+        act_recapture.triggered.connect(bridge.recapture.emit)
+        act_last = menu.addAction("최근 번역 다시 보기")
+        act_last.triggered.connect(overlay.show_last_result)
+        act_review = menu.addAction(f"단어장 / 복습 ({REVIEW_HOTKEY})")
+        act_review.triggered.connect(open_review_fn)
+        menu.addSeparator()
+        act_quit = menu.addAction(f"종료 ({QUIT_HOTKEY})")
+        act_quit.triggered.connect(bridge.quit.emit)
+        tray.setContextMenu(menu)
+        tray.show()
+        return tray
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None):
     """워커 스레드용 분석 파이프라인: (text, morphs, translation) 반환.
 
-    1순위: one_shot=True 이고 explainer 가 있으면 analyze_image(image) 1회 호출로
-          원문 + 번역 + 단어 리스트를 한 번에 가져온다.
+    1순위: one_shot=True 이고 explainer 가 있으면 analyze_image_stream(또는 analyze_image)
+          1회 호출로 원문 + 번역 + 단어 리스트를 한 번에 가져온다.
     2순위: 비전 원샷이 실패하거나 텍스트 전용 백엔드면 ocr.ocr(image) 로 원문을 읽은 뒤,
           one_shot 텍스트 분석(analyze_text) 또는 로컬 fugashi tokenize(text) 로 폴백한다.
     """
     if one_shot and explainer is not None:
         try:
-            scene = explainer.analyze_image(image)
+            if on_partial is not None and isinstance(explainer, Explainer):
+                scene = explainer.analyze_image_stream(image, on_partial=on_partial)
+            else:
+                scene = explainer.analyze_image(image)
             if scene and scene.sentence.strip():
                 morphs = scene.morphs if scene.morphs else tokenize(scene.sentence)
                 return scene.sentence, morphs, scene.translation
@@ -138,80 +382,18 @@ def main() -> int:
         f"LLM:{'O' if explainer else 'X(.env API_KEY 설정)'}  "
         f"모드:{mode_str}  단어장:{vocab.count()}개"
     )
-    print(f"  캡처: {CAPTURE_HOTKEY}\n  단어장: {REVIEW_HOTKEY}\n  종료: {QUIT_HOTKEY}")
+    print(
+        f"  캡처: {CAPTURE_HOTKEY}\n  재캡처: {RECAPTURE_HOTKEY}\n"
+        f"  단어장: {REVIEW_HOTKEY}\n  종료: {QUIT_HOTKEY}"
+    )
 
     overlay = Overlay(dictionary, explainer, vocab)
     review_window = {"w": None}
     bridge = Bridge()
-    state = {"busy": False}
-
-    def do_capture() -> None:
-        if state["busy"]:
-            return
-        state["busy"] = True
-        # 캡처 시 기존 오버레이가 화면을 가리지 않도록 잠시 숨김
-        was_visible = overlay.isVisible()
-        if was_visible:
-            overlay.hide()
-            QApplication.processEvents()
-        try:
-            res = select_and_capture()
-        except Exception as e:  # noqa: BLE001
-            print(f"캡처 실패: {e}", file=sys.stderr)
-            traceback.print_exc()
-            state["busy"] = False
-            return
-        if res is None:  # 사용자가 ESC/우클릭 취소
-            state["busy"] = False
-            return
-        image, rect = res
-        # 0.1초 즉각 로딩 오버레이 팝업
-        overlay.show_loading(rect)
-        QApplication.processEvents()
-        threading.Thread(target=_ocr_worker, args=(image, rect), daemon=True).start()
-
-    def _ocr_worker(image, rect) -> None:
-        try:
-            text, morphs, translation = _analyze_capture(
-                image, ocr, explainer, ONE_SHOT_MODE
-            )
-            if not text.strip():
-                bridge.capture_failed.emit("")
-                return
-            bridge.result.emit(text, morphs, rect, translation)
-            # 번역문 및 단어 칩 표시 후 백그라운드에서 문맥 설명 프리페치 가동
-            if explainer is not None and hasattr(explainer, "prefetch_explanations") and morphs:
-                def _prefetch_task(sent: str, m_list: list):
-                    try:
-                        res = explainer.prefetch_explanations(sent, m_list)
-                        if res:
-                            bridge.prefetch_done.emit(sent, res)
-                    except Exception as ex:  # noqa: BLE001
-                        print(f"프리페치 실패: {ex}", file=sys.stderr)
-
-                threading.Thread(
-                    target=_prefetch_task,
-                    args=(text, morphs),
-                    daemon=True,
-                ).start()
-        except Exception as e:  # noqa: BLE001
-            traceback.print_exc()
-            bridge.capture_failed.emit(str(e))
-
-    def on_result(text, morphs, rect, translation) -> None:  # GUI 스레드
-        try:
-            overlay.show_result(text, morphs, rect, translation=translation)
-        finally:
-            state["busy"] = False
-
-    def on_capture_failed(msg) -> None:  # GUI 스레드
-        if msg:
-            print(f"캡처/인식 실패: {msg}", file=sys.stderr)
-        overlay.hide()
-        state["busy"] = False
+    coordinator = CaptureCoordinator(overlay, ocr, explainer, bridge, one_shot=ONE_SHOT_MODE)
 
     def open_review() -> None:
-        if state["busy"]:
+        if coordinator.busy:
             return
         if review_window["w"] is None:
             review_window["w"] = ReviewWindow(vocab, explainer=explainer)
@@ -221,15 +403,28 @@ def main() -> int:
         w.raise_()
         w.activateWindow()
 
-    bridge.capture.connect(do_capture)
+    bridge.capture.connect(coordinator.do_capture)
+    bridge.recapture.connect(coordinator.do_recapture)
     bridge.review.connect(open_review)
     bridge.quit.connect(app.quit)
-    bridge.result.connect(on_result)
-    bridge.capture_failed.connect(on_capture_failed)
-    bridge.prefetch_done.connect(overlay.update_prefetched_explanations)
+
+    _tray = _setup_tray(app, overlay, bridge, open_review)
+
+    _watch_timer = None
+    try:
+        from PySide6.QtCore import QTimer
+
+        if callable(QTimer):
+            _watch_timer = QTimer(app)
+            _watch_timer.setInterval(AUTO_WATCH_INTERVAL_MS)
+            _watch_timer.timeout.connect(coordinator.poll_watch_region)
+            _watch_timer.start()
+    except Exception:  # noqa: BLE001
+        _watch_timer = None
 
     listener = keyboard.GlobalHotKeys({
         CAPTURE_HOTKEY: bridge.capture.emit,
+        RECAPTURE_HOTKEY: bridge.recapture.emit,
         REVIEW_HOTKEY: bridge.review.emit,
         QUIT_HOTKEY: bridge.quit.emit,
     })

@@ -34,6 +34,7 @@ class Morpheme:
     reading: str          # 읽기 (히라가나, 예: たべました)
     pos: str              # 품사 대분류 (예: 動詞)
     meaning: str = ""     # 한국어 문맥 설명 또는 사전 뜻 (원샷 LLM / 사전 연동용)
+    jlpt: str = ""        # JLPT 등급 (N1~N5 또는 기타, 원샷 LLM 연동용)
     is_punct: bool = False
 
 
@@ -218,18 +219,18 @@ def has_kanji(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf" for ch in text)
 
 
-def format_ruby_text(sentence: str, morphs: list[Morpheme]) -> str:
-    """본문 문장에서 한자가 포함된 단어에 <ruby>표면형<rt>읽기</rt></ruby> 태그를 적용해 반환.
-
-    한자가 없거나 읽기가 표면형과 동일한 단어, 또는 단순 기호/조사는 원형 그대로 유지.
-    """
+def _render_sentence_with_readings(
+    sentence: str,
+    morphs: list[Morpheme],
+    format_kanji_token,
+) -> str:
     if not sentence:
         return ""
     if not morphs:
         return html.escape(sentence)
 
     curr_pos = 0
-    pieces = []
+    pieces: list[str] = []
 
     for m in morphs:
         surf = getattr(m, "surface", "")
@@ -243,7 +244,7 @@ def format_ruby_text(sentence: str, morphs: list[Morpheme]) -> str:
             valid_reading = reading and reading != "*" and reading != surf
             esc_surf = html.escape(surf)
             if has_kanji(surf) and valid_reading:
-                pieces.append(f"<ruby>{esc_surf}<rt>{html.escape(reading)}</rt></ruby>")
+                pieces.append(format_kanji_token(esc_surf, html.escape(reading)))
             else:
                 pieces.append(esc_surf)
             curr_pos = idx + len(surf)
@@ -252,3 +253,49 @@ def format_ruby_text(sentence: str, morphs: list[Morpheme]) -> str:
         pieces.append(html.escape(sentence[curr_pos:]))
 
     return "".join(pieces) if pieces else html.escape(sentence)
+
+
+def format_ruby_text(sentence: str, morphs: list[Morpheme]) -> str:
+    """본문 문장에서 한자가 포함된 단어에 <ruby>표면형<rt>읽기</rt></ruby> 태그를 적용해 반환.
+
+    한자가 없거나 읽기가 표면형과 동일한 단어, 또는 단순 기호/조사는 원형 그대로 유지.
+    """
+    return _render_sentence_with_readings(
+        sentence,
+        morphs,
+        lambda surf, rd: f"<ruby>{surf}<rt>{rd}</rt></ruby>",
+    )
+
+
+def format_inline_furigana(sentence: str, morphs: list[Morpheme]) -> str:
+    """Qt QLabel RichText 호환 인라인 후리가나 HTML 생성 (한자 단어 뒤에 (읽기) 표시)."""
+    rendered = _render_sentence_with_readings(
+        sentence,
+        morphs,
+        lambda surf, rd: f"{surf}<span style='color:#8fb6ff;font-size:15px;'>({rd})</span>",
+    )
+    return rendered.replace("\n", "<br>")
+
+
+def merge_morphemes(morphs: list[Morpheme]) -> Morpheme:
+    """인접 형태소/단어 칩 목록을 하나의 구절(連語) Morpheme으로 병합."""
+    valid = [m for m in morphs if getattr(m, "surface", "")]
+    if not valid:
+        return Morpheme(surface="", lemma="", reading="", pos="")
+    if len(valid) == 1:
+        return valid[0]
+
+    surface = "".join(m.surface for m in valid)
+    readings: list[str] = []
+    for m in valid:
+        rd = (getattr(m, "reading", "") or "").strip()
+        readings.append(rd if rd and rd != "*" else m.surface)
+    reading = "".join(readings)
+    last_lemma = (getattr(valid[-1], "lemma", "") or "").strip() or valid[-1].surface
+    lemma = "".join(m.surface for m in valid[:-1]) + last_lemma
+    return Morpheme(
+        surface=surface,
+        lemma=lemma,
+        reading=reading,
+        pos="連語",
+    )

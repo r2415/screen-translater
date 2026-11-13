@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from morph.tokenizer import format_inline_furigana, merge_morphemes
 from review.store import Saved
 
 _PUNCT_POS = {"補助記号", "記号", "空白"}
@@ -138,7 +139,9 @@ class _FlowLayout(QLayout):
 
 
 class _ClickableChip(QFrame):
-    clicked = Signal(object)  # Morpheme 전달
+    clicked = Signal(object)        # Morpheme 전달
+    shift_clicked = Signal(object)  # Shift+클릭 (인접 구절 병합)
+    drag_entered = Signal(object)   # 드래그 중 진입 (구절 범위 선택)
 
     def __init__(self, morph):
         super().__init__()
@@ -146,15 +149,34 @@ class _ClickableChip(QFrame):
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self._m)
+            shift_mod = getattr(getattr(Qt, "KeyboardModifier", None), "ShiftModifier", None)
+            mods = e.modifiers() if hasattr(e, "modifiers") else 0
+            if shift_mod is not None and bool(mods & shift_mod):
+                self.shift_clicked.emit(self._m)
+            else:
+                self.clicked.emit(self._m)
             e.accept()
+
+    def enterEvent(self, e):
+        self.drag_entered.emit(self._m)
+        handler = getattr(super(), "enterEvent", None)
+        if callable(handler) and e is not None:
+            handler(e)
 
 
 class _LlmSignal(QObject):
     done = Signal(str, str, bool)  # (cache_key, text, ok)
 
 
+class _RefineDoneSignal(QObject):
+    done = Signal(str, str, str)  # (lemma, jlpt, formatted_explanation)
+
+
 class Overlay(QWidget):
+    cancelled = Signal()
+    recapture_requested = Signal(object)  # QRect 전달
+    auto_watch_toggled = Signal(bool)     # 고정 영역 자동 감시 온/오프
+
     def __init__(self, dictionary=None, explainer=None, vocab=None):
         super().__init__()
         self._dict = dictionary
@@ -168,13 +190,23 @@ class Overlay(QWidget):
         self._current_saved: Saved | None = None    # 현재 패널에 표시된 단어(추가 후보)
         self._pending: dict[str, Saved] = {}        # 설명 대기 중인 추가 요청 (key -> Saved)
         self._chips: list[_ClickableChip] = []      # 키보드 1~9 / 좌우 이동용 칩 목록
+        self._current_morphs: list = []             # 현재 문장의 전체 형태소 리스트
+        self._show_furigana: bool = False           # 상단 원문 인라인 후리가나 토글
+        self._auto_watch: bool = False              # 고정 대사창 자동 감시 모드
+        self._drag_selecting: bool = False
+        self._drag_anchor_idx: int = -1
         self._selected_idx: int = -1
         self._drag_off = None                       # 창 드래그 이동용 오프셋
+        self._history: list[dict] = []              # 최근 캡처 히스토리 (최대 10개)
+        self._history_idx: int = -1
+        self._max_history: int = 10
 
         self._llm_sig = _LlmSignal()
         self._llm_sig.done.connect(self._on_llm_done)
         self._trans_sig = _LlmSignal()
         self._trans_sig.done.connect(self._on_trans_done)
+        self._refine_sig = _RefineDoneSignal()
+        self._refine_sig.done.connect(self._on_auto_refine_done)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -213,13 +245,64 @@ class Overlay(QWidget):
 
         trow = QHBoxLayout()
         trow.setContentsMargins(0, 0, 0, 0)
+        trow.setSpacing(6)
         self._trans_btn = QPushButton("문장 전체 번역 (T)")
         self._trans_btn.setObjectName("transBtn")
         self._trans_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._trans_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._trans_btn.clicked.connect(self._on_translate_clicked)
+
+        self._recapture_btn = QPushButton("🔄 재캡처 (R)")
+        self._recapture_btn.setObjectName("transBtn")
+        self._recapture_btn.setToolTip("직전 영역 다시 캡처 (Alt+R / R)")
+        self._recapture_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._recapture_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._recapture_btn.clicked.connect(self._on_recapture_clicked)
+        self._recapture_btn.hide()
+
+        self._prev_btn = QPushButton("◀")
+        self._prev_btn.setObjectName("transBtn")
+        self._prev_btn.setToolTip("이전 캡처 ([)")
+        self._prev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._prev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._prev_btn.clicked.connect(self.show_prev_history)
+        self._prev_btn.hide()
+
+        self._next_btn = QPushButton("▶")
+        self._next_btn.setObjectName("transBtn")
+        self._next_btn.setToolTip("다음 캡처 (])")
+        self._next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._next_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._next_btn.clicked.connect(self.show_next_history)
+        self._next_btn.hide()
+
+        self._furi_btn = QPushButton("후리가나 (F)")
+        self._furi_btn.setObjectName("transBtn")
+        self._furi_btn.setCheckable(True)
+        self._furi_btn.setChecked(False)
+        self._furi_btn.setToolTip("상단 일본어 원문 읽기(후리가나) 표시 전환 (F)")
+        self._furi_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._furi_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._furi_btn.clicked.connect(lambda _checked=False: self.toggle_furigana())
+        self._furi_btn.hide()
+
+        self._watch_btn = QPushButton("👁 자동 감시 (W)")
+        self._watch_btn.setObjectName("transBtn")
+        self._watch_btn.setCheckable(True)
+        self._watch_btn.setChecked(False)
+        self._watch_btn.setToolTip("직전 대사창 변화 감지 시 자동 번역 (W)")
+        self._watch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._watch_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._watch_btn.clicked.connect(lambda _checked=False: self.toggle_auto_watch())
+        self._watch_btn.hide()
+
         trow.addWidget(self._trans_btn)
+        trow.addWidget(self._furi_btn)
+        trow.addWidget(self._watch_btn)
         trow.addStretch()
+        trow.addWidget(self._prev_btn)
+        trow.addWidget(self._next_btn)
+        trow.addWidget(self._recapture_btn)
         v.addLayout(trow)
 
         # 3) 중단 단어 칩 영역 (자동 줄바꿈 FlowLayout)
@@ -275,6 +358,7 @@ class Overlay(QWidget):
         self._is_loading: bool = False
         self._cancelled: bool = False
         self._inflight_keys: set[str] = set()
+        self._refining_lemmas: set[str] = set()
         self.setStyleSheet(_STYLE)
 
     # ---------- 로딩 및 결과 표시 ----------
@@ -287,6 +371,10 @@ class Overlay(QWidget):
         self._trans_label.clear()
         self._trans_label.hide()
         self._trans_btn.hide()
+        self._furi_btn.hide()
+        self._recapture_btn.hide()
+        self._prev_btn.hide()
+        self._next_btn.hide()
         self._panel.hide()
         self._chip_host.hide()
         self._place(rect)
@@ -294,21 +382,65 @@ class Overlay(QWidget):
         self.raise_()
         self.activateWindow()
 
-    def show_result(self, text: str, morphs: list, rect: QRect, translation: str = ""):
-        if self._cancelled:
+    def show_partial_translation(self, sentence: str, translation: str, rect: QRect) -> None:
+        """스트리밍 응답 중 원문과 한국어 번역문이 생성되는 즉시 선행 표시."""
+        if self._cancelled or not self._is_loading:
+            return
+        if sentence:
+            self._text.setText(html.escape(sentence).replace("\n", "<br>"))
+        if translation:
+            self._trans_label.setText(translation)
+            self._trans_label.show()
+        self._relayout()
+
+    def show_result(
+        self,
+        text: str,
+        morphs: list,
+        rect: QRect,
+        translation: str = "",
+        _from_history: bool = False,
+    ):
+        if self._cancelled and not _from_history:
             self._is_loading = False
             self._cancelled = False
             return
         self._is_loading = False
+        self._cancelled = False
         self._sentence = text
+        self._current_morphs = list(morphs)
         self._last_anchor_rect = rect
-        # Qt QLabel은 HTML5 <ruby>/<rt>를 지원하지 않아 본문이 뭉개지므로 깨끗한 원문 표시(후리가나는 하단 칩에 표시)
-        self._text.setText(html.escape(text).replace("\n", "<br>"))
+
+        if not _from_history and text.strip():
+            entry = {
+                "text": text,
+                "morphs": list(morphs),
+                "rect": rect,
+                "translation": translation,
+            }
+            if self._history and self._history[-1]["text"] == text:
+                self._history[-1] = entry
+            else:
+                self._history.append(entry)
+                if len(self._history) > self._max_history:
+                    self._history = self._history[-self._max_history :]
+            self._history_idx = len(self._history) - 1
+
+        self._render_sentence_text()
         self._panel.hide()
         self._current_saved = None
         self._active_key = ""
         self._selected_idx = -1
         self._chip_host.show()
+        self._furi_btn.show()
+
+        if rect is not None:
+            self._recapture_btn.show()
+            self._watch_btn.show()
+        else:
+            self._recapture_btn.hide()
+            self._watch_btn.hide()
+        self._update_history_buttons()
 
         # 번역 표시 처리: 원샷 결과나 캐시에 번역이 있으면 즉시 표시하고 버튼은 숨김
         cached_tr = (translation or "").strip() or self._trans_cache.get(text, "")
@@ -396,7 +528,26 @@ class Overlay(QWidget):
             tip_parts.append(m.meaning)
         chip.setToolTip(" · ".join(tip_parts))
         chip.clicked.connect(self._on_chip_clicked)
+        chip.shift_clicked.connect(self._on_chip_shift_clicked)
+        chip.drag_entered.connect(self._on_chip_drag_entered)
         return chip
+
+    def _render_sentence_text(self) -> None:
+        if not self._sentence:
+            self._text.setText("")
+            return
+        if self._show_furigana and self._current_morphs:
+            self._text.setText(format_inline_furigana(self._sentence, self._current_morphs))
+        else:
+            self._text.setText(html.escape(self._sentence).replace("\n", "<br>"))
+
+    def toggle_furigana(self) -> bool:
+        """상단 일본어 원문 인라인 후리가나 표시 토글."""
+        self._show_furigana = not self._show_furigana
+        self._furi_btn.setChecked(self._show_furigana)
+        self._render_sentence_text()
+        self._relayout()
+        return self._show_furigana
 
     def _highlight_selected_chip(self, target_morph) -> None:
         for idx, chip in enumerate(self._chips):
@@ -407,9 +558,70 @@ class Overlay(QWidget):
             chip.style().unpolish(chip)
             chip.style().polish(chip)
 
+    def _highlight_chip_range(self, lo: int, hi: int) -> None:
+        for idx, chip in enumerate(self._chips):
+            selected = lo <= idx <= hi
+            chip.setProperty("selected", "true" if selected else "false")
+            chip.style().unpolish(chip)
+            chip.style().polish(chip)
+
+    def _on_chip_shift_clicked(self, m) -> None:
+        target_idx = next((i for i, c in enumerate(self._chips) if c._m is m), -1)
+        if target_idx < 0:
+            return
+        if self._selected_idx < 0 or self._selected_idx == target_idx:
+            self._on_chip_clicked(m)
+            return
+        self.select_chip_range(self._selected_idx, target_idx)
+
+    def select_chip_range(self, start_idx: int, end_idx: int) -> None:
+        """연속된 칩 범위(start_idx..end_idx)를 하나의 구절로 병합하여 설명/저장 패널 표시."""
+        if not self._chips:
+            return
+        lo = max(0, min(start_idx, end_idx))
+        hi = min(len(self._chips) - 1, max(start_idx, end_idx))
+        if lo == hi:
+            self._on_chip_clicked(self._chips[lo]._m)
+            return
+        self._highlight_chip_range(lo, hi)
+        phrase_morph = merge_morphemes([self._chips[i]._m for i in range(lo, hi + 1)])
+        self._open_detail_for_morph(phrase_morph)
+
+    def begin_chip_drag(self, start_idx: int) -> None:
+        if 0 <= start_idx < len(self._chips):
+            self._drag_selecting = True
+            self._drag_anchor_idx = start_idx
+
+    def drag_chip_to(self, end_idx: int) -> None:
+        if not self._drag_selecting or self._drag_anchor_idx < 0:
+            return
+        if 0 <= end_idx < len(self._chips):
+            self.select_chip_range(self._drag_anchor_idx, end_idx)
+
+    def end_chip_drag(self) -> None:
+        self._drag_selecting = False
+        self._drag_anchor_idx = -1
+
+    def _on_chip_drag_entered(self, m) -> None:
+        if not self._drag_selecting:
+            return
+        target_idx = next((i for i, c in enumerate(self._chips) if c._m is m), -1)
+        if target_idx >= 0:
+            self.drag_chip_to(target_idx)
+
+    def toggle_auto_watch(self, enabled: bool | None = None) -> bool:
+        """고정 대사창 자동 감시 모드(W) 온/오프."""
+        self._auto_watch = (not self._auto_watch) if enabled is None else bool(enabled)
+        self._watch_btn.setChecked(self._auto_watch)
+        self.auto_watch_toggled.emit(self._auto_watch)
+        return self._auto_watch
+
     # ---------- 칩 클릭 → 상세 + 저장 + LLM ----------
     def _on_chip_clicked(self, m):
         self._highlight_selected_chip(m)
+        self._open_detail_for_morph(m)
+
+    def _open_detail_for_morph(self, m):
 
         # HTML 특수문자(<, >, &) 이스케이프로 렌더링 깨짐 방지
         esc_surf = html.escape(m.surface or "")
@@ -450,6 +662,7 @@ class Overlay(QWidget):
             gloss=dict_gloss,
             explanation=cached_meaning,
             context=self._sentence,
+            jlpt=getattr(m, "jlpt", "") or "",
         )
         has_vocab = self._vocab is not None
         already_saved = False
@@ -650,8 +863,128 @@ class Overlay(QWidget):
                 self._add_btn.setText("✓ 추가됨")
                 self._add_btn.setEnabled(False)
                 self._add_status.setText(f"단어장 {self._vocab.count()}개")
+            self._maybe_auto_refine_saved(saved)
         except Exception as e:  # noqa: BLE001
             self._add_status.setText(f"저장 실패: {e}")
+
+    def _maybe_auto_refine_saved(self, saved: Saved) -> None:
+        """저장 직후 단어가 미정제 상태이면 백그라운드로 즉시 JLPT·구조화 해설 정제."""
+        if self._explainer is None or not hasattr(self._explainer, "refine_words_batch"):
+            return
+        lemma = (getattr(saved, "lemma", "") or "").strip()
+        if not lemma or lemma in self._refining_lemmas:
+            return
+        exp = getattr(saved, "explanation", "") or ""
+        jlpt = (getattr(saved, "jlpt", "") or "").strip()
+        is_structured = any(tag in exp for tag in ("[핵심]", "[문맥]", "[한자]"))
+        if is_structured and jlpt:
+            return
+        self._refining_lemmas.add(lemma)
+        context = getattr(saved, "context", "") or ""
+        threading.Thread(
+            target=self._auto_refine_worker,
+            args=(lemma, context),
+            daemon=True,
+        ).start()
+
+    def _auto_refine_worker(self, lemma: str, context: str) -> None:
+        try:
+            res_dict = self._explainer.refine_words_batch([(lemma, context)])
+            if not isinstance(res_dict, dict):
+                return
+            entry = res_dict.get(lemma)
+            if entry is None:
+                return
+            formatted = getattr(entry, "formatted_explanation", "")
+            if not isinstance(formatted, str) or not formatted.strip():
+                return
+            jlpt = str(getattr(entry, "jlpt", "") or "").strip().upper() or "기타"
+            if self._vocab is not None and hasattr(self._vocab, "update_refined_by_lemma"):
+                self._vocab.update_refined_by_lemma(lemma, jlpt, formatted)
+            self._refine_sig.done.emit(lemma, jlpt, formatted.strip())
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self._refining_lemmas.discard(lemma)
+
+    def _on_auto_refine_done(self, lemma: str, jlpt: str, formatted: str) -> None:
+        if self._sentence:
+            self._llm_cache[f"{lemma}|{self._sentence}"] = formatted
+        if (
+            self._current_saved is not None
+            and self._current_saved.lemma == lemma
+        ):
+            self._current_saved.explanation = formatted
+            self._current_saved.jlpt = jlpt
+            if self._panel.isVisible():
+                dict_gloss = self._current_saved.gloss or ""
+                if dict_gloss and dict_gloss not in formatted:
+                    self._d_llm.setText(f"{formatted}\n[사전] {dict_gloss}")
+                else:
+                    self._d_llm.setText(formatted)
+                self._relayout()
+
+    # ---------- 히스토리 탐색 및 직전 영역 재캡처 ----------
+    def _update_history_buttons(self) -> None:
+        if len(self._history) <= 1:
+            self._prev_btn.hide()
+            self._next_btn.hide()
+            return
+        self._prev_btn.show()
+        self._next_btn.show()
+        self._prev_btn.setEnabled(self._history_idx > 0)
+        self._next_btn.setEnabled(self._history_idx < len(self._history) - 1)
+
+    def has_history(self) -> bool:
+        return bool(self._history)
+
+    def show_last_result(self) -> bool:
+        """히스토리의 가장 최근 캡처 결과를 다시 표시."""
+        if not self._history:
+            return False
+        self._history_idx = len(self._history) - 1
+        entry = self._history[self._history_idx]
+        self.show_result(
+            entry["text"],
+            entry["morphs"],
+            entry["rect"],
+            translation=entry.get("translation", ""),
+            _from_history=True,
+        )
+        return True
+
+    def show_prev_history(self) -> bool:
+        if self._history_idx <= 0 or not self._history:
+            return False
+        self._history_idx -= 1
+        entry = self._history[self._history_idx]
+        self.show_result(
+            entry["text"],
+            entry["morphs"],
+            entry["rect"],
+            translation=entry.get("translation", ""),
+            _from_history=True,
+        )
+        return True
+
+    def show_next_history(self) -> bool:
+        if not self._history or self._history_idx >= len(self._history) - 1:
+            return False
+        self._history_idx += 1
+        entry = self._history[self._history_idx]
+        self.show_result(
+            entry["text"],
+            entry["morphs"],
+            entry["rect"],
+            translation=entry.get("translation", ""),
+            _from_history=True,
+        )
+        return True
+
+    def _on_recapture_clicked(self) -> None:
+        if self._is_loading or self._last_anchor_rect is None:
+            return
+        self.recapture_requested.emit(self._last_anchor_rect)
 
     # ---------- 배치 및 화면 경계 보정 ----------
     def _relayout(self):
@@ -712,10 +1045,13 @@ class Overlay(QWidget):
     def keyPressEvent(self, e):
         k = e.key()
         if k == Qt.Key.Key_Escape:
+            was_loading = self._is_loading
             if self._is_loading:
                 self._cancelled = True
                 self._is_loading = False
             self.hide()
+            if was_loading:
+                self.cancelled.emit()
             return
         if self._is_loading:
             return
@@ -743,4 +1079,23 @@ class Overlay(QWidget):
         if k == Qt.Key.Key_T:
             if self._trans_btn.isVisible() and self._trans_btn.isEnabled():
                 self._on_translate_clicked()
+            return
+        # F 키로 상단 원문 후리가나 토글
+        if k == getattr(Qt.Key, "Key_F", 70):
+            self.toggle_furigana()
+            return
+        # R 키로 직전 영역 재캡처
+        if k == getattr(Qt.Key, "Key_R", 82):
+            self._on_recapture_clicked()
+            return
+        # W 키로 자동 감시 토글
+        if k == getattr(Qt.Key, "Key_W", 87):
+            self.toggle_auto_watch()
+            return
+        # [ / ] 키로 최근 캡처 히스토리 이전/다음 탐색
+        if k == getattr(Qt.Key, "Key_BracketLeft", 91):
+            self.show_prev_history()
+            return
+        if k == getattr(Qt.Key, "Key_BracketRight", 93):
+            self.show_next_history()
             return

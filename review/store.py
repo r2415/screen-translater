@@ -11,8 +11,11 @@
 from __future__ import annotations
 
 import csv
+import html
+import json
 import sqlite3
 import threading
+import urllib.request
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -82,6 +85,42 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+_MAX_CONTEXTS = 3
+LEECH_LAPSE_THRESHOLD = 4
+
+
+def _ankiconnect_invoke(
+    url: str, action: str, params: dict | None = None, timeout_sec: float = 5.0
+):
+    payload = {"action": action, "version": 6, "params": params or {}}
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if data.get("error"):
+        raise RuntimeError(f"AnkiConnect {action} 실패: {data['error']}")
+    return data.get("result")
+
+
+def _merge_contexts(existing: str, incoming: str, limit: int = _MAX_CONTEXTS) -> str:
+    """기존 예문과 새 예문을 중복 없이 최대 limit개까지 줄바꿈(\\n)으로 누적."""
+    items: list[str] = []
+    seen: set[str] = set()
+    for block in (existing or "", incoming or ""):
+        for line in block.splitlines():
+            clean = line.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                items.append(clean)
+                if len(items) >= limit:
+                    return "\n".join(items)
+    return "\n".join(items)
+
+
 class VocabStore:
     def __init__(self, path: Path | str = DB_PATH):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -89,6 +128,11 @@ class VocabStore:
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         with self._lock:
+            try:
+                self.conn.execute("PRAGMA journal_mode=WAL")
+                self.conn.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.Error:
+                pass
             self.conn.executescript(_SCHEMA)
             self._migrate()
 
@@ -101,10 +145,18 @@ class VocabStore:
         self.conn.commit()
 
     def save(self, e: Saved) -> None:
-        """있으면 seen_count+1·last_seen 갱신, 없으면 삽입(UPSERT)."""
+        """있으면 seen_count+1·last_seen 갱신 및 새 예문 누적(최대 3개), 없으면 삽입(UPSERT)."""
         now = _now()
         jlpt_val = getattr(e, "jlpt", "") or ""
         with self._lock:
+            row = self.conn.execute(
+                "SELECT context FROM saved_words WHERE lemma = ?", (e.lemma,)
+            ).fetchone()
+            merged_context = (
+                _merge_contexts(row["context"] or "", e.context or "")
+                if row is not None
+                else (e.context or "").strip()
+            )
             self.conn.execute(
                 """
                 INSERT INTO saved_words
@@ -119,12 +171,23 @@ class VocabStore:
                                        THEN excluded.explanation ELSE saved_words.explanation END,
                     reading     = CASE WHEN COALESCE(saved_words.reading, '') = ''
                                        THEN excluded.reading ELSE saved_words.reading END,
-                    context     = CASE WHEN COALESCE(saved_words.context, '') = ''
+                    context     = CASE WHEN excluded.context != ''
                                        THEN excluded.context ELSE saved_words.context END,
                     jlpt        = CASE WHEN COALESCE(saved_words.jlpt, '') = ''
                                        THEN excluded.jlpt ELSE saved_words.jlpt END
                 """,
-                (e.lemma, e.surface, e.reading, e.pos, e.gloss, e.explanation, e.context, now, now, jlpt_val),
+                (
+                    e.lemma,
+                    e.surface,
+                    e.reading,
+                    e.pos,
+                    e.gloss,
+                    e.explanation,
+                    merged_context,
+                    now,
+                    now,
+                    jlpt_val,
+                ),
             )
             self.conn.commit()
 
@@ -187,6 +250,19 @@ class VocabStore:
                 (norm_jlpt, explanation.strip(), row_id),
             )
             self.conn.commit()
+
+    def update_refined_by_lemma(self, lemma: str, jlpt: str, explanation: str) -> bool:
+        """lemma 기준으로 AI 단어 정밀화 결과(JLPT 등급, 문맥 기반 심층 설명)를 저장."""
+        if not lemma:
+            return False
+        norm_jlpt = (jlpt or "").strip().upper() or "기타"
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE saved_words SET jlpt = ?, explanation = ? WHERE lemma = ?",
+                (norm_jlpt, explanation.strip(), lemma),
+            )
+            self.conn.commit()
+            return cur.rowcount > 0
 
     def get_unrefined_words(self, limit: int = 20) -> list[sqlite3.Row]:
         """미정제(JLPT 정보가 없는) 단어 목록을 반환."""
@@ -320,6 +396,171 @@ class VocabStore:
             for r in rows:
                 w.writerow([r[c] for c in cols])
         return len(rows)
+
+    def export_anki_tsv(self, path: Path | str) -> int:
+        """Anki 가져오기용 TSV(탭 구분 + HTML + 태그) 내보내기."""
+        rows = self.all(order="first_seen ASC")
+        lines = ["#separator:tab", "#html:true", "#tags column:6"]
+        for r in rows:
+            lemma = (r["lemma"] or "").strip()
+            surface = (r["surface"] or lemma).strip()
+            reading = (r["reading"] or "").strip()
+            pos = (r["pos"] or "").strip()
+            meaning = (r["explanation"] or r["gloss"] or "").strip()
+            context = (r["context"] or "").strip()
+            jlpt = (r["jlpt"] or "").strip().upper()
+
+            front = f"{html.escape(surface)} ({html.escape(lemma)})" if lemma and lemma != surface else html.escape(surface)
+            meaning_html = html.escape(meaning).replace("\n", "<br>").replace("\t", " ")
+            context_html = html.escape(context).replace("\n", "<br>").replace("\t", " ")
+            tags = ["screen-translater"]
+            if jlpt:
+                tags.append(f"JLPT::{jlpt}")
+            if pos:
+                tags.append(pos.replace(" ", "_"))
+            fields = [
+                front.replace("\t", " "),
+                html.escape(reading).replace("\t", " "),
+                meaning_html,
+                context_html,
+                html.escape(jlpt),
+                " ".join(tags),
+            ]
+            lines.append("\t".join(fields))
+
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        return len(rows)
+
+    def get_by_id(self, row_id: int) -> sqlite3.Row | None:
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM saved_words WHERE id=?", (row_id,)
+            ).fetchone()
+
+    def get_study_stats(self, now: str | None = None) -> dict[str, int]:
+        """단어장 학습 현황 요약(총 단어, 오늘 복습 대상, 중요, 취약 Leech, 장기 기억 완료)."""
+        now = now or date.today().isoformat()
+        with self._lock:
+            total = self.conn.execute("SELECT COUNT(*) FROM saved_words").fetchone()[0]
+            due = self.conn.execute(
+                "SELECT COUNT(*) FROM saved_words WHERE srs_due IS NULL OR srs_due <= ?",
+                (now,),
+            ).fetchone()[0]
+            starred = self.conn.execute(
+                "SELECT COUNT(*) FROM saved_words WHERE starred = 1"
+            ).fetchone()[0]
+            leeches = self.conn.execute(
+                "SELECT COUNT(*) FROM saved_words WHERE COALESCE(srs_lapses, 0) >= ?",
+                (LEECH_LAPSE_THRESHOLD,),
+            ).fetchone()[0]
+            mastered = self.conn.execute(
+                "SELECT COUNT(*) FROM saved_words WHERE COALESCE(srs_interval, 0) >= 21"
+            ).fetchone()[0]
+        return {
+            "total": int(total),
+            "due": int(due),
+            "starred": int(starred),
+            "leeches": int(leeches),
+            "mastered": int(mastered),
+        }
+
+    def sync_ankiconnect(
+        self,
+        deck_name: str = "ScreenTranslater",
+        model_name: str = "Basic",
+        url: str = "http://127.0.0.1:8765",
+        timeout_sec: float = 5.0,
+    ) -> dict[str, int]:
+        """로컬 AnkiConnect(기본 127.0.0.1:8765)로 전체 단어장 실시간 추가/업데이트 동기화."""
+        rows = self.all(order="first_seen ASC")
+        _ankiconnect_invoke(url, "createDeck", {"deck": deck_name}, timeout_sec=timeout_sec)
+        if not rows:
+            return {"added": 0, "updated": 0, "failed": 0}
+
+        notes = []
+        fronts = []
+        for r in rows:
+            lemma = (r["lemma"] or "").strip()
+            surface = (r["surface"] or lemma).strip()
+            reading = (r["reading"] or "").strip()
+            pos = (r["pos"] or "").strip()
+            meaning = (r["explanation"] or r["gloss"] or "").strip()
+            context = (r["context"] or "").strip()
+            jlpt = (r["jlpt"] or "").strip().upper()
+            lapses = r["srs_lapses"] or 0
+
+            word_disp = f"{surface} ({lemma})" if lemma and lemma != surface else surface
+            front_html = html.escape(word_disp)
+            if reading and reading != surface:
+                front_html += f"<br><small>{html.escape(reading)}</small>"
+
+            back_parts = []
+            if meaning:
+                back_parts.append(html.escape(meaning).replace("\n", "<br>"))
+            if context:
+                back_parts.append(
+                    "<hr><small>" + html.escape(context).replace("\n", "<br>") + "</small>"
+                )
+            back_html = "".join(back_parts) or "-"
+
+            tags = ["screen-translater"]
+            if jlpt:
+                tags.append(f"JLPT::{jlpt}")
+            if pos:
+                tags.append(pos.replace(" ", "_"))
+            if lapses >= LEECH_LAPSE_THRESHOLD:
+                tags.append("leech")
+
+            fronts.append(word_disp)
+            notes.append(
+                {
+                    "deckName": deck_name,
+                    "modelName": model_name,
+                    "fields": {"Front": front_html, "Back": back_html},
+                    "options": {"allowDuplicate": False},
+                    "tags": tags,
+                }
+            )
+
+        results = _ankiconnect_invoke(
+            url, "addNotes", {"notes": notes}, timeout_sec=timeout_sec
+        )
+        added = 0
+        updated = 0
+        failed = 0
+        for idx, note_id in enumerate(results or []):
+            if note_id is not None:
+                added += 1
+                continue
+            # 이미 동일 노트가 있으면 찾아서 내용 갱신
+            query_front = fronts[idx].replace('"', '\\"')
+            try:
+                existing_ids = _ankiconnect_invoke(
+                    url,
+                    "findNotes",
+                    {"query": f'deck:"{deck_name}" "{query_front}"'},
+                    timeout_sec=timeout_sec,
+                )
+                if existing_ids:
+                    _ankiconnect_invoke(
+                        url,
+                        "updateNoteFields",
+                        {
+                            "note": {
+                                "id": existing_ids[0],
+                                "fields": notes[idx]["fields"],
+                            }
+                        },
+                        timeout_sec=timeout_sec,
+                    )
+                    updated += 1
+                else:
+                    failed += 1
+            except Exception:
+                failed += 1
+
+        return {"added": added, "updated": updated, "failed": failed}
 
     def close(self) -> None:
         with self._lock:

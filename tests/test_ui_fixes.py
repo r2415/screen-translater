@@ -144,6 +144,22 @@ def _install_qt_stubs_if_needed():
         def adjusted(self, dx1, dy1, dx2, dy2):
             return QRect(self._x + dx1, self._y + dy1, self._w + dx2 - dx1, self._h + dy2 - dy1)
 
+        def intersected(self, other):
+            x1 = max(self._x, other.x())
+            y1 = max(self._y, other.y())
+            x2 = min(self._x + self._w, other.x() + other.width())
+            y2 = min(self._y + self._h, other.y() + other.height())
+            return QRect(x1, y1, max(0, x2 - x1), max(0, y2 - y1))
+
+        def __eq__(self, other):
+            return (
+                isinstance(other, QRect)
+                and self._x == other._x
+                and self._y == other._y
+                and self._w == other._w
+                and self._h == other._h
+            )
+
     class Qt:
         class WindowType:
             FramelessWindowHint = 1
@@ -188,11 +204,21 @@ def _install_qt_stubs_if_needed():
             Key_9 = 57
             Key_Left = 37
             Key_Right = 39
+            Key_F = 70
+            Key_M = 77
+            Key_P = 80
             Key_S = 83
             Key_T = 84
+            Key_R = 82
+            Key_W = 87
+            Key_BracketLeft = 91
+            Key_BracketRight = 93
             Key_Return = 13
             Key_Enter = 14
             Key_Space = 32
+
+        class KeyboardModifier:
+            ShiftModifier = 0x02000000
 
         class ItemDataRole:
             UserRole = 32
@@ -443,6 +469,9 @@ def _install_qt_stubs_if_needed():
             item.minimumSize.return_value = QSize(40, 20)
             if hasattr(self, "addItem"):
                 self.addItem(item)
+
+        def insertWidget(self, _idx, w, *_a):
+            self.addWidget(w)
 
         def addLayout(self, _l):
             pass

@@ -16,14 +16,14 @@ class MangaOcrEngine(OcrEngine):
         from PIL import Image as PILImage
 
         from .preprocess import enhance
-        from .segment import chunk_wide
+        from .segment import segment_lines
 
         # MangaOcr.__call__ 은 파일 경로(str) 또는 PIL.Image 를 받는다.
         if isinstance(image, str):
             image = PILImage.open(image)
         img = enhance(image)
-        # 가로로 긴 캡처는 글자 사이에서 폭 분할 후 조각별 인식(긴 줄 한자 정확도 ↑)
-        chunks = chunk_wide(img)
+        # 세로쓰기·다중 줄·긴 가로줄을 분할 후 조각별 인식(한자 정확도 ↑)
+        chunks = segment_lines(img)
         if len(chunks) > 1:
             return "".join(self._mocr(c) for c in chunks)
         return self._mocr(img)

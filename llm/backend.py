@@ -20,6 +20,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -28,6 +29,7 @@ import urllib.request
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from config import (
     DEFAULT_GEMINI_MODEL,
@@ -72,9 +74,9 @@ ONE_SHOT_VISION_PROMPT = (
     "3. words: 학습 가치가 있는 주요 어절/단어 배열.\n"
     "   - 필수 제외: 1글자 단순 조사(の, が, は, を, に, で, と 등) 및 단순 구두점은 절대 포함하지 말 것.\n"
     "   - 동사·형용사 활용형은 어미까지 한 덩어리로 묶음 (예: 食べちゃった -> s:'食べちゃった', l:'食べる', r:'たべちゃった', p:'動詞').\n"
-    "   - s: 문장 내 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사\n"
+    "   - s: 문장 내 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻(한자어면 한국 한자음 포함 1줄, 강조 기호 없이), j: JLPT 등급(N1~N5 또는 기타)\n"
     "일본어 텍스트가 없으면 sentence, translation은 빈 문자열, words는 빈 배열로 반환.\n"
-    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"..."}]}'
+    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"...","m":"...","j":"N3"}]}'
 )
 
 ONE_SHOT_TEXT_PROMPT = (
@@ -82,8 +84,8 @@ ONE_SHOT_TEXT_PROMPT = (
     "규칙:\n"
     "1. translation: 문맥에 맞는 자연스러운 한국어 번역 (강조 기호 없이).\n"
     "2. words: 학습 가치가 있는 주요 어절/단어 배열 (1글자 단순 조사 및 구두점 제외, 동사·형용사 활용형은 한 덩어리).\n"
-    "   - s: 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사\n"
-    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"..."}]}\n'
+    "   - s: 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻(한자어면 한국 한자음 포함 1줄, 강조 기호 없이), j: JLPT 등급(N1~N5 또는 기타)\n"
+    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"...","m":"...","j":"N3"}]}\n'
     "문장: {sentence}"
 )
 
@@ -154,13 +156,55 @@ class _LRUCache:
                 self._data.popitem(last=False)
 
 
+DHASH_MAX_DISTANCE = 4
+
+
+def compute_dhash(image, hash_size: int = 8) -> int:
+    """이미지의 64비트 지각 차이 해시(dHash) 계산. 미세 애니메이션/커서 무시 유사도 판별용."""
+    try:
+        from PIL import Image as PILImage
+
+        if isinstance(image, str):
+            image = PILImage.open(image)
+        if not hasattr(image, "convert") or not hasattr(image, "size"):
+            return 0
+        w, h = image.size
+        if w < 2 or h < 2:
+            return 0
+        resample = getattr(PILImage, "Resampling", PILImage).BILINEAR
+        small = image.convert("L").resize((hash_size + 1, hash_size), resample)
+        pixels = list(
+            small.get_flattened_data()
+            if hasattr(small, "get_flattened_data")
+            else small.getdata()
+        )
+        bits = 0
+        bit_idx = 0
+        stride = hash_size + 1
+        for y in range(hash_size):
+            row_off = y * stride
+            for x in range(hash_size):
+                if pixels[row_off + x] > pixels[row_off + x + 1]:
+                    bits |= 1 << bit_idx
+                bit_idx += 1
+        return bits
+    except Exception:
+        return 0
+
+
+def hamming_distance(a: int, b: int) -> int:
+    """두 정수 해시 간의 해밍 거리."""
+    return (int(a) ^ int(b)).bit_count()
+
+
 def encode_image_for_vision(
     image,
     max_dim: int = VISION_MAX_DIM,
     webp_quality: int = VISION_WEBP_QUALITY,
 ) -> tuple[bytes, str]:
-    """이미지를 비전 API 전송용으로 최적화(긴 변 제한 + WebP 인코딩, 실패 시 PNG)."""
+    """이미지를 비전 API 전송용으로 최적화(작은 캡처 샤프닝 + 긴 변 제한 + WebP 인코딩, 실패 시 PNG)."""
     from PIL import Image as PILImage
+    from PIL import ImageFilter
 
     if isinstance(image, str):
         image = PILImage.open(image)
@@ -168,6 +212,10 @@ def encode_image_for_vision(
     w, h = img.size
     if w <= 0 or h <= 0:
         return b"", "image/png"
+    # 작은 대사창/말풍선 캡처는 경미한 샤프닝과 고품질 WebP(Q92) 적용
+    if max(w, h) < 400:
+        img = img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=90, threshold=2))
+        webp_quality = max(webp_quality, 92)
     if max_dim > 0 and max(w, h) > max_dim:
         scale = max_dim / float(max(w, h))
         new_w = max(1, int(round(w * scale)))
@@ -183,6 +231,55 @@ def encode_image_for_vision(
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue(), "image/png"
+
+
+def post_openai_chat(
+    base_url: str,
+    api_key: str,
+    payload: dict,
+    timeout: float,
+) -> str:
+    """OpenAI 호환 /chat/completions HTTP POST 공통 헬퍼."""
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "screen-translater/2.0",
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp_obj = json.loads(resp.read().decode("utf-8"))
+    choices = resp_obj.get("choices") or []
+    if not choices:
+        return ""
+    msg = choices[0].get("message") or {}
+    return (msg.get("content") or "").strip()
+
+
+def _extract_json_string_field(raw: str, field: str, allow_partial: bool = False) -> str:
+    pat = re.compile(rf'"{re.escape(field)}"\s*:\s*"((?:\\.|[^"\\])*)("?)', re.DOTALL)
+    m = pat.search(raw)
+    if not m:
+        return ""
+    val, closed = m.group(1), m.group(2)
+    if not closed and not allow_partial:
+        return ""
+    if val.endswith("\\"):
+        val = val[:-1]
+    try:
+        return json.loads(f'"{val}"').replace("\\n", "\n").strip()
+    except Exception:
+        return val.replace("\\n", "\n").strip()
+
+
+def extract_partial_scene(raw: str) -> tuple[str, str]:
+    """스트리밍 중인 미완성 JSON에서 원문(sentence)과 번역(translation)을 조기 추출."""
+    if not raw:
+        return "", ""
+    sentence = _extract_json_string_field(raw, "sentence", allow_partial=False)
+    translation = _extract_json_string_field(raw, "translation", allow_partial=True)
+    return sentence, translation
 
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -264,6 +361,8 @@ def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
             reading_raw = str(item.get("r") or item.get("reading") or surface).strip()
             reading = to_hiragana(reading_raw) if reading_raw and reading_raw != "*" else surface
             meaning = str(item.get("m") or item.get("meaning") or item.get("explanation") or "").strip()
+            jlpt_raw = str(item.get("j") or item.get("jlpt") or "").strip().upper()
+            jlpt = jlpt_raw if jlpt_raw in ("N1", "N2", "N3", "N4", "N5", "기타") else (jlpt_raw if jlpt_raw else "")
             punct = is_punct_token(surface, pos)
             morphs.append(
                 Morpheme(
@@ -272,6 +371,7 @@ def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
                     reading=reading,
                     pos=pos,
                     meaning=meaning,
+                    jlpt=jlpt,
                     is_punct=punct,
                 )
             )
@@ -326,6 +426,18 @@ def _is_skip_prefetch_word(w: Morpheme) -> bool:
     return False
 
 
+def needs_prefetch(words: list[Morpheme]) -> bool:
+    """원샷 결과에서 설명(meaning)이 누락된 학습 대상 단어가 하나라도 있으면 True."""
+    if not words:
+        return False
+    for w in words:
+        if _is_skip_prefetch_word(w):
+            continue
+        if not (getattr(w, "meaning", "") or "").strip():
+            return True
+    return False
+
+
 class Explainer(ABC):
     @abstractmethod
     def explain(self, word: str, sentence: str) -> str: ...
@@ -336,6 +448,10 @@ class Explainer(ABC):
     def analyze_image(self, image) -> SceneAnalysis:
         """캡처 이미지 → 원문 + 한국어 번역 + 단어 분석 (원샷). 미지원 백엔드는 NotImplementedError."""
         raise NotImplementedError
+
+    def analyze_image_stream(self, image, on_partial=None) -> SceneAnalysis:
+        """스트리밍 원샷 분석: 원문/번역 조기 콜백 후 최종 SceneAnalysis 반환."""
+        return self.analyze_image(image)
 
     def analyze_text(self, sentence: str) -> SceneAnalysis:
         """일본어 문장 텍스트 → 한국어 번역 + 단어 분석 (원샷)."""
@@ -354,7 +470,306 @@ class Explainer(ABC):
         return {}
 
 
-class GeminiExplainer(Explainer):
+def _scene_to_json(scene: SceneAnalysis) -> str:
+    payload = {
+        "sentence": scene.sentence,
+        "translation": scene.translation,
+        "words": [
+            {
+                "s": m.surface,
+                "l": m.lemma,
+                "r": m.reading,
+                "p": m.pos,
+                "m": getattr(m, "meaning", ""),
+                "j": getattr(m, "jlpt", ""),
+            }
+            for m in (scene.morphs or [])
+        ],
+    }
+    return json.dumps(payload, ensure_ascii=False)
+
+
+class PersistentLLMCache:
+    """SQLite 기반 영속 LLM 캐시 (앱 재시작 후에도 단어 설명·장면 분석 재사용)."""
+
+    def __init__(self, db_path: Path | str):
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS text_cache ("
+                "  key TEXT PRIMARY KEY,"
+                "  value TEXT,"
+                "  updated_at REAL"
+                ")"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS image_cache ("
+                "  img_hash TEXT PRIMARY KEY,"
+                "  dhash TEXT,"
+                "  raw_json TEXT,"
+                "  updated_at REAL"
+                ")"
+            )
+            self._conn.commit()
+
+    def get_text(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM text_cache WHERE key=?", (key,)
+            ).fetchone()
+            return str(row["value"]) if row and row["value"] else None
+
+    def put_text(self, key: str, value: str) -> None:
+        if not key or not value:
+            return
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO text_cache(key, value, updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, value, time.time()),
+            )
+            self._conn.commit()
+
+    def get_scene(
+        self,
+        img_hash: str,
+        dhash: int | None = None,
+        max_dist: int = DHASH_MAX_DISTANCE,
+    ) -> SceneAnalysis | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT raw_json FROM image_cache WHERE img_hash=?", (img_hash,)
+            ).fetchone()
+            if row and row["raw_json"]:
+                return parse_scene_json(str(row["raw_json"]))
+            if dhash is not None and dhash != 0:
+                rows = self._conn.execute(
+                    "SELECT dhash, raw_json FROM image_cache WHERE dhash IS NOT NULL AND dhash != '0' "
+                    "ORDER BY updated_at DESC LIMIT 200"
+                ).fetchall()
+                for r in rows:
+                    try:
+                        prev_dh = int(r["dhash"])
+                    except (TypeError, ValueError):
+                        continue
+                    if prev_dh != 0 and hamming_distance(dhash, prev_dh) <= max_dist:
+                        return parse_scene_json(str(r["raw_json"]))
+        return None
+
+    def put_scene(self, img_hash: str, dhash: int, scene: SceneAnalysis) -> None:
+        if not img_hash or not (scene.sentence or scene.translation):
+            return
+        raw_json = _scene_to_json(scene)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO image_cache(img_hash, dhash, raw_json, updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(img_hash) DO UPDATE SET "
+                "dhash=excluded.dhash, raw_json=excluded.raw_json, updated_at=excluded.updated_at",
+                (img_hash, str(int(dhash)), raw_json, time.time()),
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
+class _CachedTextExplainer(Explainer):
+    """Gemini / OpenAI 호환 백엔드 공통 캐시·프롬프트·분석 로직."""
+
+    def __init__(self):
+        self._text_cache = _LRUCache(256)
+        self._image_cache = _LRUCache(64)
+        self._image_dhashes: OrderedDict[str, tuple[int, SceneAnalysis]] = OrderedDict()
+        self._dhash_lock = threading.Lock()
+        self._persistent_cache: PersistentLLMCache | None = None
+
+    def enable_persistent_cache(self, db_path: Path | str) -> PersistentLLMCache:
+        self._persistent_cache = PersistentLLMCache(db_path)
+        return self._persistent_cache
+
+    def _lookup_cached_scene(self, image, img_hash: str) -> tuple[SceneAnalysis | None, int]:
+        dhash = compute_dhash(image)
+        cached = self._image_cache.get(img_hash)
+        if isinstance(cached, SceneAnalysis):
+            return cached, dhash
+        if dhash != 0:
+            with self._dhash_lock:
+                for prev_key, (prev_dh, prev_scene) in reversed(list(self._image_dhashes.items())):
+                    if prev_dh != 0 and hamming_distance(dhash, prev_dh) <= DHASH_MAX_DISTANCE:
+                        self._image_dhashes.move_to_end(prev_key)
+                        self._image_cache.put(img_hash, prev_scene)
+                        return prev_scene, dhash
+        if self._persistent_cache is not None:
+            persisted = self._persistent_cache.get_scene(img_hash, dhash=dhash)
+            if persisted is not None and (persisted.sentence or persisted.translation):
+                self._image_cache.put(img_hash, persisted)
+                if dhash != 0:
+                    with self._dhash_lock:
+                        self._image_dhashes[img_hash] = (dhash, persisted)
+                self._warm_cache(persisted)
+                return persisted, dhash
+        return None, dhash
+
+    def _store_cached_scene(self, img_hash: str, dhash: int, scene: SceneAnalysis) -> None:
+        if not (scene.sentence or scene.translation):
+            return
+        self._image_cache.put(img_hash, scene)
+        if dhash != 0:
+            with self._dhash_lock:
+                self._image_dhashes[img_hash] = (dhash, scene)
+                self._image_dhashes.move_to_end(img_hash)
+                while len(self._image_dhashes) > 128:
+                    self._image_dhashes.popitem(last=False)
+        if self._persistent_cache is not None:
+            self._persistent_cache.put_scene(img_hash, dhash, scene)
+
+    @abstractmethod
+    def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str: ...
+
+    def explain(self, word: str, sentence: str) -> str:
+        cache_key = f"exp:{word}|{sentence}"
+        cached = self._text_cache.get(cache_key)
+        if isinstance(cached, str) and cached:
+            return cached
+        if self._persistent_cache is not None:
+            persisted = self._persistent_cache.get_text(cache_key)
+            if persisted:
+                self._text_cache.put(cache_key, persisted)
+                return persisted
+        res = self._call_text_llm(PROMPT.format(word=word, sentence=sentence), json_mode=False)
+        if res:
+            self._text_cache.put(cache_key, res)
+            if self._persistent_cache is not None:
+                self._persistent_cache.put_text(cache_key, res)
+        return res
+
+    def translate(self, sentence: str) -> str:
+        cache_key = f"tr:{sentence}"
+        cached = self._text_cache.get(cache_key)
+        if isinstance(cached, str) and cached:
+            return cached
+        if self._persistent_cache is not None:
+            persisted = self._persistent_cache.get_text(cache_key)
+            if persisted:
+                self._text_cache.put(cache_key, persisted)
+                return persisted
+        res = self._call_text_llm(TRANSLATE_PROMPT.format(sentence=sentence), json_mode=False)
+        if res:
+            self._text_cache.put(cache_key, res)
+            if self._persistent_cache is not None:
+                self._persistent_cache.put_text(cache_key, res)
+        return res
+
+    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
+        key = f"exp:{word}|{sentence}"
+        cached = self._text_cache.get(key)
+        if isinstance(cached, str) and cached:
+            return cached
+        if self._persistent_cache is not None:
+            persisted = self._persistent_cache.get_text(key)
+            if persisted:
+                self._text_cache.put(key, persisted)
+                return persisted
+        return None
+
+    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
+        sentence = (sentence or "").strip()
+        if not sentence or not words:
+            return {}
+        targets = []
+        for w in words:
+            if _is_skip_prefetch_word(w):
+                continue
+            lemma = getattr(w, "lemma", "") or getattr(w, "surface", "")
+            pre_m = (getattr(w, "meaning", "") or "").strip()
+            if pre_m:
+                if lemma:
+                    self._text_cache.put(f"exp:{lemma}|{sentence}", pre_m)
+                if getattr(w, "surface", ""):
+                    self._text_cache.put(f"exp:{w.surface}|{sentence}", pre_m)
+                continue
+            if lemma and not self._text_cache.get(f"exp:{lemma}|{sentence}"):
+                targets.append(lemma)
+        if not targets:
+            return {}
+        unique_targets = list(dict.fromkeys(targets))
+        prompt = BATCH_EXPLAIN_PROMPT.format(
+            sentence=sentence, words=", ".join(unique_targets)
+        )
+        try:
+            raw = self._call_text_llm(prompt, json_mode=True)
+            data = _extract_json_dict(raw) or {}
+        except Exception:
+            return {}
+        result = {}
+        for w in words:
+            if _is_skip_prefetch_word(w):
+                continue
+            val = data.get(w.lemma) or data.get(w.surface)
+            if val and isinstance(val, str):
+                cleaned = val.strip()
+                result[w.lemma] = cleaned
+                if w.lemma:
+                    self._text_cache.put(f"exp:{w.lemma}|{sentence}", cleaned)
+                if w.surface:
+                    self._text_cache.put(f"exp:{w.surface}|{sentence}", cleaned)
+        return result
+
+    def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
+        if not items:
+            return {}
+        lines = [f"- {w} (문맥: {s})" if s else f"- {w}" for w, s in items if w]
+        if not lines:
+            return {}
+        prompt = VOCAB_REFINE_PROMPT.format(items="\n".join(lines))
+        try:
+            raw = self._call_text_llm(prompt, json_mode=True)
+            return parse_refine_json(raw)
+        except Exception as e:
+            if _is_quota_error(e) or _is_auth_error(e):
+                raise
+            return {}
+
+    def analyze_text(self, sentence: str) -> SceneAnalysis:
+        sentence = (sentence or "").strip()
+        if not sentence:
+            return SceneAnalysis()
+        cache_key = f"scene:{sentence}"
+        cached = self._text_cache.get(cache_key)
+        if isinstance(cached, SceneAnalysis):
+            return cached
+        raw = self._call_text_llm(ONE_SHOT_TEXT_PROMPT.format(sentence=sentence), json_mode=True)
+        scene = parse_scene_json(raw, fallback_sentence=sentence)
+        if scene.translation or scene.morphs:
+            self._text_cache.put(cache_key, scene)
+            self._warm_cache(scene)
+        return scene
+
+    def _warm_cache(self, scene: SceneAnalysis) -> None:
+        if not scene.sentence:
+            return
+        if scene.translation:
+            tr_key = f"tr:{scene.sentence}"
+            self._text_cache.put(tr_key, scene.translation)
+            if self._persistent_cache is not None:
+                self._persistent_cache.put_text(tr_key, scene.translation)
+        for m in scene.morphs:
+            if m.meaning:
+                k1 = f"exp:{m.lemma}|{scene.sentence}"
+                k2 = f"exp:{m.surface}|{scene.sentence}"
+                self._text_cache.put(k1, m.meaning)
+                self._text_cache.put(k2, m.meaning)
+                if self._persistent_cache is not None:
+                    self._persistent_cache.put_text(k1, m.meaning)
+                    self._persistent_cache.put_text(k2, m.meaning)
+
+
+class GeminiExplainer(_CachedTextExplainer):
     def __init__(
         self,
         api_key: str,
@@ -362,6 +777,7 @@ class GeminiExplainer(Explainer):
         vision_model: str | None = None,
         timeout_ms: int = GEMINI_TIMEOUT_MS,
     ):
+        super().__init__()
         from google import genai
         from google.genai import types
 
@@ -379,8 +795,9 @@ class GeminiExplainer(Explainer):
             or os.environ.get("GEMINI_VISION_MODEL", "").strip()
             or self._model
         )
-        self._text_cache = _LRUCache(256)
-        self._image_cache = _LRUCache(64)
+
+    def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str:
+        return self._gen(prompt, json_mode=json_mode)
 
     def _gen(self, contents, model: str | None = None, json_mode: bool = False) -> str:
         from google.genai import types
@@ -399,129 +816,70 @@ class GeminiExplainer(Explainer):
         r = self._client.models.generate_content(model=target_model, contents=contents)
         return (r.text or "").strip()
 
-    def explain(self, word: str, sentence: str) -> str:
-        cache_key = f"exp:{word}|{sentence}"
-        cached = self._text_cache.get(cache_key)
-        if isinstance(cached, str) and cached:
-            return cached
-        res = self._gen(PROMPT.format(word=word, sentence=sentence))
-        if res:
-            self._text_cache.put(cache_key, res)
-        return res
-
-    def translate(self, sentence: str) -> str:
-        cache_key = f"tr:{sentence}"
-        cached = self._text_cache.get(cache_key)
-        if isinstance(cached, str) and cached:
-            return cached
-        res = self._gen(TRANSLATE_PROMPT.format(sentence=sentence))
-        if res:
-            self._text_cache.put(cache_key, res)
-        return res
-
-    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
-        cached = self._text_cache.get(f"exp:{word}|{sentence}")
-        return cached if isinstance(cached, str) else None
-
-    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
-        sentence = (sentence or "").strip()
-        if not sentence or not words:
-            return {}
-        targets = []
-        for w in words:
-            if _is_skip_prefetch_word(w):
-                continue
-            lemma = getattr(w, "lemma", "") or getattr(w, "surface", "")
-            if lemma and not self._text_cache.get(f"exp:{lemma}|{sentence}"):
-                targets.append(lemma)
-        if not targets:
-            return {}
-        unique_targets = list(dict.fromkeys(targets))
-        prompt = BATCH_EXPLAIN_PROMPT.format(
-            sentence=sentence, words=", ".join(unique_targets)
-        )
-        try:
-            raw = self._gen(prompt, json_mode=True)
-            data = _extract_json_dict(raw) or {}
-        except Exception:
-            return {}
-        result = {}
-        for w in words:
-            if _is_skip_prefetch_word(w):
-                continue
-            val = data.get(w.lemma) or data.get(w.surface)
-            if val and isinstance(val, str):
-                cleaned = val.strip()
-                result[w.lemma] = cleaned
-                if w.lemma:
-                    self._text_cache.put(f"exp:{w.lemma}|{sentence}", cleaned)
-                if w.surface:
-                    self._text_cache.put(f"exp:{w.surface}|{sentence}", cleaned)
-        return result
-
-    def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
-        if not items:
-            return {}
-        lines = [f"- {w} (문맥: {s})" if s else f"- {w}" for w, s in items if w]
-        if not lines:
-            return {}
-        prompt = VOCAB_REFINE_PROMPT.format(items="\n".join(lines))
-        try:
-            raw = self._gen(prompt, json_mode=True)
-            return parse_refine_json(raw)
-        except Exception as e:
-            if _is_quota_error(e) or _is_auth_error(e):
-                raise
-            return {}
-
     def analyze_image(self, image) -> SceneAnalysis:
         from google.genai import types
 
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
-        cached = self._image_cache.get(img_hash)
-        if isinstance(cached, SceneAnalysis):
+        cached, dhash = self._lookup_cached_scene(image, img_hash)
+        if cached is not None:
             return cached
 
         part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
         raw = self._gen([part, ONE_SHOT_VISION_PROMPT], model=self._vision_model, json_mode=True)
         scene = parse_scene_json(raw)
-        if scene.sentence or scene.translation:
-            self._image_cache.put(img_hash, scene)
+        self._store_cached_scene(img_hash, dhash, scene)
         self._warm_cache(scene)
         return scene
 
-    def analyze_text(self, sentence: str) -> SceneAnalysis:
-        sentence = (sentence or "").strip()
-        if not sentence:
-            return SceneAnalysis()
-        cache_key = f"scene:{sentence}"
-        cached = self._text_cache.get(cache_key)
-        if isinstance(cached, SceneAnalysis):
+    def analyze_image_stream(self, image, on_partial=None) -> SceneAnalysis:
+        from google.genai import types
+
+        img_bytes, mime_type = encode_image_for_vision(image)
+        img_hash = hashlib.md5(img_bytes).hexdigest()
+        cached, dhash = self._lookup_cached_scene(image, img_hash)
+        if cached is not None:
             return cached
-        raw = self._gen(
-            ONE_SHOT_TEXT_PROMPT.format(sentence=sentence),
-            model=self._model,
-            json_mode=True,
-        )
-        scene = parse_scene_json(raw, fallback_sentence=sentence)
-        if scene.translation or scene.morphs:
-            self._text_cache.put(cache_key, scene)
-            self._warm_cache(scene)
+
+        # 테스트 등에서 _gen을 직접 목킹했거나 스트림 API가 없으면 기존 analyze_image 사용
+        stream_fn = getattr(self._client.models, "generate_content_stream", None)
+        if "_gen" in self.__dict__ or not callable(stream_fn):
+            return self.analyze_image(image)
+
+        part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
+        cfg = types.GenerateContentConfig(response_mime_type="application/json")
+        chunks: list[str] = []
+        last_sent, last_trans = "", ""
+        try:
+            for chunk in stream_fn(
+                model=self._vision_model,
+                contents=[part, ONE_SHOT_VISION_PROMPT],
+                config=cfg,
+            ):
+                txt = getattr(chunk, "text", None) or ""
+                if not txt:
+                    continue
+                chunks.append(txt)
+                if on_partial is not None:
+                    sent, trans = extract_partial_scene("".join(chunks))
+                    if (sent or trans) and (sent != last_sent or trans != last_trans):
+                        last_sent, last_trans = sent, trans
+                        on_partial(sent, trans)
+        except Exception as e:
+            if _is_quota_error(e) or _is_auth_error(e):
+                raise
+            return self.analyze_image(image)
+
+        raw = "".join(chunks).strip()
+        if not raw:
+            return self.analyze_image(image)
+        scene = parse_scene_json(raw)
+        self._store_cached_scene(img_hash, dhash, scene)
+        self._warm_cache(scene)
         return scene
 
-    def _warm_cache(self, scene: SceneAnalysis) -> None:
-        if not scene.sentence:
-            return
-        if scene.translation:
-            self._text_cache.put(f"tr:{scene.sentence}", scene.translation)
-        for m in scene.morphs:
-            if m.meaning:
-                self._text_cache.put(f"exp:{m.lemma}|{scene.sentence}", m.meaning)
-                self._text_cache.put(f"exp:{m.surface}|{scene.sentence}", m.meaning)
 
-
-class OpenAICompatExplainer(Explainer):
+class OpenAICompatExplainer(_CachedTextExplainer):
     """OpenAI 호환 API 백엔드 (gpt-5.4-nano, Groq qwen/qwen3.8-27b, DeepSeek, Ollama 등)."""
 
     def __init__(
@@ -531,6 +889,7 @@ class OpenAICompatExplainer(Explainer):
         model: str | None = None,
         timeout_sec: float | None = None,
     ):
+        super().__init__()
         self._api_key = api_key.strip()
         self._base_url = (
             base_url
@@ -542,11 +901,11 @@ class OpenAICompatExplainer(Explainer):
             or DEFAULT_OPENAI_MODEL
         )
         self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
-        self._text_cache = _LRUCache(256)
-        self._image_cache = _LRUCache(64)
+
+    def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str:
+        return self._chat([{"role": "user", "content": prompt}], json_mode=json_mode)
 
     def _chat(self, messages: list[dict], json_mode: bool = False) -> str:
-        url = f"{self._base_url}/chat/completions"
         payload: dict = {
             "model": self._model,
             "messages": messages,
@@ -555,109 +914,19 @@ class OpenAICompatExplainer(Explainer):
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self._api_key}",
-            "User-Agent": "screen-translater/2.0",
-        }
-
-        def _send(body_dict: dict) -> str:
-            data = json.dumps(body_dict).encode("utf-8")
-            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                resp_obj = json.loads(resp.read().decode("utf-8"))
-            choices = resp_obj.get("choices") or []
-            if not choices:
-                return ""
-            msg = choices[0].get("message") or {}
-            return (msg.get("content") or "").strip()
-
         try:
-            return _send(payload)
+            return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
         except urllib.error.HTTPError as e:
             if json_mode and e.code == 400:
                 payload.pop("response_format", None)
-                return _send(payload)
+                return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
             raise
-
-    def explain(self, word: str, sentence: str) -> str:
-        cache_key = f"exp:{word}|{sentence}"
-        cached = self._text_cache.get(cache_key)
-        if isinstance(cached, str) and cached:
-            return cached
-        res = self._chat([{"role": "user", "content": PROMPT.format(word=word, sentence=sentence)}])
-        if res:
-            self._text_cache.put(cache_key, res)
-        return res
-
-    def translate(self, sentence: str) -> str:
-        cache_key = f"tr:{sentence}"
-        cached = self._text_cache.get(cache_key)
-        if isinstance(cached, str) and cached:
-            return cached
-        res = self._chat([{"role": "user", "content": TRANSLATE_PROMPT.format(sentence=sentence)}])
-        if res:
-            self._text_cache.put(cache_key, res)
-        return res
-
-    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
-        cached = self._text_cache.get(f"exp:{word}|{sentence}")
-        return cached if isinstance(cached, str) else None
-
-    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
-        sentence = (sentence or "").strip()
-        if not sentence or not words:
-            return {}
-        targets = []
-        for w in words:
-            if _is_skip_prefetch_word(w):
-                continue
-            lemma = getattr(w, "lemma", "") or getattr(w, "surface", "")
-            if lemma and not self._text_cache.get(f"exp:{lemma}|{sentence}"):
-                targets.append(lemma)
-        if not targets:
-            return {}
-        unique_targets = list(dict.fromkeys(targets))
-        prompt = BATCH_EXPLAIN_PROMPT.format(
-            sentence=sentence, words=", ".join(unique_targets)
-        )
-        try:
-            raw = self._chat([{"role": "user", "content": prompt}], json_mode=True)
-            data = _extract_json_dict(raw) or {}
-        except Exception:
-            return {}
-        result = {}
-        for w in words:
-            if _is_skip_prefetch_word(w):
-                continue
-            val = data.get(w.lemma) or data.get(w.surface)
-            if val and isinstance(val, str):
-                cleaned = val.strip()
-                result[w.lemma] = cleaned
-                if w.lemma:
-                    self._text_cache.put(f"exp:{w.lemma}|{sentence}", cleaned)
-                if w.surface:
-                    self._text_cache.put(f"exp:{w.surface}|{sentence}", cleaned)
-        return result
-
-    def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
-        if not items:
-            return {}
-        lines = [f"- {w} (문맥: {s})" if s else f"- {w}" for w, s in items if w]
-        if not lines:
-            return {}
-        prompt = VOCAB_REFINE_PROMPT.format(items="\n".join(lines))
-        try:
-            raw = self._chat([{"role": "user", "content": prompt}], json_mode=True)
-            return parse_refine_json(raw)
-        except Exception:
-            return {}
 
     def analyze_image(self, image) -> SceneAnalysis:
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
-        cached = self._image_cache.get(img_hash)
-        if isinstance(cached, SceneAnalysis):
+        cached, dhash = self._lookup_cached_scene(image, img_hash)
+        if cached is not None:
             return cached
 
         b64 = base64.b64encode(img_bytes).decode("ascii")
@@ -675,66 +944,143 @@ class OpenAICompatExplainer(Explainer):
         ]
         raw = self._chat(messages, json_mode=True)
         scene = parse_scene_json(raw)
-        if scene.sentence or scene.translation:
-            self._image_cache.put(img_hash, scene)
+        self._store_cached_scene(img_hash, dhash, scene)
         self._warm_cache(scene)
         return scene
 
-    def analyze_text(self, sentence: str) -> SceneAnalysis:
-        sentence = (sentence or "").strip()
-        if not sentence:
-            return SceneAnalysis()
-        cache_key = f"scene:{sentence}"
-        cached = self._text_cache.get(cache_key)
-        if isinstance(cached, SceneAnalysis):
+    def analyze_image_stream(self, image, on_partial=None) -> SceneAnalysis:
+        img_bytes, mime_type = encode_image_for_vision(image)
+        img_hash = hashlib.md5(img_bytes).hexdigest()
+        cached, dhash = self._lookup_cached_scene(image, img_hash)
+        if cached is not None:
             return cached
-        raw = self._chat(
-            [{"role": "user", "content": ONE_SHOT_TEXT_PROMPT.format(sentence=sentence)}],
-            json_mode=True,
-        )
-        scene = parse_scene_json(raw, fallback_sentence=sentence)
-        if scene.translation or scene.morphs:
-            self._text_cache.put(cache_key, scene)
-            self._warm_cache(scene)
+        if "_chat" in self.__dict__ or on_partial is None:
+            return self.analyze_image(image)
+
+        b64 = base64.b64encode(img_bytes).decode("ascii")
+        payload = {
+            "model": self._model,
+            "temperature": 0.2,
+            "stream": True,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": ONE_SHOT_VISION_PROMPT},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime_type};base64,{b64}"},
+                        },
+                    ],
+                }
+            ],
+        }
+        url = f"{self._base_url}/chat/completions"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self._api_key}",
+            "User-Agent": "screen-translater/2.0",
+        }
+        chunks: list[str] = []
+        last_sent, last_trans = "", ""
+        try:
+            req = urllib.request.Request(
+                url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data_str)
+                        delta = (obj.get("choices") or [{}])[0].get("delta", {}).get("content") or ""
+                    except Exception:
+                        delta = ""
+                    if delta:
+                        chunks.append(delta)
+                        sent, trans = extract_partial_scene("".join(chunks))
+                        if (sent or trans) and (sent != last_sent or trans != last_trans):
+                            last_sent, last_trans = sent, trans
+                            on_partial(sent, trans)
+        except Exception as e:
+            if _is_quota_error(e) or _is_auth_error(e):
+                raise
+            return self.analyze_image(image)
+
+        raw = "".join(chunks).strip()
+        if not raw:
+            return self.analyze_image(image)
+        scene = parse_scene_json(raw)
+        self._store_cached_scene(img_hash, dhash, scene)
+        self._warm_cache(scene)
         return scene
 
-    def _warm_cache(self, scene: SceneAnalysis) -> None:
-        if not scene.sentence:
-            return
-        if scene.translation:
-            self._text_cache.put(f"tr:{scene.sentence}", scene.translation)
-        for m in scene.morphs:
-            if m.meaning:
-                self._text_cache.put(f"exp:{m.lemma}|{scene.sentence}", m.meaning)
-                self._text_cache.put(f"exp:{m.surface}|{scene.sentence}", m.meaning)
+
+class _SharedKeyState:
+    """여러 GeminiKeyFallback 인스턴스(Explainer / Vision OCR) 간 쿨다운·인증실패 상태 공유."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.free_blocked_until: float = 0.0
+        self.free_permanently_dead: bool = False
+
+
+SHARED_GEMINI_KEY_STATE = _SharedKeyState()
 
 
 class GeminiKeyFallback:
     """무료키 백엔드로 시도, 실패 시 쿨다운 동안 유료키로 전환 후 무료키 자동 복귀."""
 
-    def __init__(self, free, paid, cooldown_sec: float = FREE_KEY_COOLDOWN_SEC):
-        self._lock = threading.Lock()
+    def __init__(
+        self,
+        free,
+        paid,
+        cooldown_sec: float = FREE_KEY_COOLDOWN_SEC,
+        shared_state: _SharedKeyState | None = None,
+    ):
+        self._state = shared_state if shared_state is not None else _SharedKeyState()
+        self._lock = self._state.lock
         self._free = free
         self._paid = paid
         self._cooldown_sec = max(0.0, float(cooldown_sec))
-        self._free_blocked_until = 0.0
-        self._free_permanently_dead = False
+
+    @property
+    def _free_blocked_until(self) -> float:
+        return self._state.free_blocked_until
+
+    @_free_blocked_until.setter
+    def _free_blocked_until(self, val: float) -> None:
+        self._state.free_blocked_until = val
+
+    @property
+    def _free_permanently_dead(self) -> bool:
+        return self._state.free_permanently_dead
+
+    @_free_permanently_dead.setter
+    def _free_permanently_dead(self, val: bool) -> None:
+        self._state.free_permanently_dead = val
 
     @property
     def _active(self):
         with self._lock:
             if self._paid is None:
                 return self._free
-            if self._free_permanently_dead:
+            if self._state.free_permanently_dead:
                 return self._paid
-            if time.monotonic() < self._free_blocked_until:
+            if time.monotonic() < self._state.free_blocked_until:
                 return self._paid
             return self._free
 
     def run(self, fn):
         with self._lock:
             use_paid = (self._paid is not None) and (
-                self._free_permanently_dead or (time.monotonic() < self._free_blocked_until)
+                self._state.free_permanently_dead
+                or (time.monotonic() < self._state.free_blocked_until)
             )
         if use_paid:
             return fn(self._paid)
@@ -746,11 +1092,11 @@ class GeminiKeyFallback:
                 raise
             with self._lock:
                 if _is_auth_error(e):
-                    self._free_permanently_dead = True
+                    self._state.free_permanently_dead = True
                     print(f"무료키 인증 오류({e}) → 유료키로 영구 전환", file=sys.stderr)
                 else:
                     reason = "할당량 제한(429)" if _is_quota_error(e) else f"에러: {e}"
-                    self._free_blocked_until = time.monotonic() + self._cooldown_sec
+                    self._state.free_blocked_until = time.monotonic() + self._cooldown_sec
                     print(
                         f"무료키 실패({reason}) → {int(self._cooldown_sec)}초간 유료키로 전환",
                         file=sys.stderr,
@@ -766,8 +1112,11 @@ class GeminiFallbackExplainer(Explainer):
         free: Explainer,
         paid: Explainer,
         cooldown_sec: float = FREE_KEY_COOLDOWN_SEC,
+        shared_state: _SharedKeyState | None = None,
     ):
-        self._fb = GeminiKeyFallback(free, paid, cooldown_sec=cooldown_sec)
+        self._fb = GeminiKeyFallback(
+            free, paid, cooldown_sec=cooldown_sec, shared_state=shared_state
+        )
 
     def explain(self, word: str, sentence: str) -> str:
         return self._fb.run(lambda b: b.explain(word, sentence))
@@ -777,6 +1126,9 @@ class GeminiFallbackExplainer(Explainer):
 
     def analyze_image(self, image) -> SceneAnalysis:
         return self._fb.run(lambda b: b.analyze_image(image))
+
+    def analyze_image_stream(self, image, on_partial=None) -> SceneAnalysis:
+        return self._fb.run(lambda b: b.analyze_image_stream(image, on_partial=on_partial))
 
     def analyze_text(self, sentence: str) -> SceneAnalysis:
         return self._fb.run(lambda b: b.analyze_text(sentence))
@@ -833,7 +1185,9 @@ def build_explainer() -> Explainer | None:
     gemini_free = _make_gemini(os.environ.get("GEMINI_API_KEY"))
     gemini_paid = _make_gemini(os.environ.get("GEMINI_API_KEY_PAID"))
     gemini_exp: Explainer | None = (
-        GeminiFallbackExplainer(gemini_free, gemini_paid)
+        GeminiFallbackExplainer(
+            gemini_free, gemini_paid, shared_state=SHARED_GEMINI_KEY_STATE
+        )
         if (gemini_free and gemini_paid)
         else (gemini_free or gemini_paid)
     )
