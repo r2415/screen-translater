@@ -831,7 +831,8 @@ class Overlay(QWidget):
     def _render_detail_text(self, explanation: str, fallback_kanji: str = "") -> None:
         if self._is_detailed_explanation(explanation):
             parsed = parse_card_explanation(explanation)
-            kanji_txt = parsed["kanji"] or fallback_kanji
+            # 오프라인 사전(jamdict + hanja_kr.json)이 있으면 LLM의 [한자]로 덮어쓰지 않고 음독/훈독을 그대로 보존
+            kanji_txt = fallback_kanji or parsed["kanji"]
             self._d_kanji.setText(kanji_txt)
             self._d_kanji.setVisible(bool(kanji_txt))
             body_lines = []
@@ -924,7 +925,7 @@ class Overlay(QWidget):
                 self._d_llm.setText("한국어 설명: .env 에 GEMINI_API_KEY 또는 OPENAI_API_KEY 를 넣으면 표시됨")
         else:
             if brief:
-                self._d_llm.setText(f"{brief}\n⏳ 상세 설명·한자 풀이 불러오는 중…")
+                self._d_llm.setText(f"{brief}\n⏳ 상세 문맥 설명 불러오는 중…")
             else:
                 self._d_llm.setText("⏳ 문맥 설명 생성 중… (완료 시 즉시 갱신)")
             if key not in self._inflight_keys:
@@ -937,19 +938,21 @@ class Overlay(QWidget):
         self._relayout()
 
     def _format_kanji(self, text: str) -> str:
-        """KANJIDIC2 한자 분해: 한국어 음 + 음독 + 훈독(영어 뜻 제외)."""
+        """오프라인 한자 분해: 한국어 훈음(또는 음) + 음독 + 훈독(영어 뜻 제외)."""
         if not self._dict:
             return ""
         lines = []
         for k in self._dict.kanji_breakdown(text):
+            huneum = (k.get("kr_huneum") or "").strip()
             kor = "/".join(k.get("korean") or [])
+            kr_part = huneum if huneum else (f"음 {kor}" if kor else "")
             on = "/".join((k.get("on") or [])[:2])
             kun = "/".join((k.get("kun") or [])[:2])
             parts = list(
                 filter(
                     None,
                     [
-                        f"음 {kor}" if kor else "",
+                        kr_part,
                         f"音 {on}" if on else "",
                         f"訓 {kun}" if kun else "",
                     ],
@@ -1025,7 +1028,7 @@ class Overlay(QWidget):
             val = self._llm_cache.get(self._active_key) or self._brief_cache.get(self._active_key)
             if val:
                 if self._active_key in self._inflight_keys and not self._is_detailed_explanation(val):
-                    self._d_llm.setText(f"{val}\n⏳ 상세 설명·한자 풀이 불러오는 중…")
+                    self._d_llm.setText(f"{val}\n⏳ 상세 문맥 설명 불러오는 중…")
                 else:
                     self._render_detail_text(val, self._active_kanji_fallback)
                 if self._current_saved:

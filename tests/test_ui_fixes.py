@@ -394,6 +394,12 @@ def _install_qt_stubs_if_needed():
         def setFocus(self):
             pass
 
+        def grabKeyboard(self):
+            pass
+
+        def releaseKeyboard(self):
+            pass
+
         def setParent(self, _p):
             pass
 

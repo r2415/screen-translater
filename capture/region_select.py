@@ -9,10 +9,67 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
 from PIL import Image
 from PySide6.QtCore import QEventLoop, QPoint, QRect, Qt
-from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QImage, QPainter, QPen
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QGuiApplication,
+    QImage,
+    QPainter,
+    QPen,
+)
+from PySide6.QtWidgets import QApplication, QWidget
+
+_active_selector: RegionSelector | None = None
+
+
+def cancel_active_selection() -> bool:
+    """진행 중인 영역 선택기(RegionSelector)가 있으면 즉시 취소하고 True 반환."""
+    sel = _active_selector
+    if sel is None:
+        return False
+    sel.cancel()
+    return True
+
+
+def _force_foreground(widget) -> None:
+    """Windows 포그라운드 잠금을 우회해 선택기에 키보드 포커스를 최선으로 부여한다."""
+    if sys.platform != "win32" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return
+    if not hasattr(widget, "winId"):
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        fg = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = (
+            user32.GetWindowThreadProcessId(wintypes.HWND(fg), None)
+            if fg
+            else 0
+        )
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+        try:
+            user32.BringWindowToTop(wintypes.HWND(hwnd))
+            user32.SetForegroundWindow(wintypes.HWND(hwnd))
+        finally:
+            if attached:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
+    except Exception:  # noqa: BLE001, S110
+        pass
 
 
 def _qimage_to_pil(qimg: QImage) -> Image.Image:
@@ -37,24 +94,51 @@ class RegionSelector(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setGeometry(self._screen.geometry())
         self.setCursor(Qt.CursorShape.CrossCursor)
 
         self._origin = QPoint()
         self._current = QPoint()
         self._dragging = False
+        self._finished = False
+        self._keyboard_grabbed = False
         self._loop = QEventLoop()
 
         self.sel_rect: QRect | None = None        # 선택 영역 (전역 논리좌표 QRect)
         self.cropped_image: Image.Image | None = None  # 잘라낸 PIL.Image
+
+    def _release_keyboard(self) -> None:
+        if self._keyboard_grabbed:
+            self._keyboard_grabbed = False
+            if hasattr(self, "releaseKeyboard"):
+                try:
+                    self.releaseKeyboard()
+                except Exception:  # noqa: BLE001, S110
+                    pass
 
     def get_selection(self) -> QRect | None:
         """블로킹: 선택 끝날 때까지 로컬 이벤트 루프 돌고 전역 QRect(or None) 반환."""
         self.show()
         self.raise_()
         self.activateWindow()
-        self._loop.exec()
+        self.setFocus()
+        _force_foreground(self)
+        if hasattr(self, "grabKeyboard"):
+            try:
+                self.grabKeyboard()
+                self._keyboard_grabbed = True
+            except Exception:  # noqa: BLE001
+                self._keyboard_grabbed = False
+        try:
+            self._loop.exec()
+        finally:
+            self._release_keyboard()
         return self.sel_rect
+
+    def cancel(self) -> None:
+        """외부(전역 ESC 등)에서 선택을 안전하게 취소한다."""
+        self._finish(None, None)
 
     # --- paint: 동결 화면 + 딤 + 선택 영역 Spotlight ---
     def paintEvent(self, _):
@@ -137,11 +221,18 @@ class RegionSelector(QWidget):
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape:
+            if hasattr(e, "accept"):
+                e.accept()
             self._finish(None, None)
 
     def _finish(self, rect: QRect | None, img: Image.Image | None):
+        if self._finished:
+            return
+        self._finished = True
         self.sel_rect = rect
         self.cropped_image = img
+        self._release_keyboard()
+        self.hide()
         self.close()
         if self._loop.isRunning():
             self._loop.quit()
@@ -149,8 +240,17 @@ class RegionSelector(QWidget):
 
 def select_and_capture() -> tuple[Image.Image, QRect] | None:
     """영역 선택 후 (PIL.Image, 전역 QRect) 반환. 취소 시 None."""
+    global _active_selector
+    if _active_selector is not None:
+        return None
     sel = RegionSelector()
-    rect = sel.get_selection()
+    _active_selector = sel
+    try:
+        rect = sel.get_selection()
+    finally:
+        if _active_selector is sel:
+            _active_selector = None
+        QApplication.processEvents()
     if rect is None or sel.cropped_image is None:
         return None
     return sel.cropped_image, rect

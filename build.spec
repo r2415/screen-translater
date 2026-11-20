@@ -7,6 +7,7 @@
 from PyInstaller.utils.hooks import collect_all
 
 datas, binaries, hiddenimports = [], [], []
+datas += [("dictionary/hanja_kr.json", "dictionary")]
 
 # 데이터/네이티브 의존성 수집 (PySide6/mss/PIL 은 PyInstaller 기본 훅에 위임)
 for pkg in (

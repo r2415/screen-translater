@@ -10,6 +10,38 @@ DB(~/.jamdict/data/jamdict.db)는 tools/setup_jamdict_db.py 로 1회 설치.
 
 from __future__ import annotations
 
+import json
+import unicodedata
+from pathlib import Path
+
+_HANJA_KR_PATH = Path(__file__).resolve().parent / "hanja_kr.json"
+_HANJA_KR_CACHE: dict[str, str] | None = None
+
+
+def _load_hanja_kr() -> dict[str, str]:
+    global _HANJA_KR_CACHE
+    if _HANJA_KR_CACHE is None:
+        try:
+            raw = json.loads(_HANJA_KR_PATH.read_text(encoding="utf-8"))
+            _HANJA_KR_CACHE = raw if isinstance(raw, dict) else {}
+        except Exception:  # noqa: BLE001
+            _HANJA_KR_CACHE = {}
+    return _HANJA_KR_CACHE
+
+
+def lookup_kanji_kr(ch: str) -> str:
+    """오프라인 한국어 한자 훈음 조회 (예: '裏' -> '속 리', 일본 신자체 지원)."""
+    if not ch or len(ch) != 1:
+        return ""
+    table = _load_hanja_kr()
+    val = table.get(ch)
+    if val:
+        return val
+    nfkc = unicodedata.normalize("NFKC", ch)
+    if nfkc != ch:
+        return table.get(nfkc, "")
+    return ""
+
 
 def _is_kanji(ch: str) -> bool:
     return "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf"
@@ -30,17 +62,31 @@ class Dictionary:
             return False
 
     def kanji_info(self, ch: str) -> dict | None:
-        """한 글자 → {literal, on, kun, korean, meanings}. 없으면 None."""
+        """한 글자 → {literal, on, kun, korean, kr_huneum, meanings}. 없으면 None."""
         if ch in self._kanji_cache:
             return self._kanji_cache[ch]
+        kr_huneum = lookup_kanji_kr(ch)
         try:
             res = self._jam.lookup(ch, lookup_chars=True, lookup_ne=False)
         except Exception:
             return None  # 일시적 오류는 캐시하지 않음 (복구 후 재조회 가능)
         if not res.chars:
+            if kr_huneum:
+                info = {
+                    "literal": ch,
+                    "on": [],
+                    "kun": [],
+                    "korean": [],
+                    "kr_huneum": kr_huneum,
+                    "meanings": [],
+                }
+                self._kanji_cache[ch] = info
+                return info
             self._kanji_cache[ch] = None  # 안정적 '없음'은 캐시
             return None
         c = res.chars[0]
+        if not kr_huneum and c.literal != ch:
+            kr_huneum = lookup_kanji_kr(c.literal)
         on: list[str] = []
         kun: list[str] = []
         kor: list[str] = []
@@ -57,6 +103,7 @@ class Dictionary:
             "on": on,
             "kun": kun,
             "korean": kor,
+            "kr_huneum": kr_huneum,
             "meanings": meanings,
         }
         self._kanji_cache[ch] = info

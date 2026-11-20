@@ -17,6 +17,7 @@ from PySide6.QtCore import QRect
 from PySide6.QtWidgets import QApplication
 
 import llm.backend as llm_backend
+from dictionary.lookup import Dictionary, lookup_kanji_kr
 from llm.backend import (
     BATCH_EXPLAIN_PROMPT,
     DETAIL_EXPLAIN_PROMPT,
@@ -488,6 +489,120 @@ class KoreanOnlyOutputTests(unittest.TestCase):
 
         self.assertEqual(ov._d_llm.text(), "배신")
         self.assertNotIn("실패", ov._d_llm.text())
+        ov.close()
+
+    def test_dictionary_offline_korean_huneum_and_shinjitai_at_zero_ms(self) -> None:
+        expected = {
+            "裏": "속 리",
+            "切": "끊을 절",
+            "学": "배울 학",
+            "国": "나라 국",
+            "体": "몸 체",
+            "帰": "돌아갈 귀",
+            "読": "읽을 독",
+            "駅": "역 역",
+            "食": "먹을 식",
+            "金": "쇠 금",
+            "楽": "즐길 락",
+            "枠": "틀 (국자)",
+        }
+        for ch, huneum in expected.items():
+            self.assertEqual(lookup_kanji_kr(ch), huneum, f"mismatch for {ch}")
+
+        # Verify Dictionary.kanji_info integration (works even if jamdict char missing via mock or real db)
+        d = Dictionary()
+        if d.available():
+            info = d.kanji_info("裏")
+            self.assertIsNotNone(info)
+            self.assertEqual(info["kr_huneum"], "속 리")
+            self.assertIn("リ", info["on"])
+            self.assertIn("うら", info["kun"])
+
+        dict_mock = MagicMock()
+        dict_mock.kanji_breakdown.return_value = [
+            {
+                "literal": "裏",
+                "kr_huneum": lookup_kanji_kr("裏"),
+                "korean": ["리"],
+                "on": ["リ"],
+                "kun": ["うら"],
+                "meanings": ["back"],
+            }
+        ]
+        ov = Overlay(dictionary=dict_mock, explainer=None)
+        m = Morpheme(surface="裏", lemma="裏", reading="うら", pos="名詞", meaning="뒤")
+        ov.show_result("裏だ", [m], QRect(0, 0, 200, 60), translation="뒤다")
+        ov._on_chip_clicked(m)
+        self._app.processEvents()
+
+        self.assertEqual(ov._d_kanji.text(), "裏   속 리  ·  音 リ  ·  訓 うら")
+        self.assertNotIn("back", ov._d_kanji.text())
+        ov.close()
+
+    def test_overlay_detail_response_does_not_overwrite_jamdict_kanji_readings(self) -> None:
+        gate = threading.Event()
+        done_evt = threading.Event()
+        # Deliberately altered LLM [한자] readings that must NOT overwrite jamdict/offline kanji
+        llm_detail = (
+            "[핵심] 배신, 배반\n"
+            "[문맥] 믿음을 저버린 행위를 비난하는 표현\n"
+            "[한자] 裏(뒤 이 · 音 イ · 訓 ばっく)"
+        )
+
+        class _DetailExplainer(Explainer):
+            def explain(self, word: str, sentence: str) -> str:
+                return ""
+
+            def translate(self, sentence: str) -> str:
+                return ""
+
+            def explain_detail(self, word: str, sentence: str) -> str:
+                gate.wait(timeout=2.0)
+                return llm_detail
+
+        dict_mock = MagicMock()
+        dict_mock.kanji_breakdown.return_value = [
+            {
+                "literal": "裏",
+                "kr_huneum": "속 리",
+                "korean": ["리"],
+                "on": ["リ"],
+                "kun": ["うら"],
+                "meanings": ["back"],
+            }
+        ]
+
+        ov = Overlay(dictionary=dict_mock, explainer=_DetailExplainer())
+        orig_on_done = ov._on_llm_done
+
+        def _spy_done(key: str, text: str, ok: bool) -> None:
+            orig_on_done(key, text, ok)
+            done_evt.set()
+
+        ov._llm_sig.done.disconnect()
+        ov._llm_sig.done.connect(_spy_done)
+
+        m = Morpheme(surface="裏切り", lemma="裏切り", reading="うらぎり", pos="名詞", meaning="배신")
+        ov.show_result("裏切り", [m], QRect(0, 0, 300, 60), translation="배신")
+        ov._on_chip_clicked(m)
+        self._app.processEvents()
+
+        # At t=0ms before LLM finishes: already has 속 리 + 音 リ + 訓 うら
+        self.assertEqual(ov._d_kanji.text(), "裏   속 리  ·  音 リ  ·  訓 うら")
+
+        gate.set()
+        deadline = time.monotonic() + 2.0
+        while not done_evt.is_set() and time.monotonic() < deadline:
+            self._app.processEvents()
+            time.sleep(0.01)
+        self._app.processEvents()
+        self.assertTrue(done_evt.is_set())
+
+        # After LLM detail completes: jamdict readings MUST NOT be overwritten
+        self.assertEqual(ov._d_kanji.text(), "裏   속 리  ·  音 リ  ·  訓 うら")
+        self.assertNotIn("ばっく", ov._d_kanji.text())
+        self.assertIn("[핵심] 배신, 배반", ov._d_llm.text())
+        self.assertIn("[문맥] 믿음을 저버린", ov._d_llm.text())
         ov.close()
 
 
