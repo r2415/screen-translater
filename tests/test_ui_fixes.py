@@ -197,6 +197,7 @@ def _install_qt_stubs_if_needed():
         class WidgetAttribute:
             WA_TranslucentBackground = 1
             WA_Hover = 2
+            WA_TransparentForMouseEvents = 3
 
         class FocusPolicy:
             StrongFocus = 1
@@ -213,6 +214,9 @@ def _install_qt_stubs_if_needed():
             SizeHorCursor = 4
             SizeBDiagCursor = 5
             SizeFDiagCursor = 6
+            OpenHandCursor = 7
+            ClosedHandCursor = 8
+            SizeAllCursor = 9
 
         class ScrollBarPolicy:
             ScrollBarAsNeeded = 0

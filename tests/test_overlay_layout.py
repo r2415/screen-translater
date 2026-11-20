@@ -214,6 +214,78 @@ class OverlayWideLayoutTests(unittest.TestCase):
     def test_stylesheet_has_no_unsupported_box_shadow(self) -> None:
         self.assertNotIn("box-shadow", overlay_mod._STYLE)
 
+    def test_title_bar_drag_moves_overlay(self) -> None:
+        ov = Overlay()
+        rect = QRect(100, 300, 700, 100)
+        morphs = self._make_morphs(4)
+        p1, p2 = _patch_screen(QRect(0, 0, 1920, 1040))
+        with p1, p2:
+            ov.show_result("移動バーテスト", morphs, rect, translation="이동 바 테스트")
+            self._app.processEvents()
+            self.assertTrue(hasattr(ov, "_title_bar"))
+            self.assertTrue(ov._title_bar.isVisible())
+            self.assertGreaterEqual(ov._title_bar.height(), 24)
+
+            orig_pos = ov.pos()
+            orig_size = ov.size()
+            ov._begin_move(QPoint(500, 300))
+            ov._update_move(QPoint(640, 385))
+            ov._end_move()
+            self._app.processEvents()
+
+            self.assertEqual(ov.pos(), QPoint(orig_pos.x() + 140, orig_pos.y() + 85))
+            self.assertEqual(ov.size(), orig_size)
+
+            ov.show_loading(rect)
+            self._app.processEvents()
+            self.assertTrue(ov._title_bar.isVisible())
+        ov.close()
+
+    def test_history_navigation_preserves_position_and_width(self) -> None:
+        ov = Overlay()
+        morphs1 = self._make_morphs(2)
+        morphs2 = self._make_morphs(12)
+        p1, p2 = _patch_screen(QRect(0, 0, 1920, 1040))
+        with p1, p2:
+            ov.show_result(
+                "最初の文",
+                morphs1,
+                QRect(80, 120, 700, 90),
+                translation="첫 번째 문장",
+            )
+            ov.show_result(
+                "二番目の少し長い文テスト",
+                morphs2,
+                QRect(450, 620, 950, 100),
+                translation="두 번째 조금 긴 문장 테스트",
+            )
+            self._app.processEvents()
+
+            ov.move(320, 210)
+            self._app.processEvents()
+            before_pos = ov.pos()
+            before_w = ov.width()
+
+            self.assertTrue(ov.show_prev_history())
+            self._app.processEvents()
+            self.assertEqual(ov.pos(), before_pos)
+            self.assertEqual(ov.width(), before_w)
+
+            self.assertTrue(ov.show_next_history())
+            self._app.processEvents()
+            self.assertEqual(ov.pos(), before_pos)
+            self.assertEqual(ov.width(), before_w)
+
+            ov.hide()
+            self.assertTrue(ov.show_last_result())
+            self._app.processEvents()
+            self.assertTrue(ov.isVisible())
+            self.assertGreaterEqual(ov.x(), 0)
+            self.assertGreaterEqual(ov.y(), 0)
+            self.assertLessEqual(ov.x() + ov.width(), 1920)
+            self.assertLessEqual(ov.y() + ov.height(), 1040)
+        ov.close()
+
 
 if __name__ == "__main__":
     unittest.main()

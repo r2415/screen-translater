@@ -44,10 +44,12 @@ MIN_AUTO_WIDTH_RATIO = 0.55
 MAX_AUTO_WIDTH_RATIO = 0.88
 MAX_HEIGHT_RATIO = 0.85
 SCREEN_MARGIN = 12
-RESIZE_MARGIN = 8
+RESIZE_MARGIN = 6
 
 _STYLE = """
 #card { background: rgba(18,22,34,242); border: 1px solid rgba(100,140,240,110); border-radius: 16px; }
+#titleBar { background: rgba(255,255,255,10); border-bottom: 1px solid rgba(122,162,247,45); border-top-left-radius: 10px; border-top-right-radius: 10px; }
+#dragHint { color: rgba(154,165,206,155); font-size: 12px; font-family:'Malgun Gothic',sans-serif; background: transparent; }
 #sentence { color:#ffffff; font-size:19px; font-weight:600; font-family:'Yu Gothic UI','Meiryo',sans-serif; line-height: 1.5; }
 #transText { color:#7dcfff; font-size:16px; font-weight:500; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; padding: 2px 0; }
 #closeBtn { background: transparent; color: #9aa5ce; border: 1px solid transparent; border-radius: 6px; font-size: 14px; font-weight: bold; padding: 0; }
@@ -197,6 +199,44 @@ class _ClickableChip(QFrame):
             handler(e)
 
 
+class _DragBar(QFrame):
+    """상단 창 이동 드래그 바."""
+
+    def __init__(self, overlay: Overlay):
+        super().__init__()
+        self._overlay = overlay
+        self.setObjectName("titleBar")
+        if hasattr(self, "setFixedHeight"):
+            self.setFixedHeight(28)
+        cs = getattr(Qt, "CursorShape", None)
+        hand = getattr(cs, "OpenHandCursor", None) or getattr(cs, "SizeAllCursor", None)
+        if hand is not None:
+            self.setCursor(hand)
+        self.setToolTip("드래그하여 창 이동")
+
+    def mousePressEvent(self, e):
+        if e is not None and e.button() == Qt.MouseButton.LeftButton:
+            self._overlay._begin_move(self._overlay._event_global_pos(e))
+            closed = getattr(getattr(Qt, "CursorShape", None), "ClosedHandCursor", None)
+            if closed is not None:
+                self.setCursor(closed)
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if e is not None and (e.buttons() & Qt.MouseButton.LeftButton):
+            self._overlay._update_move(self._overlay._event_global_pos(e))
+            e.accept()
+
+    def mouseReleaseEvent(self, e):
+        self._overlay._end_move()
+        cs = getattr(Qt, "CursorShape", None)
+        hand = getattr(cs, "OpenHandCursor", None) or getattr(cs, "SizeAllCursor", None)
+        if hand is not None:
+            self.setCursor(hand)
+        if e is not None:
+            e.accept()
+
+
 class _ResizeGrip(QLabel):
     """우하단 모서리 리사이즈 핸들(드래그로 크기 조절, 더블클릭으로 자동 크기 복원)."""
 
@@ -301,17 +341,19 @@ class Overlay(QWidget):
         outer.addWidget(self._card)
 
         v = QVBoxLayout(self._card)
-        v.setContentsMargins(16, 12, 16, 10)
+        v.setContentsMargins(14, 6, 14, 10)
         v.setSpacing(8)
 
-        # 1) 상단 일본어 원문 + 우상단 닫기 버튼
-        header_row = QHBoxLayout()
-        header_row.setContentsMargins(0, 0, 0, 0)
-        header_row.setSpacing(8)
-        self._text = QLabel()
-        self._text.setObjectName("sentence")
-        self._text.setWordWrap(True)
-        self._text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        # 0) 상단 이동 드래그 바 + 닫기 버튼
+        self._title_bar = _DragBar(self)
+        tb_lay = QHBoxLayout(self._title_bar)
+        tb_lay.setContentsMargins(10, 0, 6, 0)
+        tb_lay.setSpacing(6)
+        drag_hint = QLabel("⋮⋮  드래그하여 이동")
+        drag_hint.setObjectName("dragHint")
+        transp_attr = getattr(Qt.WidgetAttribute, "WA_TransparentForMouseEvents", None)
+        if transp_attr is not None:
+            drag_hint.setAttribute(transp_attr, True)
 
         self._close_btn = QPushButton("✕")
         self._close_btn.setObjectName("closeBtn")
@@ -319,12 +361,20 @@ class Overlay(QWidget):
         self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         if hasattr(self._close_btn, "setFixedSize"):
-            self._close_btn.setFixedSize(28, 28)
+            self._close_btn.setFixedSize(24, 24)
         self._close_btn.clicked.connect(self._on_close_clicked)
 
-        header_row.addWidget(self._text, 1)
-        header_row.addWidget(self._close_btn, 0, Qt.AlignmentFlag.AlignTop)
-        v.addLayout(header_row)
+        tb_lay.addWidget(drag_hint)
+        tb_lay.addStretch()
+        tb_lay.addWidget(self._close_btn)
+        v.addWidget(self._title_bar)
+
+        # 1) 상단 일본어 원문 (전체 폭)
+        self._text = QLabel()
+        self._text.setObjectName("sentence")
+        self._text.setWordWrap(True)
+        self._text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        v.addWidget(self._text)
 
         # 2) 한국어 번역 라벨 (원샷 모드에선 즉시 표시, 오프라인/온디맨드에선 버튼으로 요청)
         self._trans_label = QLabel()
@@ -496,6 +546,7 @@ class Overlay(QWidget):
         self._cancelled = False
         self._partial_sentence = ""
         self._last_anchor_rect = rect
+        self._title_bar.show()
         self._text.setText("<span style='color:#7aa2f7;font-size:18px;'>⚡ <b>인식 및 번역 중…</b></span>")
         self._trans_label.clear()
         self._trans_label.hide()
@@ -538,12 +589,14 @@ class Overlay(QWidget):
             self._is_loading = False
             self._cancelled = False
             return
+        was_visible = self.isVisible()
         self._is_loading = False
         self._cancelled = False
         self._partial_sentence = ""
         self._sentence = text
         self._current_morphs = list(morphs)
         self._last_anchor_rect = rect
+        self._title_bar.show()
 
         if not _from_history and text.strip():
             entry = {
@@ -632,7 +685,10 @@ class Overlay(QWidget):
             if hasattr(chip, "ensurePolished"):
                 chip.ensurePolished()
 
-        self._place(rect)
+        if _from_history and was_visible:
+            self._relayout(recompute_width=False)
+        else:
+            self._place(rect)
         self.show()
         self.raise_()
         self.activateWindow()
@@ -1223,9 +1279,10 @@ class Overlay(QWidget):
 
     def _compute_desired_height(self, target_w: int, sg: QRect | None) -> int:
         _, _, min_h, max_h = self._size_bounds_for_screen(sg)
-        content_w = max(180, target_w - 36)
+        content_w = max(180, target_w - 32)
 
-        sent_h = max(30, self._height_for_width(self._text, max(140, content_w - 38)))
+        title_h = 28 if self._widget_shown(self._title_bar) else 0
+        sent_h = max(30, self._height_for_width(self._text, content_w))
         trans_h = self._height_for_width(self._trans_label, content_w)
         toolbar_visible = any(
             self._widget_shown(b)
@@ -1263,18 +1320,19 @@ class Overlay(QWidget):
 
         grip_h = 16 if self._widget_shown(self._resize_grip) else 0
         visible_sections = sum(
-            1 for h in (sent_h, trans_h, toolbar_h, body_h, grip_h) if h > 0
+            1 for h in (title_h, sent_h, trans_h, toolbar_h, body_h, grip_h) if h > 0
         )
         spacings = max(0, visible_sections - 1) * 8
-        total_h = 24 + sent_h + trans_h + toolbar_h + body_h + grip_h + spacings + 10
+        total_h = 16 + title_h + sent_h + trans_h + toolbar_h + body_h + grip_h + spacings + 10
         return max(min_h, min(total_h, max_h))
 
     def _relayout(self, recompute_width: bool = False):
-        anchor_pt = (
-            self._last_anchor_rect.center()
-            if self._last_anchor_rect is not None
-            else self.geometry().center()
-        )
+        if self.isVisible() and self.width() > 0:
+            anchor_pt = self.geometry().center()
+        elif self._last_anchor_rect is not None:
+            anchor_pt = self._last_anchor_rect.center()
+        else:
+            anchor_pt = None
         sg = self._screen_bounds_for_point(anchor_pt)
         if sg is None:
             self.layout().activate()
@@ -1397,6 +1455,17 @@ class Overlay(QWidget):
             return e.globalPos()
         return QPoint(0, 0)
 
+    def _begin_move(self, global_pos: QPoint) -> None:
+        self._resize_edges = set()
+        self._drag_off = global_pos - self.frameGeometry().topLeft()
+
+    def _update_move(self, global_pos: QPoint) -> None:
+        if self._drag_off is not None:
+            self.move(global_pos - self._drag_off)
+
+    def _end_move(self) -> None:
+        self._drag_off = None
+
     def _begin_resize(self, edges: set[str], e) -> None:
         self._resize_edges = set(edges)
         self._resize_start_global = self._event_global_pos(e)
@@ -1488,7 +1557,7 @@ class Overlay(QWidget):
             if edges:
                 self._begin_resize(edges, e)
             else:
-                self._drag_off = self._event_global_pos(e) - self.frameGeometry().topLeft()
+                self._begin_move(self._event_global_pos(e))
             e.accept()
 
     def mouseMoveEvent(self, e):
@@ -1497,14 +1566,14 @@ class Overlay(QWidget):
             e.accept()
             return
         if self._drag_off is not None and (e.buttons() & Qt.MouseButton.LeftButton):
-            self.move(self._event_global_pos(e) - self._drag_off)
+            self._update_move(self._event_global_pos(e))
             e.accept()
             return
         self._update_hover_cursor(self._event_local_pos(e))
 
     def mouseReleaseEvent(self, e):
         self._end_resize()
-        self._drag_off = None
+        self._end_move()
 
     def keyPressEvent(self, e):
         k = e.key()
