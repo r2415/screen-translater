@@ -59,6 +59,18 @@ PROMPT = (
     "문장: {sentence}"
 )
 
+DETAIL_EXPLAIN_PROMPT = (
+    "일본어 단어/구절 '{word}'가 다음 문장에서 어떤 의미와 뉘앙스로 쓰였는지 한국어로 자세히 풀어줘.\n"
+    "규칙:\n"
+    "- 반드시 일본어와 한국어만 사용하라. 영어 단어·영문 사전 뜻·괄호 영문 병기·로마자·강조 기호(*, **)는 절대 쓰지 마라.\n"
+    "- 반드시 아래 형식의 태그를 줄바꿈으로 구분해 출력하라:\n"
+    "[핵심] 단어의 대표 한국어 뜻 1~3개 (사전식, 쉼표 구분)\n"
+    "[문맥] 주어진 문장에서의 구체적인 의미, 뉘앙스, 활용/어감 설명 (1~2줄)\n"
+    "[한자] 단어에 한자가 포함된 경우에만 각 한자를 '한자(한국어 훈음 · 音 음독 · 訓 훈독)' 형식으로 풀이 "
+    "(예: 裏(속 리 · 音 リ · 訓 うら) · 切(끊을 절 · 音 セツ/サイ · 訓 きる)). 한자가 없으면 [한자] 줄은 생략하라.\n"
+    "문장: {sentence}"
+)
+
 TRANSLATE_PROMPT = (
     "다음 일본어 문장을 자연스러운 한국어로 번역해줘. 번역문만, 1~2줄로.\n"
     "영어 단어·영문 병기·로마자·**, * 같은 강조 표시나 부연 설명은 절대 쓰지 마.\n"
@@ -488,6 +500,10 @@ class Explainer(ABC):
     @abstractmethod
     def explain(self, word: str, sentence: str) -> str: ...
 
+    def explain_detail(self, word: str, sentence: str) -> str:
+        """단어의 핵심 뜻 + 문맥 뉘앙스 + 한자 훈음/음독/훈독을 포함한 상세 설명 반환."""
+        return self.explain(word, sentence)
+
     @abstractmethod
     def translate(self, sentence: str) -> str: ...
 
@@ -509,6 +525,10 @@ class Explainer(ABC):
 
     def get_cached_explanation(self, word: str, sentence: str) -> str | None:
         """캐시에 이미 적재된 한국어 설명이 있으면 동기 반환, 없으면 None."""
+        return None
+
+    def get_cached_detail_explanation(self, word: str, sentence: str) -> str | None:
+        """캐시에 이미 적재된 상세(핵심·문맥·한자) 설명이 있으면 동기 반환, 없으면 None."""
         return None
 
     def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
@@ -677,46 +697,7 @@ class _CachedTextExplainer(Explainer):
     @abstractmethod
     def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str: ...
 
-    def explain(self, word: str, sentence: str) -> str:
-        cache_key = f"exp:{word}|{sentence}"
-        cached = self._text_cache.get(cache_key)
-        if isinstance(cached, str) and cached:
-            return cached
-        if self._persistent_cache is not None:
-            persisted = self._persistent_cache.get_text(cache_key)
-            if persisted:
-                self._text_cache.put(cache_key, persisted)
-                return persisted
-        res = strip_english_glosses(
-            self._call_text_llm(PROMPT.format(word=word, sentence=sentence), json_mode=False)
-        )
-        if res:
-            self._text_cache.put(cache_key, res)
-            if self._persistent_cache is not None:
-                self._persistent_cache.put_text(cache_key, res)
-        return res
-
-    def translate(self, sentence: str) -> str:
-        cache_key = f"tr:{sentence}"
-        cached = self._text_cache.get(cache_key)
-        if isinstance(cached, str) and cached:
-            return cached
-        if self._persistent_cache is not None:
-            persisted = self._persistent_cache.get_text(cache_key)
-            if persisted:
-                self._text_cache.put(cache_key, persisted)
-                return persisted
-        res = strip_english_glosses(
-            self._call_text_llm(TRANSLATE_PROMPT.format(sentence=sentence), json_mode=False)
-        )
-        if res:
-            self._text_cache.put(cache_key, res)
-            if self._persistent_cache is not None:
-                self._persistent_cache.put_text(cache_key, res)
-        return res
-
-    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
-        key = f"exp:{word}|{sentence}"
+    def _get_cached_text(self, key: str) -> str | None:
         cached = self._text_cache.get(key)
         if isinstance(cached, str) and cached:
             return cached
@@ -726,6 +707,54 @@ class _CachedTextExplainer(Explainer):
                 self._text_cache.put(key, persisted)
                 return persisted
         return None
+
+    def _put_cached_text(self, key: str, value: str) -> None:
+        if not value:
+            return
+        self._text_cache.put(key, value)
+        if self._persistent_cache is not None:
+            self._persistent_cache.put_text(key, value)
+
+    def explain(self, word: str, sentence: str) -> str:
+        cache_key = f"exp:{word}|{sentence}"
+        cached = self._get_cached_text(cache_key)
+        if cached:
+            return cached
+        res = strip_english_glosses(
+            self._call_text_llm(PROMPT.format(word=word, sentence=sentence), json_mode=False)
+        )
+        self._put_cached_text(cache_key, res)
+        return res
+
+    def explain_detail(self, word: str, sentence: str) -> str:
+        cache_key = f"detail:{word}|{sentence}"
+        cached = self._get_cached_text(cache_key)
+        if cached:
+            return cached
+        res = strip_english_glosses(
+            self._call_text_llm(
+                DETAIL_EXPLAIN_PROMPT.format(word=word, sentence=sentence), json_mode=False
+            )
+        )
+        self._put_cached_text(cache_key, res)
+        return res
+
+    def translate(self, sentence: str) -> str:
+        cache_key = f"tr:{sentence}"
+        cached = self._get_cached_text(cache_key)
+        if cached:
+            return cached
+        res = strip_english_glosses(
+            self._call_text_llm(TRANSLATE_PROMPT.format(sentence=sentence), json_mode=False)
+        )
+        self._put_cached_text(cache_key, res)
+        return res
+
+    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
+        return self._get_cached_text(f"exp:{word}|{sentence}")
+
+    def get_cached_detail_explanation(self, word: str, sentence: str) -> str | None:
+        return self._get_cached_text(f"detail:{word}|{sentence}")
 
     def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
         sentence = (sentence or "").strip()
@@ -1194,6 +1223,9 @@ class GeminiFallbackExplainer(Explainer):
     def explain(self, word: str, sentence: str) -> str:
         return self._fb.run(lambda b: b.explain(word, sentence))
 
+    def explain_detail(self, word: str, sentence: str) -> str:
+        return self._fb.run(lambda b: b.explain_detail(word, sentence))
+
     def translate(self, sentence: str) -> str:
         return self._fb.run(lambda b: b.translate(sentence))
 
@@ -1217,6 +1249,14 @@ class GeminiFallbackExplainer(Explainer):
         res = free_fn(word, sentence) if free_fn else None
         if not res and self._fb._paid:
             paid_fn = getattr(self._fb._paid, "get_cached_explanation", None)
+            res = paid_fn(word, sentence) if paid_fn else None
+        return res
+
+    def get_cached_detail_explanation(self, word: str, sentence: str) -> str | None:
+        free_fn = getattr(self._fb._free, "get_cached_detail_explanation", None)
+        res = free_fn(word, sentence) if free_fn else None
+        if not res and self._fb._paid:
+            paid_fn = getattr(self._fb._paid, "get_cached_detail_explanation", None)
             res = paid_fn(word, sentence) if paid_fn else None
         return res
 

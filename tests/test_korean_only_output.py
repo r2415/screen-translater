@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -17,13 +19,16 @@ from PySide6.QtWidgets import QApplication
 import llm.backend as llm_backend
 from llm.backend import (
     BATCH_EXPLAIN_PROMPT,
+    DETAIL_EXPLAIN_PROMPT,
     ONE_SHOT_TEXT_PROMPT,
     ONE_SHOT_VISION_PROMPT,
     PROMPT,
     SYSTEM_INSTRUCTION,
     TRANSLATE_PROMPT,
     VOCAB_REFINE_PROMPT,
+    Explainer,
     GeminiExplainer,
+    GeminiFallbackExplainer,
     OpenAICompatExplainer,
     RefinedEntry,
     parse_refine_json,
@@ -323,6 +328,167 @@ class KoreanOnlyOutputTests(unittest.TestCase):
                 session.close()
             finally:
                 store.close()
+
+    def test_explain_detail_uses_structured_kanji_prompt_and_caches_separately(self) -> None:
+        for token in ("[핵심]", "[문맥]", "[한자]", "음독", "훈독", "영어"):
+            self.assertIn(token, DETAIL_EXPLAIN_PROMPT)
+
+        recorded: list[dict] = []
+        raw_detail = (
+            "[핵심] 배신, 배반 (betrayal)\n"
+            "[문맥] 믿음을 저버린 행위를 강하게 비난하는 표현\n"
+            "[한자] 裏(속 리 · 音 リ · 訓 うら) · 切(끊을 절 · 音 セツ · 訓 きる)"
+        )
+        with patch.dict(sys.modules, _fake_google_modules_recording(recorded)):
+            expl = GeminiExplainer(api_key="k", model="m")
+            expl._gen = MagicMock(return_value=raw_detail)
+            expl._text_cache.put("exp:裏切り|裏切りは許さない", "배신")
+
+            res1 = expl.explain_detail("裏切り", "裏切りは許さない")
+            self.assertIn("[핵심] 배신, 배반", res1)
+            self.assertNotIn("betrayal", res1)
+            self.assertIn("音 リ", res1)
+            self.assertIn("訓 うら", res1)
+            self.assertEqual(expl._gen.call_count, 1)
+
+            res2 = expl.explain_detail("裏切り", "裏切りは許さない")
+            self.assertEqual(res2, res1)
+            self.assertEqual(expl._gen.call_count, 1)
+            self.assertEqual(
+                expl.get_cached_detail_explanation("裏切り", "裏切りは許さない"),
+                res1,
+            )
+
+        free = MagicMock()
+        paid = MagicMock()
+        free.explain_detail.return_value = "[핵심] 꽃"
+        fb = GeminiFallbackExplainer(free, paid)
+        self.assertEqual(fb.explain_detail("花", "花が咲く"), "[핵심] 꽃")
+        free.explain_detail.assert_called_once_with("花", "花が咲く")
+
+    def test_overlay_chip_click_fetches_detail_explanation_and_renders_kanji_on_kun(self) -> None:
+        gate = threading.Event()
+        done_evt = threading.Event()
+        detail_text = (
+            "[핵심] 배신, 배반\n"
+            "[문맥] 동료를 저버림에 대한 분노를 담은 표현\n"
+            "[한자] 裏(속 리 · 音 リ · 訓 うら) · 切(끊을 절 · 音 セツ · 訓 きる)"
+        )
+
+        class _DetailExplainer(Explainer):
+            def __init__(self) -> None:
+                self.calls = 0
+                self._cache: dict[str, str] = {}
+
+            def explain(self, word: str, sentence: str) -> str:
+                return ""
+
+            def translate(self, sentence: str) -> str:
+                return ""
+
+            def get_cached_detail_explanation(self, word: str, sentence: str) -> str | None:
+                return self._cache.get(f"{word}|{sentence}")
+
+            def explain_detail(self, word: str, sentence: str) -> str:
+                self.calls += 1
+                gate.wait(timeout=2.0)
+                self._cache[f"{word}|{sentence}"] = detail_text
+                return detail_text
+
+        expl = _DetailExplainer()
+        ov = Overlay(dictionary=None, explainer=expl)
+        orig_on_done = ov._on_llm_done
+
+        def _spy_done(key: str, text: str, ok: bool) -> None:
+            orig_on_done(key, text, ok)
+            done_evt.set()
+
+        ov._on_llm_done = _spy_done
+        ov._llm_sig.done.disconnect()
+        ov._llm_sig.done.connect(_spy_done)
+
+        m = Morpheme(
+            surface="裏切り",
+            lemma="裏切り",
+            reading="うらぎり",
+            pos="名詞",
+            meaning="배신",
+        )
+        ov.show_result(
+            "裏切りは許さない",
+            [m],
+            QRect(0, 0, 400, 80),
+            translation="배신은 용서하지 않아",
+        )
+        ov._on_chip_clicked(m)
+        self._app.processEvents()
+
+        self.assertIn("배신", ov._d_llm.text())
+        self.assertIn("⏳", ov._d_llm.text())
+
+        gate.set()
+        deadline = time.monotonic() + 2.0
+        while not done_evt.is_set() and time.monotonic() < deadline:
+            self._app.processEvents()
+            time.sleep(0.01)
+        self.assertTrue(done_evt.is_set())
+        self._app.processEvents()
+
+        self.assertTrue(ov._d_kanji.isVisible())
+        self.assertIn("裏(속 리 · 音 リ · 訓 うら)", ov._d_kanji.text())
+        self.assertIn("[핵심] 배신, 배반", ov._d_llm.text())
+        self.assertIn("[문맥] 동료를 저버림", ov._d_llm.text())
+        self.assertNotIn("[한자]", ov._d_llm.text())
+        self.assertIn("[한자]", ov._current_saved.explanation)
+
+        # Second click hits cache immediately with 0 extra explain_detail calls
+        ov._on_chip_clicked(m)
+        self._app.processEvents()
+        self.assertEqual(expl.calls, 1)
+        ov.close()
+
+    def test_overlay_detail_failure_falls_back_to_brief_meaning(self) -> None:
+        done_evt = threading.Event()
+
+        class _FailExplainer(Explainer):
+            def explain(self, word: str, sentence: str) -> str:
+                raise RuntimeError("network")
+
+            def translate(self, sentence: str) -> str:
+                return ""
+
+            def explain_detail(self, word: str, sentence: str) -> str:
+                raise RuntimeError("network")
+
+        ov = Overlay(dictionary=None, explainer=_FailExplainer())
+        orig_on_done = ov._on_llm_done
+
+        def _spy_done(key: str, text: str, ok: bool) -> None:
+            orig_on_done(key, text, ok)
+            done_evt.set()
+
+        ov._llm_sig.done.disconnect()
+        ov._llm_sig.done.connect(_spy_done)
+
+        m = Morpheme(
+            surface="裏切り",
+            lemma="裏切り",
+            reading="うらぎり",
+            pos="名詞",
+            meaning="배신",
+        )
+        ov.show_result("裏切りだ", [m], QRect(0, 0, 400, 80), translation="배신이다")
+        ov._on_chip_clicked(m)
+        deadline = time.monotonic() + 2.0
+        while not done_evt.is_set() and time.monotonic() < deadline:
+            self._app.processEvents()
+            time.sleep(0.01)
+        self.assertTrue(done_evt.is_set())
+        self._app.processEvents()
+
+        self.assertEqual(ov._d_llm.text(), "배신")
+        self.assertNotIn("실패", ov._d_llm.text())
+        ov.close()
 
 
 if __name__ == "__main__":

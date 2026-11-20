@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from morph.tokenizer import format_inline_furigana, merge_morphemes
+from review.card import parse_card_explanation
 from review.store import Saved
 
 _PUNCT_POS = {"補助記号", "記号", "空白"}
@@ -291,6 +292,8 @@ class Overlay(QWidget):
         self._sentence = ""
         self._last_anchor_rect: QRect | None = None
         self._llm_cache: dict[str, str] = {}
+        self._brief_cache: dict[str, str] = {}
+        self._active_kanji_fallback: str = ""
         self._trans_cache: dict[str, str] = {}      # 문장 전체 번역 (문장 → 한국어)
         self._active_key = ""
         self._current_saved: Saved | None = None    # 현재 패널에 표시된 단어(추가 후보)
@@ -673,10 +676,15 @@ class Overlay(QWidget):
             display_morphs = list(morphs)
 
         for m in display_morphs:
-            # 원샷 분석에서 넘어온 단어별 한국어 설명이 있으면 캐시에 즉시 적재 (클릭 대기시간 0초)
+            # 원샷 분석에서 넘어온 단어별 요약 설명은 즉시 미리보기용(_brief_cache)에 적재하고,
+            # 이미 구조화된 상세 풀이인 경우에만 _llm_cache에 적재한다.
             pre_meaning = getattr(m, "meaning", "")
             if pre_meaning:
-                self._llm_cache[f"{m.lemma}|{text}"] = pre_meaning
+                m_key = f"{m.lemma}|{text}"
+                if self._is_detailed_explanation(pre_meaning):
+                    self._llm_cache[m_key] = pre_meaning
+                else:
+                    self._brief_cache[m_key] = pre_meaning
             is_saved = bool(m.lemma and m.lemma in saved_lemmas)
             chip = self._make_chip(m, is_saved=is_saved)
             self._chips.append(chip)
@@ -816,6 +824,27 @@ class Overlay(QWidget):
         self._highlight_selected_chip(m)
         self._open_detail_for_morph(m)
 
+    @staticmethod
+    def _is_detailed_explanation(text: str) -> bool:
+        return any(tag in (text or "") for tag in ("[핵심]", "[문맥]", "[한자]"))
+
+    def _render_detail_text(self, explanation: str, fallback_kanji: str = "") -> None:
+        if self._is_detailed_explanation(explanation):
+            parsed = parse_card_explanation(explanation)
+            kanji_txt = parsed["kanji"] or fallback_kanji
+            self._d_kanji.setText(kanji_txt)
+            self._d_kanji.setVisible(bool(kanji_txt))
+            body_lines = []
+            if parsed["meaning"]:
+                body_lines.append(f"[핵심] {parsed['meaning']}")
+            if parsed["nuance"]:
+                body_lines.append(f"[문맥] {parsed['nuance']}")
+            self._d_llm.setText("\n".join(body_lines) if body_lines else explanation)
+        else:
+            self._d_kanji.setText(fallback_kanji)
+            self._d_kanji.setVisible(bool(fallback_kanji))
+            self._d_llm.setText(explanation)
+
     def _open_detail_for_morph(self, m):
 
         # HTML 특수문자(<, >, &) 이스케이프로 렌더링 깨짐 방지
@@ -830,19 +859,36 @@ class Overlay(QWidget):
             f"　<span style='color:#9aa0ad;font-size:16px'>{meta}</span>"
         )
         kanji_text = self._format_kanji(m.surface or m.lemma)
+        self._active_kanji_fallback = kanji_text
         self._d_kanji.setText(kanji_text)
         self._d_kanji.setVisible(bool(kanji_text))
 
         key = f"{m.lemma}|{self._sentence}"
         self._active_key = key
 
-        cached_meaning = self._llm_cache.get(key) or getattr(m, "meaning", "")
-        if not cached_meaning and self._explainer is not None:
-            fn = getattr(self._explainer, "get_cached_explanation", None)
-            if fn is not None:
-                cached_meaning = fn(m.lemma, self._sentence) or fn(m.surface, self._sentence) or ""
-        if cached_meaning:
-            self._llm_cache[key] = cached_meaning
+        detailed = self._llm_cache.get(key) or ""
+        brief = self._brief_cache.get(key) or getattr(m, "meaning", "") or ""
+        if self._is_detailed_explanation(brief) and not detailed:
+            detailed = brief
+        if not detailed and self._explainer is not None:
+            detail_fn = getattr(self._explainer, "get_cached_detail_explanation", None)
+            if callable(detail_fn):
+                cand = detail_fn(m.lemma, self._sentence) or detail_fn(m.surface, self._sentence)
+                if isinstance(cand, str) and cand:
+                    detailed = cand
+            if not detailed:
+                exp_fn = getattr(self._explainer, "get_cached_explanation", None)
+                if callable(exp_fn):
+                    cand = exp_fn(m.lemma, self._sentence) or exp_fn(m.surface, self._sentence)
+                    if isinstance(cand, str) and cand:
+                        if self._is_detailed_explanation(cand):
+                            detailed = cand
+                        elif not brief:
+                            brief = cand
+        if detailed:
+            self._llm_cache[key] = detailed
+        if brief:
+            self._brief_cache[key] = brief
 
         self._current_saved = Saved(
             lemma=m.lemma,
@@ -850,7 +896,7 @@ class Overlay(QWidget):
             reading=m.reading if m.reading != "*" else "",
             pos=m.pos,
             gloss="",
-            explanation=cached_meaning,
+            explanation=(detailed or brief),
             context=self._sentence,
             jlpt=getattr(m, "jlpt", "") or "",
         )
@@ -868,13 +914,19 @@ class Overlay(QWidget):
             "이미 단어장에 등록된 단어입니다" if already_saved else ("" if has_vocab else "(단어장 비활성)")
         )
 
-        # 한국어 설명 표시 (캐시/원샷 결과가 있으면 0초 즉시 표시, 영어 사전은 혼입 방지)
-        if cached_meaning:
-            self._d_llm.setText(cached_meaning)
+        # 한국어 설명 표시: 상세 풀이 캐시가 있으면 즉시 표시, 없으면 요약 먼저 보여주고 백그라운드 상세 풀이 요청
+        if detailed:
+            self._render_detail_text(detailed, kanji_text)
         elif self._explainer is None:
-            self._d_llm.setText("한국어 설명: .env 에 GEMINI_API_KEY 또는 OPENAI_API_KEY 를 넣으면 표시됨")
+            if brief:
+                self._render_detail_text(brief, kanji_text)
+            else:
+                self._d_llm.setText("한국어 설명: .env 에 GEMINI_API_KEY 또는 OPENAI_API_KEY 를 넣으면 표시됨")
         else:
-            self._d_llm.setText("⏳ 문맥 설명 생성 중… (완료 시 즉시 갱신)")
+            if brief:
+                self._d_llm.setText(f"{brief}\n⏳ 상세 설명·한자 풀이 불러오는 중…")
+            else:
+                self._d_llm.setText("⏳ 문맥 설명 생성 중… (완료 시 즉시 갱신)")
             if key not in self._inflight_keys:
                 self._inflight_keys.add(key)
                 threading.Thread(
@@ -909,7 +961,17 @@ class Overlay(QWidget):
 
     def _llm_worker(self, key: str, word: str, sentence: str):
         try:
-            txt = (self._explainer.explain(word, sentence) or "").strip()
+            raw = None
+            detail_fn = getattr(self._explainer, "explain_detail", None)
+            if callable(detail_fn):
+                cand = detail_fn(word, sentence)
+                if isinstance(cand, str):
+                    raw = cand
+            if raw is None:
+                cand = self._explainer.explain(word, sentence)
+                if isinstance(cand, str):
+                    raw = cand
+            txt = (raw or "").strip()
             ok = bool(txt)
             if not ok:
                 txt = "(빈 응답)"
@@ -931,9 +993,16 @@ class Overlay(QWidget):
                 self._add_btn.setText("＋ 단어장 추가 (S)")
                 self._add_status.setText("설명 실패 — 다시 시도")
         if key == self._active_key:
-            self._d_llm.setText(text)
-            if ok and self._current_saved is not None:
-                self._current_saved.explanation = text
+            if ok:
+                self._render_detail_text(text, self._active_kanji_fallback)
+                if self._current_saved is not None:
+                    self._current_saved.explanation = text
+            else:
+                brief = self._brief_cache.get(key, "")
+                if brief:
+                    self._render_detail_text(brief, self._active_kanji_fallback)
+                else:
+                    self._d_llm.setText(text)
             self._relayout()
 
     def update_prefetched_explanations(self, sentence: str, explanations: dict[str, str]) -> None:
@@ -943,16 +1012,22 @@ class Overlay(QWidget):
         for word, exp in explanations.items():
             if exp:
                 key = f"{word}|{sentence}"
-                self._llm_cache[key] = exp
+                if self._is_detailed_explanation(exp):
+                    self._llm_cache[key] = exp
+                else:
+                    self._brief_cache[key] = exp
                 pending = self._pending.pop(key, None)
                 if pending is not None and self._vocab is not None:
                     pending.explanation = exp
                     self._commit_save(pending, announce=(key == self._active_key))
         # 현재 선택된 단어가 이 문장의 단어이고 설명 패널이 열려 있으면 즉시 갱신
-        if self._sentence == sentence and self._active_key in self._llm_cache:
-            val = self._llm_cache[self._active_key]
-            if val and self._panel.isVisible():
-                self._d_llm.setText(val)
+        if self._sentence == sentence and self._panel.isVisible():
+            val = self._llm_cache.get(self._active_key) or self._brief_cache.get(self._active_key)
+            if val:
+                if self._active_key in self._inflight_keys and not self._is_detailed_explanation(val):
+                    self._d_llm.setText(f"{val}\n⏳ 상세 설명·한자 풀이 불러오는 중…")
+                else:
+                    self._render_detail_text(val, self._active_kanji_fallback)
                 if self._current_saved:
                     self._current_saved.explanation = val
                 self._relayout()
@@ -1007,7 +1082,11 @@ class Overlay(QWidget):
         if self._vocab is None or self._current_saved is None:
             return
         key = self._active_key
-        cached = self._llm_cache.get(key) or self._current_saved.explanation
+        cached = (
+            self._llm_cache.get(key)
+            or self._brief_cache.get(key)
+            or self._current_saved.explanation
+        )
         if cached:
             self._current_saved.explanation = cached
             self._commit_save(self._current_saved, announce=True)
@@ -1095,7 +1174,7 @@ class Overlay(QWidget):
             self._current_saved.explanation = formatted
             self._current_saved.jlpt = jlpt
             if self._panel.isVisible():
-                self._d_llm.setText(formatted)
+                self._render_detail_text(formatted, self._active_kanji_fallback)
                 self._relayout()
 
     # ---------- 히스토리 탐색 및 직전 영역 재캡처 ----------
