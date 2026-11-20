@@ -13,16 +13,18 @@
 from __future__ import annotations
 
 import html
+import re
 import threading
 
-from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QFontMetrics, QGuiApplication
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QLayout,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -32,26 +34,46 @@ from morph.tokenizer import format_inline_furigana, merge_morphemes
 from review.store import Saved
 
 _PUNCT_POS = {"補助記号", "記号", "空白"}
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+MIN_WINDOW_WIDTH = 460
+MIN_WINDOW_HEIGHT = 120
+MIN_AUTO_WIDTH = 680
+MAX_AUTO_WIDTH = 1480
+MIN_AUTO_WIDTH_RATIO = 0.55
+MAX_AUTO_WIDTH_RATIO = 0.88
+MAX_HEIGHT_RATIO = 0.85
+SCREEN_MARGIN = 12
+RESIZE_MARGIN = 8
 
 _STYLE = """
-#card { background: rgba(18,22,34,242); border: 1px solid rgba(100,140,240,110); border-radius: 16px; box-shadow: 0 8px 32px rgba(0,0,0,0.5); }
-#sentence { color:#ffffff; font-size:22px; font-weight:600; font-family:'Yu Gothic UI','Meiryo',sans-serif; line-height: 1.6; }
-#transText { color:#7dcfff; font-size:18px; font-weight:500; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; padding: 4px 0; }
+#card { background: rgba(18,22,34,242); border: 1px solid rgba(100,140,240,110); border-radius: 16px; }
+#sentence { color:#ffffff; font-size:19px; font-weight:600; font-family:'Yu Gothic UI','Meiryo',sans-serif; line-height: 1.5; }
+#transText { color:#7dcfff; font-size:16px; font-weight:500; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; padding: 2px 0; }
+#closeBtn { background: transparent; color: #9aa5ce; border: 1px solid transparent; border-radius: 6px; font-size: 14px; font-weight: bold; padding: 0; }
+#closeBtn:hover { background: rgba(247,118,142,50); color: #ffd9de; border: 1px solid rgba(247,118,142,140); }
+#bodyScroll, #bodyWidget { background: transparent; border: none; }
+QScrollBar:vertical { background: transparent; width: 7px; margin: 2px 0; }
+QScrollBar::handle:vertical { background: rgba(122,162,247,110); border-radius: 3px; min-height: 24px; }
+QScrollBar::handle:vertical:hover { background: rgba(122,162,247,175); }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; height: 0; }
+#resizeGrip { color: rgba(154,165,206,150); font-size: 12px; padding: 0 2px; background: transparent; }
+#resizeGrip:hover { color: rgba(125,207,255,220); }
 #chip { background: rgba(30,36,56,220); border:1px solid rgba(122,162,247,95); border-radius:10px; }
 #chip:hover { background: rgba(45,55,85,238); border:1px solid rgba(140,185,255,190); }
 #chip[selected="true"] { background: rgba(45,60,95,245); border:1.5px solid rgba(122,162,247,240); }
 #chip[saved="true"] { border:1px solid rgba(235,190,90,185); }
-#reading { color:#8fb6ff; font-size:14px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#surface { color:#ffffff; font-size:25px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#reading { color:#8fb6ff; font-size:12px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#surface { color:#ffffff; font-size:19px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
 #panel { background: rgba(13,16,26,242); border:1px solid rgba(122,162,247,75); border-radius:12px; }
-#detailTitle { color:#ffffff; font-size:23px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#detailKanji { color:#ffd9a0; font-size:17px; font-family:'Malgun Gothic','Yu Gothic UI','Meiryo',sans-serif; }
-#detailLlm { color:#9ece6a; font-size:19px; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; line-height: 1.4; }
+#detailTitle { color:#ffffff; font-size:19px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#detailKanji { color:#ffd9a0; font-size:15px; font-family:'Malgun Gothic','Yu Gothic UI','Meiryo',sans-serif; }
+#detailLlm { color:#9ece6a; font-size:16px; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; line-height: 1.4; }
 #hint { color:#9aa5ce; font-size:13px; font-family:'Malgun Gothic',sans-serif; }
-#addBtn { background: rgba(52,115,84,238); color:#eaffea; border:1px solid rgba(115,195,145,165); border-radius:8px; padding:7px 18px; font-size:16px; font-family:'Malgun Gothic',sans-serif; }
+#addBtn { background: rgba(52,115,84,238); color:#eaffea; border:1px solid rgba(115,195,145,165); border-radius:8px; padding:7px 18px; font-size:15px; font-family:'Malgun Gothic',sans-serif; }
 #addBtn:hover { background: rgba(66,142,104,245); }
 #addBtn:disabled { background: rgba(48,53,64,175); color:#8a9aa0; border:1px solid rgba(85,95,115,90); }
-#transBtn { background: rgba(44,68,106,235); color:#dbe9ff; border:1px solid rgba(115,145,205,150); border-radius:8px; padding:5px 14px; font-size:15px; font-family:'Malgun Gothic',sans-serif; }
+#transBtn { background: rgba(44,68,106,235); color:#dbe9ff; border:1px solid rgba(115,145,205,150); border-radius:8px; padding:5px 14px; font-size:14px; font-family:'Malgun Gothic',sans-serif; }
 #transBtn:hover { background: rgba(58,88,136,245); }
 #transBtn:disabled { background: rgba(48,53,64,175); color:#8a9aa0; border:1px solid rgba(85,95,115,90); }
 """
@@ -106,11 +128,22 @@ class _FlowLayout(QLayout):
         size += QSize(m.left() + m.right(), m.top() + m.bottom())
         return size
 
+    def _item_size_hint(self, item) -> QSize:
+        """숨김 상태 위젯에서도 실제 칩 크기를 측정해 폭 오산 방지."""
+        sz = item.sizeHint()
+        if sz.width() <= 0 or sz.height() <= 0:
+            w = item.widget() if hasattr(item, "widget") else None
+            if w is not None and hasattr(w, "sizeHint"):
+                wsz = w.sizeHint()
+                if wsz.width() > 0 or wsz.height() > 0:
+                    return wsz
+        return sz
+
     def naturalWidth(self) -> int:
         """한 줄에 모두 배치했을 때 필요한 총 너비."""
         if not self._items:
             return 0
-        total = sum(item.sizeHint().width() for item in self._items)
+        total = sum(self._item_size_hint(item).width() for item in self._items)
         total += self._h_space * max(0, len(self._items) - 1)
         m = self.contentsMargins()
         return total + m.left() + m.right()
@@ -123,7 +156,7 @@ class _FlowLayout(QLayout):
         line_height = 0
 
         for item in self._items:
-            sz = item.sizeHint()
+            sz = self._item_size_hint(item)
             next_x = x + sz.width() + self._h_space
             if next_x - self._h_space > effective.right() and line_height > 0:
                 x = effective.x()
@@ -164,6 +197,39 @@ class _ClickableChip(QFrame):
             handler(e)
 
 
+class _ResizeGrip(QLabel):
+    """우하단 모서리 리사이즈 핸들(드래그로 크기 조절, 더블클릭으로 자동 크기 복원)."""
+
+    def __init__(self, overlay: Overlay):
+        super().__init__("◢")
+        self._overlay = overlay
+        self.setObjectName("resizeGrip")
+        fdiag = getattr(getattr(Qt, "CursorShape", None), "SizeFDiagCursor", None)
+        if fdiag is not None:
+            self.setCursor(fdiag)
+        self.setToolTip("드래그하여 크기 조절 · 더블클릭으로 자동 크기 복원")
+
+    def mousePressEvent(self, e):
+        if e is not None and e.button() == Qt.MouseButton.LeftButton:
+            self._overlay._begin_resize({"right", "bottom"}, e)
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if e is not None and (e.buttons() & Qt.MouseButton.LeftButton):
+            self._overlay._update_resize(e)
+            e.accept()
+
+    def mouseReleaseEvent(self, e):
+        self._overlay._end_resize()
+        if e is not None:
+            e.accept()
+
+    def mouseDoubleClickEvent(self, e):
+        if e is not None and e.button() == Qt.MouseButton.LeftButton:
+            self._overlay.reset_user_size()
+            e.accept()
+
+
 class _LlmSignal(QObject):
     done = Signal(str, str, bool)  # (cache_key, text, ok)
 
@@ -197,6 +263,11 @@ class Overlay(QWidget):
         self._drag_anchor_idx: int = -1
         self._selected_idx: int = -1
         self._drag_off = None                       # 창 드래그 이동용 오프셋
+        self._partial_sentence: str = ""
+        self._user_width: int | None = None
+        self._resize_edges: set[str] = set()
+        self._resize_start_global: QPoint | None = None
+        self._resize_start_geom: QRect | None = None
         self._history: list[dict] = []              # 최근 캡처 히스토리 (최대 10개)
         self._history_idx: int = -1
         self._max_history: int = 10
@@ -214,25 +285,46 @@ class Overlay(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        hover_attr = getattr(Qt.WidgetAttribute, "WA_Hover", None)
+        if hover_attr is not None:
+            self.setAttribute(hover_attr, True)
+        self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self._max_w = 1180  # 줄바꿈이 되므로 한눈에 들어오는 적정 최대 폭
+        self._max_w = MAX_AUTO_WIDTH
 
         self._card = QFrame(self)
         self._card.setObjectName("card")
+        self._card.setMouseTracking(True)
+        self._card.installEventFilter(self)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(self._card)
 
         v = QVBoxLayout(self._card)
-        v.setContentsMargins(18, 15, 18, 15)
-        v.setSpacing(10)
+        v.setContentsMargins(16, 12, 16, 10)
+        v.setSpacing(8)
 
-        # 1) 상단 일본어 원문
+        # 1) 상단 일본어 원문 + 우상단 닫기 버튼
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(8)
         self._text = QLabel()
         self._text.setObjectName("sentence")
         self._text.setWordWrap(True)
         self._text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        v.addWidget(self._text)
+
+        self._close_btn = QPushButton("✕")
+        self._close_btn.setObjectName("closeBtn")
+        self._close_btn.setToolTip("닫기 (Esc)")
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        if hasattr(self._close_btn, "setFixedSize"):
+            self._close_btn.setFixedSize(28, 28)
+        self._close_btn.clicked.connect(self._on_close_clicked)
+
+        header_row.addWidget(self._text, 1)
+        header_row.addWidget(self._close_btn, 0, Qt.AlignmentFlag.AlignTop)
+        v.addLayout(header_row)
 
         # 2) 한국어 번역 라벨 (원샷 모드에선 즉시 표시, 오프라인/온디맨드에선 버튼으로 요청)
         self._trans_label = QLabel()
@@ -305,14 +397,39 @@ class Overlay(QWidget):
         trow.addWidget(self._recapture_btn)
         v.addLayout(trow)
 
-        # 3) 중단 단어 칩 영역 (자동 줄바꿈 FlowLayout)
+        # 3) 본문 스크롤 영역 (단어 칩 + 하단 상세 패널을 안전 높이 내로 수용)
+        self._body_scroll = QScrollArea()
+        self._body_scroll.setObjectName("bodyScroll")
+        self._body_scroll.setWidgetResizable(True)
+        no_frame = getattr(getattr(QFrame, "Shape", None), "NoFrame", 0)
+        self._body_scroll.setFrameShape(no_frame)
+        sb_policy = getattr(Qt, "ScrollBarPolicy", None)
+        if sb_policy is not None:
+            self._body_scroll.setHorizontalScrollBarPolicy(sb_policy.ScrollBarAlwaysOff)
+            self._body_scroll.setVerticalScrollBarPolicy(sb_policy.ScrollBarAsNeeded)
+        self._body_scroll.setMinimumHeight(0)
+        self._body_scroll.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+
+        self._body_widget = QWidget()
+        self._body_widget.setObjectName("bodyWidget")
+        self._body_widget.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        body_v = QVBoxLayout(self._body_widget)
+        body_v.setContentsMargins(0, 0, 2, 0)
+        body_v.setSpacing(8)
+        body_v.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        # 중단 단어 칩 영역 (자동 줄바꿈 FlowLayout)
         self._chip_host = QWidget()
         self._chip_host.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
-        self._chip_flow = _FlowLayout(self._chip_host, h_spacing=8, v_spacing=8)
+        self._chip_flow = _FlowLayout(self._chip_host, h_spacing=6, v_spacing=6)
         self._chip_flow.setContentsMargins(2, 2, 2, 2)
-        v.addWidget(self._chip_host)
+        body_v.addWidget(self._chip_host)
 
         # 4) 하단 상세 패널 (단어 클릭 시 표시)
         self._panel = QFrame()
@@ -353,7 +470,18 @@ class Overlay(QWidget):
         addrow.addStretch()
         pv.addLayout(addrow)
         self._panel.hide()
-        v.addWidget(self._panel)
+        body_v.addWidget(self._panel)
+
+        self._body_scroll.setWidget(self._body_widget)
+        v.addWidget(self._body_scroll, 1)
+
+        grip_row = QHBoxLayout()
+        grip_row.setContentsMargins(0, 0, 0, 0)
+        grip_row.setSpacing(0)
+        grip_row.addStretch()
+        self._resize_grip = _ResizeGrip(self)
+        grip_row.addWidget(self._resize_grip)
+        v.addLayout(grip_row)
 
         self._is_loading: bool = False
         self._cancelled: bool = False
@@ -366,18 +494,22 @@ class Overlay(QWidget):
         """캡처 완료 직후(0.1s) 캡처 위치에 로딩 오버레이 창을 즉시 표시."""
         self._is_loading = True
         self._cancelled = False
+        self._partial_sentence = ""
         self._last_anchor_rect = rect
         self._text.setText("<span style='color:#7aa2f7;font-size:18px;'>⚡ <b>인식 및 번역 중…</b></span>")
         self._trans_label.clear()
         self._trans_label.hide()
         self._trans_btn.hide()
         self._furi_btn.hide()
+        self._watch_btn.hide()
         self._recapture_btn.hide()
         self._prev_btn.hide()
         self._next_btn.hide()
         self._panel.hide()
         self._chip_host.hide()
-        self._place(rect)
+        self._body_scroll.hide()
+        self._resize_grip.hide()
+        self._place(rect, is_loading=True)
         self.show()
         self.raise_()
         self.activateWindow()
@@ -387,11 +519,12 @@ class Overlay(QWidget):
         if self._cancelled or not self._is_loading:
             return
         if sentence:
+            self._partial_sentence = sentence
             self._text.setText(html.escape(sentence).replace("\n", "<br>"))
         if translation:
             self._trans_label.setText(translation)
             self._trans_label.show()
-        self._relayout()
+        self._relayout(recompute_width=(self._user_width is None))
 
     def show_result(
         self,
@@ -407,6 +540,7 @@ class Overlay(QWidget):
             return
         self._is_loading = False
         self._cancelled = False
+        self._partial_sentence = ""
         self._sentence = text
         self._current_morphs = list(morphs)
         self._last_anchor_rect = rect
@@ -431,7 +565,9 @@ class Overlay(QWidget):
         self._current_saved = None
         self._active_key = ""
         self._selected_idx = -1
+        self._body_scroll.show()
         self._chip_host.show()
+        self._resize_grip.show()
         self._furi_btn.show()
 
         if rect is not None:
@@ -492,6 +628,9 @@ class Overlay(QWidget):
             chip = self._make_chip(m, is_saved=is_saved)
             self._chips.append(chip)
             self._chip_flow.addWidget(chip)
+            chip.show()
+            if hasattr(chip, "ensurePolished"):
+                chip.ensurePolished()
 
         self._place(rect)
         self.show()
@@ -506,7 +645,7 @@ class Overlay(QWidget):
         if is_saved:
             chip.setProperty("saved", "true")
         lay = QVBoxLayout(chip)
-        lay.setContentsMargins(11, 6, 11, 6)
+        lay.setContentsMargins(9, 4, 9, 4)
         lay.setSpacing(1)
         reading_txt = m.reading if (m.reading and m.reading != m.surface and m.reading != "*") else " "
         reading = QLabel(reading_txt)
@@ -986,72 +1125,391 @@ class Overlay(QWidget):
             return
         self.recapture_requested.emit(self._last_anchor_rect)
 
-    # ---------- 배치 및 화면 경계 보정 ----------
-    def _relayout(self):
-        self.layout().activate()
-        self.adjustSize()
-        self._clamp_to_screen()
+    # ---------- 배치 · 화면 경계 보정 · 자유 크기 조절 ----------
+    def _on_close_clicked(self) -> None:
+        was_loading = self._is_loading
+        if self._is_loading:
+            self._cancelled = True
+            self._is_loading = False
+        self._end_resize()
+        self._drag_off = None
+        self.hide()
+        if was_loading:
+            self.cancelled.emit()
 
-    def _place(self, rect: QRect):
-        screen = QGuiApplication.screenAt(rect.center()) or QGuiApplication.primaryScreen()
+    @staticmethod
+    def _widget_shown(w) -> bool:
+        if w is None:
+            return False
+        if hasattr(w, "isHidden"):
+            return not w.isHidden()
+        return bool(w.isVisible())
+
+    def _screen_bounds_for_point(self, pt: QPoint | None) -> QRect | None:
+        screen = None
+        if pt is not None:
+            screen = QGuiApplication.screenAt(pt)
         if screen is None:
+            screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return None
+        return screen.availableGeometry()
+
+    def _size_bounds_for_screen(self, sg: QRect | None) -> tuple[int, int, int, int]:
+        if sg is None:
+            return MIN_WINDOW_WIDTH, MAX_AUTO_WIDTH, MIN_WINDOW_HEIGHT, 900
+        max_w = max(280, sg.width() - SCREEN_MARGIN * 2)
+        min_w = min(MIN_WINDOW_WIDTH, max_w)
+        max_h = max(240, int(sg.height() * MAX_HEIGHT_RATIO))
+        min_h = min(MIN_WINDOW_HEIGHT, max_h)
+        return min_w, max_w, min_h, max_h
+
+    def _apply_size_bounds(self, sg: QRect | None) -> None:
+        min_w, max_w, min_h, max_h = self._size_bounds_for_screen(sg)
+        if hasattr(self, "setMinimumSize"):
+            self.setMinimumSize(min_w, min_h)
+        if hasattr(self, "setMaximumSize"):
+            self.setMaximumSize(max_w, max_h)
+
+    def _estimate_text_width(self, text: str, font_px: int, widget=None) -> int:
+        if not text:
+            return 0
+        plain = _HTML_TAG_RE.sub("", html.unescape(text))
+        lines = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+        if not lines:
+            return 0
+        longest = max(lines, key=len)
+        if widget is not None and hasattr(widget, "font"):
+            try:
+                fm = QFontMetrics(widget.font())
+                adv = int(fm.horizontalAdvance(longest))
+            except (AttributeError, TypeError, RuntimeError):
+                adv = 0
+            if adv > 0:
+                return adv
+        return int(sum(font_px if ord(ch) > 127 else font_px * 0.58 for ch in longest))
+
+    def _compute_auto_width(self, sg: QRect, rect: QRect | None, is_loading: bool = False) -> int:
+        min_w, max_screen_w, _, _ = self._size_bounds_for_screen(sg)
+        max_auto_w = min(MAX_AUTO_WIDTH, int(sg.width() * MAX_AUTO_WIDTH_RATIO), max_screen_w)
+        min_auto_w = min(max_auto_w, max(MIN_AUTO_WIDTH, int(sg.width() * MIN_AUTO_WIDTH_RATIO)))
+
+        if self._user_width is not None:
+            return max(min_w, min(self._user_width, max_screen_w))
+
+        if is_loading and not self._partial_sentence and not self._widget_shown(self._trans_label):
+            rect_w = rect.width() if rect is not None else 0
+            loading_min = min(min_w, max_auto_w)
+            return max(loading_min, min(max(loading_min, rect_w), max_auto_w))
+
+        chip_need = (self._chip_flow.naturalWidth() + 56) if self._chip_flow.count() > 0 else 0
+        sent_src = self._sentence or self._partial_sentence or self._text.text()
+        sent_need = self._estimate_text_width(sent_src, 19, self._text) + 92
+        trans_need = (
+            self._estimate_text_width(self._trans_label.text(), 16, self._trans_label) + 56
+            if self._widget_shown(self._trans_label)
+            else 0
+        )
+        rect_need = (rect.width() + 24) if rect is not None else 0
+        need = max(chip_need, sent_need, trans_need, rect_need, min_auto_w)
+        return max(min_auto_w, min(need, max_auto_w))
+
+    def _height_for_width(self, w, width: int) -> int:
+        if not self._widget_shown(w):
+            return 0
+        if hasattr(w, "hasHeightForWidth") and w.hasHeightForWidth():
+            return max(0, int(w.heightForWidth(width)))
+        return max(0, int(w.sizeHint().height()))
+
+    def _compute_desired_height(self, target_w: int, sg: QRect | None) -> int:
+        _, _, min_h, max_h = self._size_bounds_for_screen(sg)
+        content_w = max(180, target_w - 36)
+
+        sent_h = max(30, self._height_for_width(self._text, max(140, content_w - 38)))
+        trans_h = self._height_for_width(self._trans_label, content_w)
+        toolbar_visible = any(
+            self._widget_shown(b)
+            for b in (
+                self._trans_btn,
+                self._furi_btn,
+                self._watch_btn,
+                self._prev_btn,
+                self._next_btn,
+                self._recapture_btn,
+            )
+        )
+        toolbar_h = 34 if toolbar_visible else 0
+
+        body_h = 0
+        if self._widget_shown(self._body_scroll):
+            chips_h = (
+                max(0, int(self._chip_flow.heightForWidth(content_w)))
+                if self._widget_shown(self._chip_host) and self._chip_flow.count() > 0
+                else 0
+            )
+            panel_h = 0
+            if self._widget_shown(self._panel):
+                panel_inner_w = max(140, content_w - 30)
+                lbl_heights = [
+                    self._height_for_width(lbl, panel_inner_w)
+                    for lbl in (self._d_title, self._d_kanji, self._d_llm)
+                    if self._widget_shown(lbl)
+                ]
+                add_h = max(34, int(self._add_btn.sizeHint().height())) + 4
+                gaps = len(lbl_heights) * 7
+                calc_panel = 26 + sum(lbl_heights) + gaps + add_h
+                panel_h = max(calc_panel, int(self._panel.sizeHint().height()))
+            body_h = chips_h + panel_h + (8 if chips_h > 0 and panel_h > 0 else 0)
+
+        grip_h = 16 if self._widget_shown(self._resize_grip) else 0
+        visible_sections = sum(
+            1 for h in (sent_h, trans_h, toolbar_h, body_h, grip_h) if h > 0
+        )
+        spacings = max(0, visible_sections - 1) * 8
+        total_h = 24 + sent_h + trans_h + toolbar_h + body_h + grip_h + spacings + 10
+        return max(min_h, min(total_h, max_h))
+
+    def _relayout(self, recompute_width: bool = False):
+        anchor_pt = (
+            self._last_anchor_rect.center()
+            if self._last_anchor_rect is not None
+            else self.geometry().center()
+        )
+        sg = self._screen_bounds_for_point(anchor_pt)
+        if sg is None:
+            self.layout().activate()
             self.adjustSize()
             return
-        sg = screen.availableGeometry()
-        need = self._chip_flow.naturalWidth() + 56
-        w = max(500, min(need, self._max_w, sg.width() - 32))
-        self.setFixedWidth(w)
+        self._apply_size_bounds(sg)
+        min_w, max_w, _, _ = self._size_bounds_for_screen(sg)
+        if recompute_width:
+            w = self._compute_auto_width(sg, self._last_anchor_rect, is_loading=self._is_loading)
+        else:
+            w = max(min_w, min(self.width(), max_w))
+        h = self._compute_desired_height(w, sg)
+        self.resize(w, h)
         self.layout().activate()
-        self.adjustSize()
+        self._clamp_to_screen()
 
-        x = rect.left()
-        y = rect.bottom() + 8
-        if y + self.height() > sg.bottom():
-            y = max(sg.top() + 8, rect.top() - self.height() - 8)
-        x = max(sg.left() + 8, min(x, sg.right() - self.width() - 8))
-        y = max(sg.top() + 8, min(y, sg.bottom() - self.height() - 8))
+    def _place(self, rect: QRect | None, is_loading: bool = False):
+        anchor = rect if rect is not None else self._last_anchor_rect
+        sg = self._screen_bounds_for_point(anchor.center() if anchor is not None else None)
+        if sg is None:
+            self.adjustSize()
+            return
+        self._apply_size_bounds(sg)
+        w = self._compute_auto_width(sg, anchor, is_loading=is_loading)
+        h = self._compute_desired_height(w, sg)
+        self.resize(w, h)
+        self.layout().activate()
+
+        if anchor is not None:
+            x = anchor.left()
+            y = anchor.bottom() + 8
+            if y + h > sg.y() + sg.height() - SCREEN_MARGIN:
+                above_y = anchor.top() - h - 8
+                if above_y >= sg.y() + SCREEN_MARGIN:
+                    y = above_y
+        else:
+            x = sg.x() + (sg.width() - w) // 2
+            y = sg.y() + (sg.height() - h) // 2
+
+        min_x = sg.x() + SCREEN_MARGIN
+        max_x = max(min_x, sg.x() + sg.width() - w - SCREEN_MARGIN)
+        min_y = sg.y() + SCREEN_MARGIN
+        max_y = max(min_y, sg.y() + sg.height() - h - SCREEN_MARGIN)
+        x = max(min_x, min(x, max_x))
+        y = max(min_y, min(y, max_y))
         self.move(x, y)
 
     def _clamp_to_screen(self):
         """상세 패널 확장 등으로 창 높이가 커졌을 때 화면 하단/우측 밖으로 나가지 않게 보정."""
         pos = self.pos()
-        screen = QGuiApplication.screenAt(pos) or QGuiApplication.primaryScreen()
-        if screen is None:
+        anchor_pt = self.geometry().center() if self.width() > 0 else pos
+        sg = self._screen_bounds_for_point(anchor_pt)
+        if sg is None:
             return
-        sg = screen.availableGeometry()
-        x = max(sg.left() + 8, min(pos.x(), sg.right() - self.width() - 8))
-        y = max(sg.top() + 8, min(pos.y(), sg.bottom() - self.height() - 8))
+        min_w, max_w, min_h, max_h = self._size_bounds_for_screen(sg)
+        w = max(min_w, min(self.width(), max_w))
+        h = max(min_h, min(self.height(), max_h))
+        if w != self.width() or h != self.height():
+            self.resize(w, h)
+
+        min_x = sg.x() + SCREEN_MARGIN
+        max_x = max(min_x, sg.x() + sg.width() - w - SCREEN_MARGIN)
+        min_y = sg.y() + SCREEN_MARGIN
+        max_y = max(min_y, sg.y() + sg.height() - h - SCREEN_MARGIN)
+        x = max(min_x, min(pos.x(), max_x))
+        y = max(min_y, min(pos.y(), max_y))
         if x != pos.x() or y != pos.y():
             self.move(x, y)
 
+    def reset_user_size(self) -> None:
+        """사용자가 수동 조절한 폭을 초기화하고 현재 내용에 맞는 자동 폭으로 복원."""
+        self._user_width = None
+        if self.isVisible():
+            self._place(self._last_anchor_rect, is_loading=self._is_loading)
+
+    def _hit_test_edges(self, pos: QPoint) -> set[str]:
+        edges: set[str] = set()
+        if pos is None:
+            return edges
+        w, h = self.width(), self.height()
+        x, y = pos.x(), pos.y()
+        if x <= RESIZE_MARGIN:
+            edges.add("left")
+        elif x >= w - RESIZE_MARGIN:
+            edges.add("right")
+        if y <= RESIZE_MARGIN:
+            edges.add("top")
+        elif y >= h - RESIZE_MARGIN:
+            edges.add("bottom")
+        return edges
+
+    @staticmethod
+    def _cursor_for_edges(edges: set[str]):
+        cs = getattr(Qt, "CursorShape", None)
+        if cs is None or not edges:
+            return None
+        if edges in ({"left", "top"}, {"right", "bottom"}):
+            return getattr(cs, "SizeFDiagCursor", None)
+        if edges in ({"right", "top"}, {"left", "bottom"}):
+            return getattr(cs, "SizeBDiagCursor", None)
+        if "left" in edges or "right" in edges:
+            return getattr(cs, "SizeHorCursor", None)
+        if "top" in edges or "bottom" in edges:
+            return getattr(cs, "SizeVerCursor", None)
+        return None
+
+    @staticmethod
+    def _event_local_pos(e) -> QPoint:
+        if hasattr(e, "position"):
+            return e.position().toPoint()
+        if hasattr(e, "pos"):
+            return e.pos()
+        return QPoint(0, 0)
+
+    @staticmethod
+    def _event_global_pos(e) -> QPoint:
+        if hasattr(e, "globalPosition"):
+            return e.globalPosition().toPoint()
+        if hasattr(e, "globalPos"):
+            return e.globalPos()
+        return QPoint(0, 0)
+
+    def _begin_resize(self, edges: set[str], e) -> None:
+        self._resize_edges = set(edges)
+        self._resize_start_global = self._event_global_pos(e)
+        self._resize_start_geom = QRect(self.geometry())
+        self._drag_off = None
+
+    def _update_resize(self, e) -> None:
+        if not self._resize_edges:
+            return
+        self._apply_resize_drag(self._event_global_pos(e))
+
+    def _end_resize(self) -> None:
+        self._resize_edges = set()
+        self._resize_start_global = None
+        self._resize_start_geom = None
+
+    def _apply_resize_drag(self, global_pos: QPoint) -> None:
+        if not self._resize_edges or self._resize_start_global is None or self._resize_start_geom is None:
+            return
+        sg_rect = self._resize_start_geom
+        x0, y0, w0, h0 = sg_rect.x(), sg_rect.y(), sg_rect.width(), sg_rect.height()
+        dx = global_pos.x() - self._resize_start_global.x()
+        dy = global_pos.y() - self._resize_start_global.y()
+
+        screen_geo = self._screen_bounds_for_point(sg_rect.center())
+        min_w, max_w, min_h, max_h = self._size_bounds_for_screen(screen_geo)
+
+        x, y, w, h = x0, y0, w0, h0
+        if "right" in self._resize_edges:
+            w = max(min_w, min(w0 + dx, max_w))
+            if screen_geo is not None:
+                w = max(min_w, min(w, screen_geo.x() + screen_geo.width() - SCREEN_MARGIN - x))
+        elif "left" in self._resize_edges:
+            right_edge = x0 + w0
+            new_w = max(min_w, min(w0 - dx, max_w))
+            x = right_edge - new_w
+            if screen_geo is not None and x < screen_geo.x() + SCREEN_MARGIN:
+                x = screen_geo.x() + SCREEN_MARGIN
+                new_w = max(min_w, right_edge - x)
+            w = new_w
+
+        if "bottom" in self._resize_edges:
+            h = max(min_h, min(h0 + dy, max_h))
+            if screen_geo is not None:
+                h = max(min_h, min(h, screen_geo.y() + screen_geo.height() - SCREEN_MARGIN - y))
+        elif "top" in self._resize_edges:
+            bottom_edge = y0 + h0
+            new_h = max(min_h, min(h0 - dy, max_h))
+            y = bottom_edge - new_h
+            if screen_geo is not None and y < screen_geo.y() + SCREEN_MARGIN:
+                y = screen_geo.y() + SCREEN_MARGIN
+                new_h = max(min_h, bottom_edge - y)
+            h = new_h
+
+        self.setGeometry(x, y, w, h)
+        if "left" in self._resize_edges or "right" in self._resize_edges:
+            self._user_width = w
+
+    def _update_hover_cursor(self, local_pos: QPoint) -> None:
+        edges = self._hit_test_edges(local_pos)
+        cur = self._cursor_for_edges(edges)
+        if cur is not None:
+            self.setCursor(cur)
+        elif hasattr(self, "unsetCursor"):
+            self.unsetCursor()
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "_card", None) and not self._resize_edges and self._drag_off is None:
+            ev_type_cls = getattr(QEvent, "Type", None)
+            hover_move = getattr(ev_type_cls, "HoverMove", None)
+            mouse_move = getattr(ev_type_cls, "MouseMove", None)
+            if event is not None and hasattr(event, "type"):
+                t = event.type()
+                if t in (hover_move, mouse_move):
+                    self._update_hover_cursor(self._event_local_pos(event))
+        return False
+
     def hideEvent(self, e):
         self._is_loading = False
+        self._end_resize()
+        self._drag_off = None
         super().hideEvent(e)
 
-    # ---------- 창 드래그 이동 & 키보드 단축키 ----------
+    # ---------- 창 드래그 이동 & 리사이즈 & 키보드 단축키 ----------
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
-            self._drag_off = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            local_pos = self._event_local_pos(e)
+            edges = self._hit_test_edges(local_pos)
+            if edges:
+                self._begin_resize(edges, e)
+            else:
+                self._drag_off = self._event_global_pos(e) - self.frameGeometry().topLeft()
             e.accept()
 
     def mouseMoveEvent(self, e):
-        if self._drag_off is not None and (e.buttons() & Qt.MouseButton.LeftButton):
-            self.move(e.globalPosition().toPoint() - self._drag_off)
+        if self._resize_edges and (e.buttons() & Qt.MouseButton.LeftButton):
+            self._update_resize(e)
             e.accept()
+            return
+        if self._drag_off is not None and (e.buttons() & Qt.MouseButton.LeftButton):
+            self.move(self._event_global_pos(e) - self._drag_off)
+            e.accept()
+            return
+        self._update_hover_cursor(self._event_local_pos(e))
 
     def mouseReleaseEvent(self, e):
+        self._end_resize()
         self._drag_off = None
 
     def keyPressEvent(self, e):
         k = e.key()
         if k == Qt.Key.Key_Escape:
-            was_loading = self._is_loading
-            if self._is_loading:
-                self._cancelled = True
-                self._is_loading = False
-            self.hide()
-            if was_loading:
-                self.cancelled.emit()
+            self._on_close_clicked()
             return
         if self._is_loading:
             return

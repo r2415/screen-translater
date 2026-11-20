@@ -79,6 +79,9 @@ def _install_qt_stubs_if_needed():
         def y(self):
             return self._y
 
+        def toPoint(self):
+            return self
+
         def __add__(self, other):
             return QPoint(self._x + other.x(), self._y + other.y())
 
@@ -141,6 +144,31 @@ def _install_qt_stubs_if_needed():
         def center(self):
             return QPoint(self._x + self._w // 2, self._y + self._h // 2)
 
+        def topLeft(self):
+            return QPoint(self._x, self._y)
+
+        def bottomRight(self):
+            return QPoint(self._x + self._w, self._y + self._h)
+
+        def size(self):
+            return QSize(self._w, self._h)
+
+        def setLeft(self, v):
+            old_right = self._x + self._w
+            self._x = int(v)
+            self._w = max(0, old_right - self._x)
+
+        def setRight(self, v):
+            self._w = max(0, int(v) - self._x)
+
+        def setTop(self, v):
+            old_bottom = self._y + self._h
+            self._y = int(v)
+            self._h = max(0, old_bottom - self._y)
+
+        def setBottom(self, v):
+            self._h = max(0, int(v) - self._y)
+
         def adjusted(self, dx1, dy1, dx2, dy2):
             return QRect(self._x + dx1, self._y + dy1, self._w + dx2 - dx1, self._h + dy2 - dy1)
 
@@ -168,6 +196,7 @@ def _install_qt_stubs_if_needed():
 
         class WidgetAttribute:
             WA_TranslucentBackground = 1
+            WA_Hover = 2
 
         class FocusPolicy:
             StrongFocus = 1
@@ -177,8 +206,17 @@ def _install_qt_stubs_if_needed():
             TextSelectableByMouse = 1
 
         class CursorShape:
+            ArrowCursor = 0
             PointingHandCursor = 1
             CrossCursor = 2
+            SizeVerCursor = 3
+            SizeHorCursor = 4
+            SizeBDiagCursor = 5
+            SizeFDiagCursor = 6
+
+        class ScrollBarPolicy:
+            ScrollBarAsNeeded = 0
+            ScrollBarAlwaysOff = 1
 
         class TextFormat:
             RichText = 1
@@ -257,11 +295,15 @@ def _install_qt_stubs_if_needed():
             self._pos = QPoint(0, 0)
             self._w = 500
             self._h = 200
+            self._min_w = 0
+            self._min_h = 0
+            self._max_w = 16777215
+            self._max_h = 16777215
 
         def setWindowFlags(self, _f):
             pass
 
-        def setAttribute(self, _a):
+        def setAttribute(self, _a, _on=True):
             pass
 
         def setFocusPolicy(self, _p):
@@ -276,10 +318,22 @@ def _install_qt_stubs_if_needed():
         def setCursor(self, _c):
             pass
 
+        def unsetCursor(self):
+            pass
+
+        def setMouseTracking(self, _b):
+            pass
+
         def setSizePolicy(self, *_a):
             pass
 
         def setToolTip(self, _t):
+            pass
+
+        def ensurePolished(self):
+            pass
+
+        def installEventFilter(self, _f):
             pass
 
         def setProperty(self, k, v):
@@ -315,6 +369,9 @@ def _install_qt_stubs_if_needed():
         def isVisible(self):
             return self._visible
 
+        def isHidden(self):
+            return not self._visible
+
         def setVisible(self, v):
             self._visible = bool(v)
 
@@ -346,16 +403,80 @@ def _install_qt_stubs_if_needed():
             pass
 
         def setFixedWidth(self, w):
-            self._w = w
+            self._w = int(w)
+            self._min_w = int(w)
+            self._max_w = int(w)
 
         def setFixedHeight(self, h):
-            self._h = h
+            self._h = int(h)
+            self._min_h = int(h)
+            self._max_h = int(h)
+
+        def setFixedSize(self, w, h):
+            self.setFixedWidth(w)
+            self.setFixedHeight(h)
+
+        def setMinimumSize(self, w, h):
+            self._min_w = int(w)
+            self._min_h = int(h)
+
+        def setMaximumSize(self, w, h):
+            self._max_w = int(w)
+            self._max_h = int(h)
+
+        def setMinimumWidth(self, w):
+            self._min_w = int(w)
+
+        def setMaximumWidth(self, w):
+            self._max_w = int(w)
+
+        def setMinimumHeight(self, h):
+            self._min_h = int(h)
+
+        def setMaximumHeight(self, h):
+            self._max_h = int(h)
+
+        def minimumWidth(self):
+            return self._min_w
+
+        def maximumWidth(self):
+            return self._max_w
+
+        def minimumHeight(self):
+            return self._min_h
+
+        def maximumHeight(self):
+            return self._max_h
 
         def width(self):
             return self._w
 
         def height(self):
             return self._h
+
+        def sizeHint(self):
+            return QSize(self._w, self._h)
+
+        def hasHeightForWidth(self):
+            return False
+
+        def heightForWidth(self, _w):
+            return self._h
+
+        def geometry(self):
+            return QRect(self._pos.x(), self._pos.y(), self._w, self._h)
+
+        def frameGeometry(self):
+            return self.geometry()
+
+        def setGeometry(self, *args):
+            if len(args) == 4:
+                self._pos = QPoint(args[0], args[1])
+                self._w, self._h = int(args[2]), int(args[3])
+            elif len(args) == 1 and isinstance(args[0], QRect):
+                r = args[0]
+                self._pos = QPoint(r.x(), r.y())
+                self._w, self._h = int(r.width()), int(r.height())
 
         def move(self, *args):
             if len(args) == 2:
@@ -370,10 +491,16 @@ def _install_qt_stubs_if_needed():
             pass
 
         def resize(self, w, h):
-            self._w, self._h = w, h
+            self._w = max(self._min_w, min(int(w), self._max_w))
+            self._h = max(self._min_h, min(int(h), self._max_h))
 
     class QFrame(QWidget):
-        pass
+        class Shape:
+            NoFrame = 0
+            StyledPanel = 1
+
+        def setFrameShape(self, _s):
+            pass
 
     class QLabel(QWidget):
         def __init__(self, text="", parent=None):
@@ -428,6 +555,12 @@ def _install_qt_stubs_if_needed():
         def setChecked(self, c):
             self._checked = bool(c)
             self.toggled.emit(self._checked)
+
+        def clicked_noop(self):
+            pass
+
+        def click(self):
+            self.clicked.emit()
 
         def setFlat(self, _f):
             pass
@@ -487,6 +620,15 @@ def _install_qt_stubs_if_needed():
 
         def setGeometry(self, _r):
             pass
+
+        def activate(self):
+            return True
+
+        def hasHeightForWidth(self):
+            return False
+
+        def heightForWidth(self, _w):
+            return 0
 
     class QVBoxLayout(QLayout):
         pass
@@ -642,6 +784,18 @@ def _install_qt_stubs_if_needed():
         def verticalScrollBar(self):
             return self._scroll_bar
 
+        def setHorizontalScrollBarPolicy(self, _p):
+            pass
+
+        def setVerticalScrollBarPolicy(self, _p):
+            pass
+
+        def setFrameShape(self, _s):
+            pass
+
+        def viewport(self):
+            return self
+
     class QProgressBar(QWidget):
         def __init__(self, parent=None):
             super().__init__(parent)
@@ -716,6 +870,19 @@ def _install_qt_stubs_if_needed():
         def processEvents():
             pass
 
+    class QEvent:
+        class Type:
+            HoverMove = 129
+            MouseMove = 5
+
+    class QFontMetrics:
+        def __init__(self, _font=None):
+            pass
+
+        def horizontalAdvance(self, text):
+            return sum(19 if ord(c) > 127 else 10 for c in str(text))
+
+    qt_core.QEvent = QEvent
     qt_core.QEventLoop = MagicMock
     qt_core.QObject = QObject
     qt_core.QPoint = QPoint
@@ -726,6 +893,7 @@ def _install_qt_stubs_if_needed():
 
     qt_gui.QColor = MagicMock
     qt_gui.QCursor = MagicMock
+    qt_gui.QFontMetrics = QFontMetrics
     qt_gui.QGuiApplication = QGuiApplication
     qt_gui.QFont = QFont
     qt_gui.QImage = MagicMock
