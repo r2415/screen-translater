@@ -42,23 +42,34 @@ from config import (
 )
 from morph.tokenizer import Morpheme, is_punct_token, to_hiragana
 
+SYSTEM_INSTRUCTION = (
+    "너는 일본어-한국어 번역 및 학습 도우미다. "
+    "모든 번역문, 단어 뜻, 문맥 설명, 한자 풀이는 반드시 일본어와 한국어만 사용해 작성하라. "
+    "영어 단어, 영문 사전식 뜻, 괄호 안 영어 병기, 로마자(알파벳 발음 표기)는 절대 출력하지 마라. "
+    "한자어는 한국어 훈음(예: 裏(속 리))으로만 설명하고, 일본어 외래어도 자연스러운 한국어 표기로 옮겨라. "
+    "단, 일본어 원문 대사에 원래 영문 약어(HP, MP, OK 등)가 그대로 적혀 있는 경우만 예외로 유지하라."
+)
+
 PROMPT = (
     "일본어 단어/구절 '{word}'가 다음 문장에서 어떤 의미인지 한국어로 1~2줄, 군더더기 없이 설명해줘.\n"
-    "한자어면 각 한자의 음(한국 한자음)과 뜻도 간단히 덧붙여.\n"
-    "**, * 같은 강조 표시는 쓰지 마(그대로 글자로 보임). 맥락을 모르겠으면 맥락 관련 내용은 아예 쓰지 마.\n"
+    "규칙:\n"
+    "- 반드시 일본어와 한국어만 사용해라. 영어 단어, 영문 사전 뜻, 괄호 영문 병기, 로마자는 절대 쓰지 마라.\n"
+    "- 한자어면 각 한자의 한국어 훈음(예: 裏(속 리) · 切(끊을 절))만 간단히 덧붙여라.\n"
+    "- **, * 같은 강조 표시는 쓰지 마(그대로 글자로 보임). 맥락을 모르겠으면 맥락 관련 내용은 아예 쓰지 마.\n"
     "문장: {sentence}"
 )
 
 TRANSLATE_PROMPT = (
     "다음 일본어 문장을 자연스러운 한국어로 번역해줘. 번역문만, 1~2줄로.\n"
-    "**, * 같은 강조 표시나 부연 설명은 쓰지 마.\n"
+    "영어 단어·영문 병기·로마자·**, * 같은 강조 표시나 부연 설명은 절대 쓰지 마.\n"
     "문장: {sentence}"
 )
 
 BATCH_EXPLAIN_PROMPT = (
     "다음 일본어 문장에 등장하는 단어들의 문맥상 의미를 한국어로 간결하게 1줄씩 설명해줘.\n"
     "규칙:\n"
-    "- 한자어면 한국 한자음과 뜻 포함.\n"
+    "- 반드시 일본어와 한국어만 사용 (영어 단어, 영문 사전 뜻, 괄호 영문 병기, 로마자 절대 금지).\n"
+    "- 한자어면 한국어 훈음(예: 裏(속 리))과 뜻 포함.\n"
     "- 강조 표시(*, **) 쓰지 말 것.\n"
     "- 각 단어(표제어)를 키로 하고 1줄 설명을 값으로 하는 JSON 객체로 반환해.\n"
     '출력 JSON 형식: {{"단어1": "설명1", "단어2": "설명2"}}\n'
@@ -69,12 +80,13 @@ BATCH_EXPLAIN_PROMPT = (
 ONE_SHOT_VISION_PROMPT = (
     "이미지에 보이는 일본어 텍스트를 전사하고 한국어로 번역한 뒤, 핵심 단어를 추출해 JSON으로 답해줘.\n"
     "규칙:\n"
-    "1. sentence: 이미지의 일본어 원문 그대로 전사 (한 문장이 여러 줄로 접혀 있으면 한 줄로 잇고, 서로 다른 대사·말풍선만 \\n 구분. 후리가나는 제외).\n"
-    "2. translation: 문맥에 맞는 자연스러운 한국어 번역 (강조 기호 없이).\n"
-    "3. words: 학습 가치가 있는 주요 어절/단어 배열.\n"
+    "1. 언어 제한: 모든 번역과 단어 설명은 반드시 일본어·한국어만 사용하라. 영어 단어·영문 사전 뜻·괄호 영문 병기·로마자는 절대 출력하지 마라.\n"
+    "2. sentence: 이미지의 일본어 원문 그대로 전사 (한 문장이 여러 줄로 접혀 있으면 한 줄로 잇고, 서로 다른 대사·말풍선만 \\n 구분. 후리가나는 제외).\n"
+    "3. translation: 문맥에 맞는 자연스러운 한국어 번역 (영어 병기·강조 기호 없이).\n"
+    "4. words: 학습 가치가 있는 주요 어절/단어 배열.\n"
     "   - 필수 제외: 1글자 단순 조사(の, が, は, を, に, で, と 등) 및 단순 구두점은 절대 포함하지 말 것.\n"
     "   - 동사·형용사 활용형은 어미까지 한 덩어리로 묶음 (예: 食べちゃった -> s:'食べちゃった', l:'食べる', r:'たべちゃった', p:'動詞').\n"
-    "   - s: 문장 내 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻(한자어면 한국 한자음 포함 1줄, 강조 기호 없이), j: JLPT 등급(N1~N5 또는 기타)\n"
+    "   - s: 문장 내 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻(한자어면 한국어 훈음 예: 裏(속 리) 포함 1줄, 영어·강조 기호 금지), j: JLPT 등급(N1~N5 또는 기타)\n"
     "일본어 텍스트가 없으면 sentence, translation은 빈 문자열, words는 빈 배열로 반환.\n"
     '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"...","m":"...","j":"N3"}]}'
 )
@@ -82,9 +94,10 @@ ONE_SHOT_VISION_PROMPT = (
 ONE_SHOT_TEXT_PROMPT = (
     "다음 일본어 문장을 자연스러운 한국어로 번역하고, 핵심 단어를 추출해 JSON으로 답해줘.\n"
     "규칙:\n"
-    "1. translation: 문맥에 맞는 자연스러운 한국어 번역 (강조 기호 없이).\n"
-    "2. words: 학습 가치가 있는 주요 어절/단어 배열 (1글자 단순 조사 및 구두점 제외, 동사·형용사 활용형은 한 덩어리).\n"
-    "   - s: 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻(한자어면 한국 한자음 포함 1줄, 강조 기호 없이), j: JLPT 등급(N1~N5 또는 기타)\n"
+    "1. 언어 제한: 번역과 단어 설명은 반드시 일본어·한국어만 사용하고, 영어 단어·영문 사전 뜻·괄호 영문 병기·로마자는 절대 쓰지 마라.\n"
+    "2. translation: 문맥에 맞는 자연스러운 한국어 번역 (영어 병기·강조 기호 없이).\n"
+    "3. words: 학습 가치가 있는 주요 어절/단어 배열 (1글자 단순 조사 및 구두점 제외, 동사·형용사 활용형은 한 덩어리).\n"
+    "   - s: 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻(한자어면 한국어 훈음 포함 1줄, 영어·강조 기호 금지), j: JLPT 등급(N1~N5 또는 기타)\n"
     '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"...","m":"...","j":"N3"}]}\n'
     "문장: {sentence}"
 )
@@ -92,14 +105,43 @@ ONE_SHOT_TEXT_PROMPT = (
 VOCAB_REFINE_PROMPT = (
     "다음 일본어 단어 목록에 대해 각 단어의 JLPT 등급(N1~N5 또는 기타)과 문맥을 반영한 정제된 사전식 의미를 JSON으로 답해줘.\n"
     "규칙:\n"
-    "1. jlpt: N1, N2, N3, N4, N5 중 하나 (해당 없거나 불명확하면 기타).\n"
-    "2. meaning: 단어의 핵심 의미/한국어 표제어 뜻 (간결하게 1~2개).\n"
-    "3. nuance: 주어진 문맥에서의 뉘앙스나 용법 (1줄, 없으면 빈 문자열).\n"
-    "4. kanji: 한자어인 경우 각 한자의 한국 한자음과 뜻 (예: 裏(속 리) · 切(끊을 절), 없으면 빈 문자열).\n"
-    "5. 강조 표시(*, **) 쓰지 말 것.\n"
+    "1. 언어 제한: 모든 뜻·뉘앙스·한자 풀이는 반드시 한국어와 일본어만 사용하라. 영어 단어·영문 사전 뜻·괄호 영문 병기·로마자 절대 금지.\n"
+    "2. jlpt: N1, N2, N3, N4, N5 중 하나 (해당 없거나 불명확하면 기타).\n"
+    "3. meaning: 단어의 핵심 의미/한국어 표제어 뜻 (간결하게 1~2개).\n"
+    "4. nuance: 주어진 문맥에서의 뉘앙스나 용법 (1줄, 없으면 빈 문자열).\n"
+    "5. kanji: 한자어인 경우 각 한자의 한국어 훈음 (예: 裏(속 리) · 切(끊을 절), 없으면 빈 문자열).\n"
+    "6. 강조 표시(*, **) 쓰지 말 것.\n"
     '출력 JSON 형식: {{"단어": {{"jlpt": "N1", "meaning": "...", "nuance": "...", "kanji": "..."}}}}\n'
     "단어 및 문맥 목록:\n{items}"
 )
+
+_EN_PAREN_RE = re.compile(r"\s*[(\（]([A-Za-z0-9\s,;:/'\"~!?.\-+=&]+)[)\）]")
+
+
+def strip_english_glosses(text: str) -> str:
+    """한글·일본어 없이 영어만 들어 있는 괄호 주석((betrayal), （to eat） 등)을 제거한다.
+
+    한국어 괄호, JLPT 등급(N1~N5), 원문 대문자 약어(HP, MP, OK 등)는 보존한다.
+    """
+    if not text:
+        return ""
+
+    def _repl(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        has_lower = any("a" <= ch <= "z" for ch in inner)
+        has_ascii_letter = any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in inner)
+        has_sep = any(ch in inner for ch in (" ", "\t", ",", ";", "/"))
+        if has_lower or (has_ascii_letter and has_sep):
+            return ""
+        return match.group(0)
+
+    cleaned_lines: list[str] = []
+    for line in str(text).splitlines():
+        stripped = _EN_PAREN_RE.sub(_repl, line)
+        stripped = re.sub(r"[ \t]{2,}", " ", stripped)
+        stripped = re.sub(r"[ \t]+([.,!?。、])", r"\1", stripped)
+        cleaned_lines.append(stripped.strip())
+    return "\n".join(cleaned_lines).strip()
 
 
 @dataclass
@@ -337,7 +379,9 @@ def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
     raw_sentence = str(data.get("sentence") or fallback_sentence or "").replace("\\n", "\n").strip()
     lines = [ln.strip() for ln in raw_sentence.splitlines() if ln.strip()]
     sentence = "\n".join(lines)
-    translation = str(data.get("translation") or "").replace("\\n", "\n").strip()
+    translation = strip_english_glosses(
+        str(data.get("translation") or "").replace("\\n", "\n")
+    ).strip()
 
     words_raw = data.get("words")
     morphs: list[Morpheme] = []
@@ -360,7 +404,9 @@ def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
                 lemma = surface
             reading_raw = str(item.get("r") or item.get("reading") or surface).strip()
             reading = to_hiragana(reading_raw) if reading_raw and reading_raw != "*" else surface
-            meaning = str(item.get("m") or item.get("meaning") or item.get("explanation") or "").strip()
+            meaning = strip_english_glosses(
+                str(item.get("m") or item.get("meaning") or item.get("explanation") or "")
+            ).strip()
             jlpt_raw = str(item.get("j") or item.get("jlpt") or "").strip().upper()
             jlpt = jlpt_raw if jlpt_raw in ("N1", "N2", "N3", "N4", "N5", "기타") else (jlpt_raw if jlpt_raw else "")
             punct = is_punct_token(surface, pos)
@@ -391,9 +437,9 @@ def parse_refine_json(raw: str) -> dict[str, RefinedEntry]:
             continue
         if isinstance(val, dict):
             jlpt = str(val.get("jlpt") or "").strip().upper() or "기타"
-            meaning = str(val.get("meaning") or "").strip()
-            nuance = str(val.get("nuance") or "").strip()
-            kanji = str(val.get("kanji") or "").strip()
+            meaning = strip_english_glosses(str(val.get("meaning") or "")).strip()
+            nuance = strip_english_glosses(str(val.get("nuance") or "")).strip()
+            kanji = strip_english_glosses(str(val.get("kanji") or "")).strip()
             result[word] = RefinedEntry(
                 jlpt=jlpt,
                 meaning=meaning,
@@ -401,7 +447,7 @@ def parse_refine_json(raw: str) -> dict[str, RefinedEntry]:
                 kanji=kanji,
             )
         elif isinstance(val, str):
-            meaning = val.strip()
+            meaning = strip_english_glosses(val).strip()
             result[word] = RefinedEntry(
                 jlpt="기타",
                 meaning=meaning,
@@ -641,7 +687,9 @@ class _CachedTextExplainer(Explainer):
             if persisted:
                 self._text_cache.put(cache_key, persisted)
                 return persisted
-        res = self._call_text_llm(PROMPT.format(word=word, sentence=sentence), json_mode=False)
+        res = strip_english_glosses(
+            self._call_text_llm(PROMPT.format(word=word, sentence=sentence), json_mode=False)
+        )
         if res:
             self._text_cache.put(cache_key, res)
             if self._persistent_cache is not None:
@@ -658,7 +706,9 @@ class _CachedTextExplainer(Explainer):
             if persisted:
                 self._text_cache.put(cache_key, persisted)
                 return persisted
-        res = self._call_text_llm(TRANSLATE_PROMPT.format(sentence=sentence), json_mode=False)
+        res = strip_english_glosses(
+            self._call_text_llm(TRANSLATE_PROMPT.format(sentence=sentence), json_mode=False)
+        )
         if res:
             self._text_cache.put(cache_key, res)
             if self._persistent_cache is not None:
@@ -712,7 +762,7 @@ class _CachedTextExplainer(Explainer):
                 continue
             val = data.get(w.lemma) or data.get(w.surface)
             if val and isinstance(val, str):
-                cleaned = val.strip()
+                cleaned = strip_english_glosses(val).strip()
                 result[w.lemma] = cleaned
                 if w.lemma:
                     self._text_cache.put(f"exp:{w.lemma}|{sentence}", cleaned)
@@ -805,7 +855,11 @@ class GeminiExplainer(_CachedTextExplainer):
         target_model = model or self._model
         if json_mode:
             try:
-                cfg = types.GenerateContentConfig(response_mime_type="application/json")
+                cfg = types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    temperature=0.2,
+                )
                 r = self._client.models.generate_content(
                     model=target_model, contents=contents, config=cfg
                 )
@@ -813,7 +867,13 @@ class GeminiExplainer(_CachedTextExplainer):
             except Exception as e:
                 if _is_quota_error(e) or _is_auth_error(e):
                     raise
-        r = self._client.models.generate_content(model=target_model, contents=contents)
+        cfg = types.GenerateContentConfig(
+            system_instruction=SYSTEM_INSTRUCTION,
+            temperature=0.2,
+        )
+        r = self._client.models.generate_content(
+            model=target_model, contents=contents, config=cfg
+        )
         return (r.text or "").strip()
 
     def analyze_image(self, image) -> SceneAnalysis:
@@ -847,7 +907,11 @@ class GeminiExplainer(_CachedTextExplainer):
             return self.analyze_image(image)
 
         part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
-        cfg = types.GenerateContentConfig(response_mime_type="application/json")
+        cfg = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            system_instruction=SYSTEM_INSTRUCTION,
+            temperature=0.2,
+        )
         chunks: list[str] = []
         last_sent, last_trans = "", ""
         try:
@@ -862,6 +926,7 @@ class GeminiExplainer(_CachedTextExplainer):
                 chunks.append(txt)
                 if on_partial is not None:
                     sent, trans = extract_partial_scene("".join(chunks))
+                    trans = strip_english_glosses(trans) if trans else ""
                     if (sent or trans) and (sent != last_sent or trans != last_trans):
                         last_sent, last_trans = sent, trans
                         on_partial(sent, trans)
@@ -903,7 +968,13 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
 
     def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str:
-        return self._chat([{"role": "user", "content": prompt}], json_mode=json_mode)
+        return self._chat(
+            [
+                {"role": "system", "content": SYSTEM_INSTRUCTION},
+                {"role": "user", "content": prompt},
+            ],
+            json_mode=json_mode,
+        )
 
     def _chat(self, messages: list[dict], json_mode: bool = False) -> str:
         payload: dict = {
@@ -931,6 +1002,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
 
         b64 = base64.b64encode(img_bytes).decode("ascii")
         messages = [
+            {"role": "system", "content": SYSTEM_INSTRUCTION},
             {
                 "role": "user",
                 "content": [
@@ -940,7 +1012,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                         "image_url": {"url": f"data:{mime_type};base64,{b64}"},
                     },
                 ],
-            }
+            },
         ]
         raw = self._chat(messages, json_mode=True)
         scene = parse_scene_json(raw)
@@ -964,6 +1036,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             "stream": True,
             "response_format": {"type": "json_object"},
             "messages": [
+                {"role": "system", "content": SYSTEM_INSTRUCTION},
                 {
                     "role": "user",
                     "content": [
@@ -973,7 +1046,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                             "image_url": {"url": f"data:{mime_type};base64,{b64}"},
                         },
                     ],
-                }
+                },
             ],
         }
         url = f"{self._base_url}/chat/completions"

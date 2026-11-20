@@ -836,11 +836,6 @@ class Overlay(QWidget):
         key = f"{m.lemma}|{self._sentence}"
         self._active_key = key
 
-        # 오프라인 사전 뜻 조회 (JMdict 보조)
-        dict_gloss = ""
-        if self._dict is not None and hasattr(self._dict, "lookup_word"):
-            dict_gloss = self._dict.lookup_word(m.lemma, m.surface)
-
         cached_meaning = self._llm_cache.get(key) or getattr(m, "meaning", "")
         if not cached_meaning and self._explainer is not None:
             fn = getattr(self._explainer, "get_cached_explanation", None)
@@ -854,7 +849,7 @@ class Overlay(QWidget):
             surface=m.surface,
             reading=m.reading if m.reading != "*" else "",
             pos=m.pos,
-            gloss=dict_gloss,
+            gloss="",
             explanation=cached_meaning,
             context=self._sentence,
             jlpt=getattr(m, "jlpt", "") or "",
@@ -873,20 +868,13 @@ class Overlay(QWidget):
             "이미 단어장에 등록된 단어입니다" if already_saved else ("" if has_vocab else "(단어장 비활성)")
         )
 
-        # 한국어 설명 표시 (캐시/원샷 결과가 있으면 0초 즉시 표시!)
+        # 한국어 설명 표시 (캐시/원샷 결과가 있으면 0초 즉시 표시, 영어 사전은 혼입 방지)
         if cached_meaning:
-            if dict_gloss and dict_gloss not in cached_meaning:
-                self._d_llm.setText(f"{cached_meaning}\n[사전] {dict_gloss}")
-            else:
-                self._d_llm.setText(cached_meaning)
+            self._d_llm.setText(cached_meaning)
         elif self._explainer is None:
-            if dict_gloss:
-                self._d_llm.setText(f"[사전] {dict_gloss}\n(한국어 문맥 설명은 .env 에 API 키 설정 시 표시)")
-            else:
-                self._d_llm.setText("한국어 설명: .env 에 GEMINI_API_KEY 또는 OPENAI_API_KEY 를 넣으면 표시됨")
+            self._d_llm.setText("한국어 설명: .env 에 GEMINI_API_KEY 또는 OPENAI_API_KEY 를 넣으면 표시됨")
         else:
-            prefix = f"[사전] {dict_gloss}\n" if dict_gloss else ""
-            self._d_llm.setText(f"{prefix}⏳ 문맥 설명 생성 중… (완료 시 즉시 갱신)")
+            self._d_llm.setText("⏳ 문맥 설명 생성 중… (완료 시 즉시 갱신)")
             if key not in self._inflight_keys:
                 self._inflight_keys.add(key)
                 threading.Thread(
@@ -897,7 +885,7 @@ class Overlay(QWidget):
         self._relayout()
 
     def _format_kanji(self, text: str) -> str:
-        """KANJIDIC2 한자 분해: 한국어 음 + 음독 + 훈독 + 한자 뜻(meanings)."""
+        """KANJIDIC2 한자 분해: 한국어 음 + 음독 + 훈독(영어 뜻 제외)."""
         if not self._dict:
             return ""
         lines = []
@@ -905,17 +893,18 @@ class Overlay(QWidget):
             kor = "/".join(k.get("korean") or [])
             on = "/".join((k.get("on") or [])[:2])
             kun = "/".join((k.get("kun") or [])[:2])
-            meanings = ", ".join((k.get("meanings") or [])[:3])
-            parts = filter(
-                None,
-                [
-                    f"음 {kor}" if kor else "",
-                    f"音 {on}" if on else "",
-                    f"訓 {kun}" if kun else "",
-                    f"뜻 {meanings}" if meanings else "",
-                ],
+            parts = list(
+                filter(
+                    None,
+                    [
+                        f"음 {kor}" if kor else "",
+                        f"音 {on}" if on else "",
+                        f"訓 {kun}" if kun else "",
+                    ],
+                )
             )
-            lines.append(f"{k['literal']}   " + "  ·  ".join(parts))
+            if parts:
+                lines.append(f"{k['literal']}   " + "  ·  ".join(parts))
         return "\n".join(lines)
 
     def _llm_worker(self, key: str, word: str, sentence: str):
@@ -963,13 +952,7 @@ class Overlay(QWidget):
         if self._sentence == sentence and self._active_key in self._llm_cache:
             val = self._llm_cache[self._active_key]
             if val and self._panel.isVisible():
-                dict_gloss = ""
-                if self._current_saved and self._current_saved.gloss:
-                    dict_gloss = self._current_saved.gloss
-                if dict_gloss and dict_gloss not in val:
-                    self._d_llm.setText(f"{val}\n[사전] {dict_gloss}")
-                else:
-                    self._d_llm.setText(val)
+                self._d_llm.setText(val)
                 if self._current_saved:
                     self._current_saved.explanation = val
                 self._relayout()
@@ -1112,11 +1095,7 @@ class Overlay(QWidget):
             self._current_saved.explanation = formatted
             self._current_saved.jlpt = jlpt
             if self._panel.isVisible():
-                dict_gloss = self._current_saved.gloss or ""
-                if dict_gloss and dict_gloss not in formatted:
-                    self._d_llm.setText(f"{formatted}\n[사전] {dict_gloss}")
-                else:
-                    self._d_llm.setText(formatted)
+                self._d_llm.setText(formatted)
                 self._relayout()
 
     # ---------- 히스토리 탐색 및 직전 영역 재캡처 ----------

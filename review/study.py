@@ -32,7 +32,7 @@ SESSION_CAP = 20        # 한 세션 최대 신규/due 카드 수
 MAX_REQUEUE_PER_CARD = 2  # 한 세션 내 오답 카드 최대 재출제 횟수
 STUDY_MODES = [
     ("standard", "일→한"),
-    ("cloze", "빈칸(Cloze)"),
+    ("cloze", "빈칸 채우기"),
     ("reverse", "한→일"),
 ]
 
@@ -111,7 +111,7 @@ class ReviewSession(QWidget):
         super().__init__()
         self._vocab = vocab
         self._today = date.today()
-        self.setWindowTitle("복습 (SRS)")
+        self.setWindowTitle("단어 복습")
         self.resize(660, 480)
 
         self._total_due = vocab.due_count()
@@ -327,12 +327,12 @@ class ReviewSession(QWidget):
         is_leech = row["id"] in self._leech_ids or lapses >= LEECH_LAPSE_THRESHOLD
         remaining = max(0, self._total_due - self._initial_count)
         if is_leech:
-            self._note.setText("⚠ 취약 단어(Leech) · ★ 자동 중요 표시")
+            self._note.setText("⚠ 자주 틀린 단어 · ★ 자동 중요 표시")
         elif is_retry:
             self._note.setText("오답 재확인 카드")
         elif remaining > 0:
             self._note.setText(
-                f"오늘 due {self._total_due}개 중 {self._initial_count}개 (남은 {remaining}개는 다음에)"
+                f"오늘 복습 대상 {self._total_due}개 중 {self._initial_count}개 (남은 {remaining}개는 다음에)"
             )
         else:
             self._note.setText("")
