@@ -59,13 +59,13 @@ _SRS_COLUMNS = [
 ]
 
 _ALLOWED_ORDERS = {
-    "last_seen DESC",
-    "last_seen ASC",
-    "first_seen DESC",
-    "first_seen ASC",
-    "seen_count DESC",
-    "lemma ASC",
-    "srs_due ASC",
+    "last_seen DESC": "last_seen DESC, id DESC",
+    "last_seen ASC": "last_seen ASC, id ASC",
+    "first_seen DESC": "first_seen DESC, id DESC",
+    "first_seen ASC": "first_seen ASC, id ASC",
+    "seen_count DESC": "seen_count DESC, last_seen DESC",
+    "lemma ASC": "lemma ASC",
+    "srs_due ASC": "(srs_due IS NULL) DESC, srs_due ASC, last_seen DESC",
 }
 
 
@@ -87,6 +87,23 @@ def _now() -> str:
 
 _MAX_CONTEXTS = 3
 LEECH_LAPSE_THRESHOLD = 4
+_STRUCTURED_TAGS = ("[핵심]", "[문맥]", "[한자]")
+
+
+def _is_structured_explanation(text: str | None) -> bool:
+    s = text or ""
+    return any(tag in s for tag in _STRUCTURED_TAGS)
+
+
+def _normalize_jlpt(jlpt: str | None, default: str = "") -> str:
+    val = (jlpt or "").strip().upper()
+    return val if val else default
+
+
+def _sanitize_csv_cell(val):
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@"):
+        return f"'{val}"
+    return val
 
 
 def _ankiconnect_invoke(
@@ -127,14 +144,24 @@ class VocabStore:
         self._lock = threading.RLock()
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        with self._lock:
-            try:
-                self.conn.execute("PRAGMA journal_mode=WAL")
-                self.conn.execute("PRAGMA synchronous=NORMAL")
-            except sqlite3.Error:
-                pass
-            self.conn.executescript(_SCHEMA)
-            self._migrate()
+        try:
+            with self._lock:
+                try:
+                    self.conn.execute("PRAGMA journal_mode=WAL")
+                    self.conn.execute("PRAGMA synchronous=NORMAL")
+                except sqlite3.Error:
+                    pass
+                self.conn.executescript(_SCHEMA)
+                self._migrate()
+        except Exception:
+            self.conn.close()
+            raise
+
+    def __enter__(self) -> VocabStore:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
 
     def _migrate(self) -> None:
         """기존 DB에 SRS 컬럼이 없으면 추가(멱등). 기존 행·데이터 보존."""
@@ -142,21 +169,50 @@ class VocabStore:
         for name, decl in _SRS_COLUMNS:
             if name not in have:
                 self.conn.execute(f"ALTER TABLE saved_words ADD COLUMN {name} {decl}")
+        self.conn.execute(
+            "UPDATE saved_words SET srs_due = substr(srs_due, 1, 10) "
+            "WHERE srs_due IS NOT NULL AND length(srs_due) > 10"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_saved_words_srs_due ON saved_words(srs_due)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_saved_words_last_seen ON saved_words(last_seen DESC)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_saved_words_jlpt ON saved_words(jlpt)"
+        )
         self.conn.commit()
 
     def save(self, e: Saved) -> None:
         """있으면 seen_count+1·last_seen 갱신 및 새 예문 누적(최대 3개), 없으면 삽입(UPSERT)."""
+        lemma = (e.lemma or "").strip() or (e.surface or "").strip()
+        if not lemma:
+            raise ValueError("lemma must not be empty")
+        surface = (e.surface or "").strip() or lemma
         now = _now()
-        jlpt_val = getattr(e, "jlpt", "") or ""
+        jlpt_val = _normalize_jlpt(getattr(e, "jlpt", ""), default="")
+        incoming_exp = (e.explanation or "").strip()
         with self._lock:
             row = self.conn.execute(
-                "SELECT context FROM saved_words WHERE lemma = ?", (e.lemma,)
+                "SELECT context, explanation FROM saved_words WHERE lemma = ?", (lemma,)
             ).fetchone()
             merged_context = (
                 _merge_contexts(row["context"] or "", e.context or "")
                 if row is not None
                 else (e.context or "").strip()
             )
+            if row is not None:
+                existing_exp = (row["explanation"] or "").strip()
+                if not incoming_exp or (
+                    _is_structured_explanation(existing_exp)
+                    and not _is_structured_explanation(incoming_exp)
+                ):
+                    merged_explanation = existing_exp
+                else:
+                    merged_explanation = incoming_exp
+            else:
+                merged_explanation = incoming_exp
             self.conn.execute(
                 """
                 INSERT INTO saved_words
@@ -177,12 +233,12 @@ class VocabStore:
                                        THEN excluded.jlpt ELSE saved_words.jlpt END
                 """,
                 (
-                    e.lemma,
-                    e.surface,
-                    e.reading,
-                    e.pos,
-                    e.gloss,
-                    e.explanation,
+                    lemma,
+                    surface,
+                    (e.reading or "").strip(),
+                    (e.pos or "").strip(),
+                    (e.gloss or "").strip(),
+                    merged_explanation,
                     merged_context,
                     now,
                     now,
@@ -194,11 +250,12 @@ class VocabStore:
 
     def has_lemma(self, lemma: str) -> bool:
         """해당 기본형(lemma)이 이미 단어장에 저장되어 있는지 확인."""
-        if not lemma:
+        clean = (lemma or "").strip()
+        if not clean:
             return False
         with self._lock:
             row = self.conn.execute(
-                "SELECT 1 FROM saved_words WHERE lemma = ? LIMIT 1", (lemma,)
+                "SELECT 1 FROM saved_words WHERE lemma = ? LIMIT 1", (clean,)
             ).fetchone()
             return row is not None
 
@@ -223,14 +280,17 @@ class VocabStore:
             updates.append("reading = ?")
             params.append(reading.strip())
         if explanation is not None:
+            clean_exp = explanation.strip()
             updates.append("explanation = ?")
-            params.append(explanation.strip())
+            params.append(clean_exp)
+            if jlpt is None and clean_exp:
+                updates.append("jlpt = CASE WHEN COALESCE(jlpt, '') = '' THEN '기타' ELSE jlpt END")
         if context is not None:
             updates.append("context = ?")
             params.append(context.strip())
         if jlpt is not None:
             updates.append("jlpt = ?")
-            params.append(jlpt.strip())
+            params.append(_normalize_jlpt(jlpt, default=""))
         if not updates:
             return
         params.append(row_id)
@@ -243,23 +303,30 @@ class VocabStore:
 
     def update_refined(self, row_id: int, jlpt: str, explanation: str) -> None:
         """AI 단어 정밀화 결과(JLPT 등급, 문맥 기반 심층 설명)를 저장."""
-        norm_jlpt = (jlpt or "").strip().upper() or "기타"
+        norm_jlpt = _normalize_jlpt(jlpt, default="기타")
+        clean_exp = (explanation or "").strip()
         with self._lock:
             self.conn.execute(
-                "UPDATE saved_words SET jlpt = ?, explanation = ? WHERE id = ?",
-                (norm_jlpt, explanation.strip(), row_id),
+                "UPDATE saved_words SET jlpt = ?, "
+                "explanation = CASE WHEN ? != '' THEN ? ELSE COALESCE(explanation, '') END "
+                "WHERE id = ?",
+                (norm_jlpt, clean_exp, clean_exp, row_id),
             )
             self.conn.commit()
 
     def update_refined_by_lemma(self, lemma: str, jlpt: str, explanation: str) -> bool:
         """lemma 기준으로 AI 단어 정밀화 결과(JLPT 등급, 문맥 기반 심층 설명)를 저장."""
-        if not lemma:
+        clean_lemma = (lemma or "").strip()
+        if not clean_lemma:
             return False
-        norm_jlpt = (jlpt or "").strip().upper() or "기타"
+        norm_jlpt = _normalize_jlpt(jlpt, default="기타")
+        clean_exp = (explanation or "").strip()
         with self._lock:
             cur = self.conn.execute(
-                "UPDATE saved_words SET jlpt = ?, explanation = ? WHERE lemma = ?",
-                (norm_jlpt, explanation.strip(), lemma),
+                "UPDATE saved_words SET jlpt = ?, "
+                "explanation = CASE WHEN ? != '' THEN ? ELSE COALESCE(explanation, '') END "
+                "WHERE lemma = ?",
+                (norm_jlpt, clean_exp, clean_exp, clean_lemma),
             )
             self.conn.commit()
             return cur.rowcount > 0
@@ -279,7 +346,7 @@ class VocabStore:
         starred_only: bool = False,
         jlpt_filter: str | None = None,
     ) -> list[sqlite3.Row]:
-        safe_order = order if order in _ALLOWED_ORDERS else "last_seen DESC"
+        safe_order = _ALLOWED_ORDERS.get(order, _ALLOWED_ORDERS["last_seen DESC"])
         conditions: list[str] = []
         params: list = []
 
@@ -306,10 +373,11 @@ class VocabStore:
         starred_only: bool = False,
         jlpt_filter: str | None = None,
     ) -> list[sqlite3.Row]:
-        like = f"%{q}%"
+        escaped_q = (q or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped_q}%"
         conditions: list[str] = [
-            "(lemma LIKE ? OR surface LIKE ? OR reading LIKE ? "
-            "OR gloss LIKE ? OR explanation LIKE ? OR context LIKE ?)"
+            "(lemma LIKE ? ESCAPE '\\' OR surface LIKE ? ESCAPE '\\' OR reading LIKE ? ESCAPE '\\' "
+            "OR gloss LIKE ? ESCAPE '\\' OR explanation LIKE ? ESCAPE '\\' OR context LIKE ? ESCAPE '\\')"
         ]
         params: list = [like, like, like, like, like, like]
 
@@ -350,7 +418,7 @@ class VocabStore:
     # ---------- SRS 복습 ----------
     def due_cards(self, limit: int | None = None, now: str | None = None) -> list[sqlite3.Row]:
         """복습 대상 카드: srs_due 가 NULL(신규) 이거나 now 이하."""
-        now = now or date.today().isoformat()
+        now = (now or date.today().isoformat()).strip()[:10]
         sql = (
             "SELECT * FROM saved_words WHERE srs_due IS NULL OR srs_due <= ? "
             "ORDER BY (srs_due IS NULL) DESC, srs_due ASC, last_seen DESC"
@@ -364,7 +432,7 @@ class VocabStore:
 
     def due_count(self, now: str | None = None) -> int:
         """오늘 복습할 카드 수 (버튼 라벨용)."""
-        now = now or date.today().isoformat()
+        now = (now or date.today().isoformat()).strip()[:10]
         with self._lock:
             return self.conn.execute(
                 "SELECT COUNT(*) FROM saved_words WHERE srs_due IS NULL OR srs_due <= ?",
@@ -375,11 +443,12 @@ class VocabStore:
         self, row_id: int, due: str, interval: int, ease: float, reps: int, lapses: int
     ) -> None:
         """채점 후 SRS 스케줄 영속화."""
+        clean_due = (due or "").strip()[:10] or None
         with self._lock:
             self.conn.execute(
                 "UPDATE saved_words SET srs_due=?, srs_interval=?, srs_ease=?, "
                 "srs_reps=?, srs_lapses=? WHERE id=?",
-                (due, interval, ease, reps, lapses, row_id),
+                (clean_due, interval, ease, reps, lapses, row_id),
             )
             self.conn.commit()
 
@@ -394,7 +463,7 @@ class VocabStore:
             w = csv.writer(f)
             w.writerow(cols)
             for r in rows:
-                w.writerow([r[c] for c in cols])
+                w.writerow([_sanitize_csv_cell(r[c]) for c in cols])
         return len(rows)
 
     def export_anki_tsv(self, path: Path | str) -> int:
@@ -440,29 +509,26 @@ class VocabStore:
 
     def get_study_stats(self, now: str | None = None) -> dict[str, int]:
         """단어장 학습 현황 요약(총 단어, 오늘 복습 대상, 중요, 취약 Leech, 장기 기억 완료)."""
-        now = now or date.today().isoformat()
+        now = (now or date.today().isoformat()).strip()[:10]
         with self._lock:
-            total = self.conn.execute("SELECT COUNT(*) FROM saved_words").fetchone()[0]
-            due = self.conn.execute(
-                "SELECT COUNT(*) FROM saved_words WHERE srs_due IS NULL OR srs_due <= ?",
-                (now,),
-            ).fetchone()[0]
-            starred = self.conn.execute(
-                "SELECT COUNT(*) FROM saved_words WHERE starred = 1"
-            ).fetchone()[0]
-            leeches = self.conn.execute(
-                "SELECT COUNT(*) FROM saved_words WHERE COALESCE(srs_lapses, 0) >= ?",
-                (LEECH_LAPSE_THRESHOLD,),
-            ).fetchone()[0]
-            mastered = self.conn.execute(
-                "SELECT COUNT(*) FROM saved_words WHERE COALESCE(srs_interval, 0) >= 21"
-            ).fetchone()[0]
+            row = self.conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN srs_due IS NULL OR srs_due <= ? THEN 1 ELSE 0 END), 0) AS due,
+                    COALESCE(SUM(CASE WHEN starred = 1 THEN 1 ELSE 0 END), 0) AS starred,
+                    COALESCE(SUM(CASE WHEN COALESCE(srs_lapses, 0) >= ? THEN 1 ELSE 0 END), 0) AS leeches,
+                    COALESCE(SUM(CASE WHEN COALESCE(srs_interval, 0) >= 21 THEN 1 ELSE 0 END), 0) AS mastered
+                FROM saved_words
+                """,
+                (now, LEECH_LAPSE_THRESHOLD),
+            ).fetchone()
         return {
-            "total": int(total),
-            "due": int(due),
-            "starred": int(starred),
-            "leeches": int(leeches),
-            "mastered": int(mastered),
+            "total": int(row["total"] or 0),
+            "due": int(row["due"] or 0),
+            "starred": int(row["starred"] or 0),
+            "leeches": int(row["leeches"] or 0),
+            "mastered": int(row["mastered"] or 0),
         }
 
     def sync_ankiconnect(
@@ -534,12 +600,13 @@ class VocabStore:
                 added += 1
                 continue
             # 이미 동일 노트가 있으면 찾아서 내용 갱신
-            query_front = fronts[idx].replace('"', '\\"')
+            safe_deck = deck_name.replace("\\", "\\\\").replace('"', '\\"')
+            query_front = fronts[idx].replace("\\", "\\\\").replace('"', '\\"')
             try:
                 existing_ids = _ankiconnect_invoke(
                     url,
                     "findNotes",
-                    {"query": f'deck:"{deck_name}" "{query_front}"'},
+                    {"query": f'deck:"{safe_deck}" front:"{query_front}*"'},
                     timeout_sec=timeout_sec,
                 )
                 if existing_ids:
