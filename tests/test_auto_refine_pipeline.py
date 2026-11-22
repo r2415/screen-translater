@@ -8,6 +8,7 @@ from tests.test_ui_fixes import _install_qt_stubs_if_needed
 
 _install_qt_stubs_if_needed()
 
+from PySide6.QtWidgets import QApplication
 from review.store import Saved, VocabStore
 from review.study import ReviewSession
 from review.view import ReviewWindow
@@ -32,6 +33,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 self.assertTrue(win.is_refining())
                 if win._refine_thread:
                     win._refine_thread.join(timeout=2.0)
+                QApplication.processEvents()
                 self.assertFalse(win.is_refining())
 
                 # Check store updated
@@ -39,6 +41,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(rows[0]["jlpt"], "N5")
                 self.assertIn("[핵심] 달리다", rows[0]["explanation"])
+                win.close()
             finally:
                 store.close()
 
@@ -46,7 +49,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = VocabStore(Path(tmpdir) / "test_cancel.db")
             try:
-                for i in range(15):
+                for i in range(25):
                     store.save(Saved(lemma=f"単語{i}", surface=f"単語{i}", reading=f"たんご{i}", explanation=f"단어{i}"))
 
                 explainer = MagicMock()
@@ -69,7 +72,9 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 self.assertTrue(win._cancel_refine)
                 if win._refine_thread:
                     win._refine_thread.join(timeout=2.0)
+                QApplication.processEvents()
                 self.assertFalse(win.is_refining())
+                win.close()
             finally:
                 store.close()
 
@@ -81,6 +86,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 store.save(Saved(lemma="未知語", surface="未知語", reading="みちご", explanation="알 수 없음"))
 
                 session = ReviewSession(store)
+                session.show()
                 self.assertEqual(len(session._queue), 2)
 
                 # Card 1: 食べる has jlpt=N5
@@ -97,6 +103,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 session._reveal()
                 self.assertTrue(session._showing_back)
                 self.assertFalse(session._jlpt_badge.isVisible())
+                session.close()
             finally:
                 store.close()
 
@@ -117,9 +124,11 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 self.assertTrue(win.is_refining())
                 if win._refine_thread:
                     win._refine_thread.join(timeout=2.0)
+                QApplication.processEvents()
                 self.assertFalse(win.is_refining())
                 row = store.all()[0]
                 self.assertEqual(row["jlpt"], "N5")
+                win.close()
             finally:
                 store.close()
 
@@ -127,18 +136,28 @@ class TestAutoRefinePipeline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = VocabStore(Path(tmpdir) / "test_chunk_err.db")
             try:
-                for i in range(15):
-                    store.save(Saved(lemma=f"単語{i}", surface=f"単語{i}", reading=f"たんご{i}", explanation=f"원래설명{i}"))
+                for i in range(25):
+                    store.save(
+                        Saved(
+                            lemma=f"単語{i}",
+                            surface=f"単語{i}",
+                            reading=f"たんご{i}",
+                            explanation=f"원래설명{i}",
+                            context=f"첫문장{i}\n둘째문장{i}\n셋째문장{i}",
+                        )
+                    )
 
                 chunk_sizes = []
                 chunk1_words = []
                 chunk2_words = []
+                sent_contexts = []
                 call_count = 0
 
                 def _fake_refine(batch):
                     nonlocal call_count
                     call_count += 1
                     chunk_sizes.append(len(batch))
+                    sent_contexts.extend([ctx for _, ctx in batch])
                     if call_count == 1:
                         chunk1_words.extend([w for w, _ in batch])
                     if call_count == 2:
@@ -156,13 +175,15 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 win.start_auto_refine()
                 if win._refine_thread:
                     win._refine_thread.join(timeout=2.0)
+                QApplication.processEvents()
 
-                # Chunk sizes should be 10 and 5
-                self.assertEqual(chunk_sizes, [10, 5])
+                # Chunk sizes should be 20 and 5, and only first context line is sent
+                self.assertEqual(chunk_sizes, [20, 5])
+                self.assertTrue(all("\n" not in ctx and ctx.startswith("첫문장") for ctx in sent_contexts))
                 # Chunk 2 failed: those rows should preserve their original explanation
                 rows = {r["lemma"]: r for r in store.all()}
                 # Chunk 1 succeeded
-                self.assertTrue(len(chunk1_words) == 10)
+                self.assertTrue(len(chunk1_words) == 20)
                 for w in chunk1_words:
                     self.assertEqual(rows[w]["jlpt"], "N2")
                     self.assertIn("정제됨", rows[w]["explanation"])
@@ -171,6 +192,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 for w in chunk2_words:
                     self.assertEqual(rows[w]["jlpt"], "")
                     self.assertTrue(rows[w]["explanation"].startswith("원래설명"))
+                win.close()
             finally:
                 store.close()
 
@@ -188,11 +210,13 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 win.start_auto_refine()
                 if win._refine_thread:
                     win._refine_thread.join(timeout=2.0)
+                QApplication.processEvents()
 
                 rows = store.all()
                 self.assertEqual(rows[0]["jlpt"], "기타")
                 # Ensure no longer unrefined
                 self.assertFalse(win.has_unrefined_words())
+                win.close()
             finally:
                 store.close()
 
@@ -204,6 +228,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 win = ReviewWindow(store, explainer=None)
                 win._on_btn_refine_clicked()
                 self.assertIn("API", win._refine_status.text())
+                win.close()
             finally:
                 store.close()
 
@@ -213,10 +238,52 @@ class TestAutoRefinePipeline(unittest.TestCase):
             try:
                 win = ReviewWindow(store, explainer=None)
                 scroll_bar = win._scroll_area.verticalScrollBar()
+                if hasattr(scroll_bar, "setRange"):
+                    scroll_bar.setRange(0, 300)
                 scroll_bar.setValue(150)
                 win._on_refine_finished(0)
                 self.assertEqual(scroll_bar.value(), 150)
+                win.close()
             finally:
+                store.close()
+
+    def test_on_refine_finished_after_store_closed_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "test_closed.db")
+            win = ReviewWindow(store, explainer=None)
+            win._is_refining = True
+            store.close()
+            win._on_refine_finished(1)
+            self.assertFalse(win.is_refining())
+            win.close()
+
+    def test_worker_handles_closed_store_mid_flight_without_error(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "test_mid_close.db")
+            thread_errors: list = []
+            orig_hook = threading.excepthook
+            threading.excepthook = lambda args: thread_errors.append(args.exc_value)
+            try:
+                store.save(Saved(lemma="走る", surface="走る", reading="はしる", explanation="달리다"))
+                explainer = MagicMock()
+
+                def _close_store_during_api(_batch):
+                    store.close()
+                    return {"走る": MagicMock(jlpt="N5", formatted_explanation="[핵심] 달리다")}
+
+                explainer.refine_words_batch.side_effect = _close_store_during_api
+                win = ReviewWindow(store, explainer=explainer)
+                win.start_auto_refine()
+                if win._refine_thread:
+                    win._refine_thread.join(timeout=2.0)
+                QApplication.processEvents()
+                self.assertEqual(thread_errors, [])
+                self.assertFalse(win.is_refining())
+                win.close()
+            finally:
+                threading.excepthook = orig_hook
                 store.close()
 
     def test_store_jlpt_case_insensitive_filter(self):

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -52,6 +53,7 @@ AUTO_WATCH_INTERVAL_MS = 1200
 AUTO_WATCH_DIFF_THRESHOLD = 6
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\ScreenTranslaterSingleInstance"
 CAPTURE_HOTKEY_DEBOUNCE_SEC = 0.35
+HIDE_OVERLAY_SETTLE_SEC = 0.035
 
 
 class SingleInstanceGuard:
@@ -224,6 +226,8 @@ class CaptureCoordinator:
             self.bridge.escape.connect(self.on_escape)
         if hasattr(self.overlay, "cancelled"):
             self.overlay.cancelled.connect(self.on_cancelled)
+        if hasattr(self.overlay, "capture_requested"):
+            self.overlay.capture_requested.connect(self.do_capture)
         if hasattr(self.overlay, "recapture_requested"):
             self.overlay.recapture_requested.connect(self.do_recapture)
         if hasattr(self.overlay, "auto_watch_toggled"):
@@ -233,6 +237,9 @@ class CaptureCoordinator:
         if self.overlay.isVisible():
             self.overlay.hide()
             QApplication.processEvents()
+            if os.environ.get("QT_QPA_PLATFORM") != "offscreen" and HIDE_OVERLAY_SETTLE_SEC > 0:
+                time.sleep(HIDE_OVERLAY_SETTLE_SEC)
+                QApplication.processEvents()
 
     def do_capture(self) -> None:
         if self.busy:
@@ -289,7 +296,7 @@ class CaptureCoordinator:
             self.busy = False
             return
         image, captured_rect = res
-        self._start_analysis(image, captured_rect)
+        self._start_analysis(image, captured_rect, bypass_cache=True)
 
     def set_auto_watch(self, enabled: bool) -> None:
         self.auto_watch_enabled = bool(enabled)
@@ -321,25 +328,30 @@ class CaptureCoordinator:
         self._start_analysis(image, rect)
         return True
 
-    def _start_analysis(self, image, rect) -> None:
+    def _start_analysis(self, image, rect, *, bypass_cache: bool = False) -> None:
         self.req_id += 1
         current_id = self.req_id
         self.overlay.show_loading(rect)
         QApplication.processEvents()
         threading.Thread(
             target=self._ocr_worker,
-            args=(current_id, image, rect),
+            args=(current_id, image, rect, bypass_cache),
             daemon=True,
         ).start()
 
-    def _ocr_worker(self, req_id: int, image, rect) -> None:
+    def _ocr_worker(self, req_id: int, image, rect, bypass_cache: bool = False) -> None:
         def _on_partial(sent: str, trans: str) -> None:
             if req_id == self.req_id and (sent or trans):
                 self.bridge.partial_result.emit(req_id, sent, trans, rect)
 
         try:
             text, morphs, translation = _analyze_capture(
-                image, self.ocr, self.explainer, self._one_shot, on_partial=_on_partial
+                image,
+                self.ocr,
+                self.explainer,
+                self._one_shot,
+                on_partial=_on_partial,
+                bypass_cache=bypass_cache,
             )
             if req_id != self.req_id:
                 return
@@ -433,7 +445,14 @@ def _setup_tray(app: QApplication, overlay: Overlay, bridge: Bridge, open_review
         return None
 
 
-def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None):
+def _analyze_capture(
+    image,
+    ocr,
+    explainer,
+    one_shot: bool,
+    on_partial=None,
+    bypass_cache: bool = False,
+):
     """워커 스레드용 분석 파이프라인: (text, morphs, translation) 반환.
 
     1순위: one_shot=True 이고 explainer 가 있으면 analyze_image_stream(또는 analyze_image)
@@ -441,12 +460,22 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None):
     2순위: 비전 원샷이 실패하거나 텍스트 전용 백엔드면 ocr.ocr(image) 로 원문을 읽은 뒤,
           one_shot 텍스트 분석(analyze_text) 또는 로컬 fugashi tokenize(text) 로 폴백한다.
     """
+    def _call_analysis(fn, *args, **kwargs):
+        if bypass_cache:
+            try:
+                return fn(*args, bypass_cache=True, **kwargs)
+            except TypeError as exc:
+                msg = str(exc)
+                if "bypass_cache" not in msg and "unexpected keyword" not in msg:
+                    raise
+        return fn(*args, **kwargs)
+
     if one_shot and explainer is not None:
         try:
             if on_partial is not None and isinstance(explainer, Explainer):
-                scene = explainer.analyze_image_stream(image, on_partial=on_partial)
+                scene = _call_analysis(explainer.analyze_image_stream, image, on_partial=on_partial)
             else:
-                scene = explainer.analyze_image(image)
+                scene = _call_analysis(explainer.analyze_image, image)
             if scene and scene.sentence.strip():
                 morphs = scene.morphs if scene.morphs else tokenize(scene.sentence)
                 return scene.sentence, morphs, scene.translation
@@ -459,7 +488,7 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None):
 
     if one_shot and explainer is not None:
         try:
-            scene = explainer.analyze_text(text)
+            scene = _call_analysis(explainer.analyze_text, text)
             if scene:
                 final_text = scene.sentence.strip() or text
                 morphs = scene.morphs if scene.morphs else tokenize(final_text)

@@ -80,13 +80,30 @@ def _get_val(row: sqlite3.Row | dict, key: str, default="") -> str:
         return default
 
 
+def expand_context_targets(targets: list[str]) -> list[str]:
+    """원형·표면형 우선 매칭 후, 미일치 시 한자+어미 어간(끝 1글자 제외) 후보를 추가."""
+    ordered: list[str] = []
+    for raw in targets:
+        t = (raw or "").strip()
+        if t and t not in ordered:
+            ordered.append(t)
+    for t in list(ordered):
+        if (
+            len(t) >= 2
+            and ("\u4e00" <= t[0] <= "\u9fff" or "\u3400" <= t[0] <= "\u4dbf")
+            and ("\u3041" <= t[-1] <= "\u3096")
+        ):
+            stem = t[:-1]
+            if stem and stem not in ordered:
+                ordered.append(stem)
+    return ordered
+
+
 def _highlight_context(context: str, targets: list[str]) -> str:
     if not context:
         return ""
     escaped = html.escape(context)
-    for target in targets:
-        if not target:
-            continue
+    for target in expand_context_targets(targets):
         esc_target = html.escape(target)
         if esc_target in escaped:
             highlighted = (
@@ -152,11 +169,7 @@ class WordCardWidget(QFrame):
 
         lemma = _get_val(self._row, "lemma")
         surface = _get_val(self._row, "surface")
-        word = surface or lemma
-        if lemma and lemma != word:
-            word_display = f"{word} ({lemma})"
-        else:
-            word_display = word or lemma
+        word_display = lemma or surface
 
         self.word_label = QLabel(word_display)
         self.word_label.setObjectName("card_word")
@@ -293,7 +306,7 @@ class WordCardWidget(QFrame):
             "background: transparent; border: 1px solid #3b4261; border-radius: 4px; "
             "color: #7aa2f7; font-size: 12px; padding: 2px 7px;"
         )
-        self.edit_button.clicked.connect(lambda _checked=False: self.edit_clicked.emit(self.row_id))
+        self.edit_button.clicked.connect(self._on_edit_clicked)
         footer.addWidget(self.edit_button)
 
         self.delete_button = QPushButton("✕")
@@ -305,7 +318,7 @@ class WordCardWidget(QFrame):
             "background: transparent; border: 1px solid #3b4261; border-radius: 4px; "
             "color: #f7768e; font-size: 12px; padding: 2px 7px;"
         )
-        self.delete_button.clicked.connect(lambda _checked=False: self.delete_clicked.emit(self.row_id))
+        self.delete_button.clicked.connect(self._on_delete_clicked)
         footer.addWidget(self.delete_button)
 
         root.addLayout(footer)
@@ -314,6 +327,12 @@ class WordCardWidget(QFrame):
         self._starred = not self._starred
         self.star_button.setText("★" if self._starred else "☆")
         self.star_clicked.emit(self.row_id, self._starred)
+
+    def _on_edit_clicked(self, _checked: bool = False) -> None:
+        self.edit_clicked.emit(self.row_id)
+
+    def _on_delete_clicked(self, _checked: bool = False) -> None:
+        self.delete_clicked.emit(self.row_id)
 
     def mouseDoubleClickEvent(self, event) -> None:
         self.double_clicked.emit(self.row_id)

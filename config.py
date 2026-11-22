@@ -80,11 +80,15 @@ def _env_int(name: str, default: int) -> int:
 # LLM 백엔드 선택: "auto" (기본: 설정된 키 자동 감지), "gemini", "openai"
 LLM_BACKEND = os.environ.get("LLM_BACKEND", "auto").strip().lower()
 
-# Google Gemini (최신 3.5 세대 Stable 초경량·최저가 멀티모달 모델)
+# Google Gemini (캡처/일반: 3.5-flash-lite, 단어장 일괄 정제: 4-hydrogen)
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_REFINE_MODEL = "gemini-4-hydrogen"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
 GEMINI_VISION_MODEL = (
     os.environ.get("GEMINI_VISION_MODEL", "").strip() or GEMINI_MODEL
+)
+GEMINI_REFINE_MODEL = (
+    os.environ.get("GEMINI_REFINE_MODEL", "").strip() or DEFAULT_GEMINI_REFINE_MODEL
 )
 GEMINI_TIMEOUT_MS = _env_int("GEMINI_VISION_TIMEOUT_MS", 30000)
 
@@ -98,6 +102,9 @@ OPENAI_BASE_URL = (
 )
 DEFAULT_OPENAI_MODEL = "gpt-5.4-nano"
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip() or DEFAULT_OPENAI_MODEL
+OPENAI_REFINE_MODEL = (
+    os.environ.get("OPENAI_REFINE_MODEL", "").strip() or OPENAI_MODEL
+)
 
 # 원샷(One-Shot) 모드: 캡처 1회 호출로 [원문 OCR + 한국어 번역 + 핵심 단어 풀이] 동시 추출
 ONE_SHOT_MODE = _env_bool("ONE_SHOT_MODE", True)

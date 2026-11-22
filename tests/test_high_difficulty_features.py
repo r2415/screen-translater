@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import types
@@ -246,36 +247,88 @@ class PerceptualDHashAndPersistentCacheTests(unittest.TestCase):
         self.assertNotEqual(dh1, 0)
         self.assertLessEqual(hamming_distance(dh1, dh2), 4)
 
-    def test_explainer_dhash_near_duplicate_hit_and_persistent_sqlite_cache(self) -> None:
+    def test_explainer_exact_image_hash_hit_and_persistent_sqlite_cache(self) -> None:
         img1 = _make_sample_text_box_image(cursor_color=10)
         img2 = _make_sample_text_box_image(cursor_color=250)
+        self.assertLessEqual(hamming_distance(compute_dhash(img1), compute_dhash(img2)), 4)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "llm_cache.db"
             with patch.dict(sys.modules, _fake_google_modules()):
                 expl1 = GeminiExplainer(api_key="k", model="m")
                 p1 = expl1.enable_persistent_cache(db_path)
-                expl1._gen = MagicMock(
-                    return_value='{"sentence":"大丈夫だ","translation":"괜찮아","words":[{"s":"大丈夫","l":"大丈夫","r":"だいじょうぶ","p":"形状詞","m":"괜찮음","j":"N4"}]}'
-                )
-                s1 = expl1.analyze_image(img1)
-                self.assertEqual(s1.sentence, "大丈夫だ")
-                self.assertEqual(expl1._gen.call_count, 1)
+                try:
+                    expl1._gen = MagicMock(
+                        side_effect=[
+                            '{"sentence":"大丈夫だ","translation":"괜찮아","words":[{"s":"大丈夫","l":"大丈夫","r":"だいじょうぶ","p":"形状詞","m":"괜찮음","j":"N4"}]}',
+                            '{"sentence":"本当か","translation":"진짜야","words":[{"s":"本当","l":"本当","r":"ほんとう","p":"名詞","m":"진실","j":"N4"}]}',
+                            '{"sentence":"大丈夫だ","translation":"괜찮아(재번역)","words":[{"s":"大丈夫","l":"大丈夫","r":"だいじょうぶ","p":"形状詞","m":"괜찮음","j":"N4"}]}',
+                        ]
+                    )
+                    s1 = expl1.analyze_image(img1)
+                    self.assertEqual(s1.sentence, "大丈夫だ")
+                    self.assertEqual(expl1._gen.call_count, 1)
 
-                # Near-duplicate in-memory dHash hit (no second API call)
-                s2 = expl1.analyze_image(img2)
-                self.assertEqual(s2.translation, "괜찮아")
-                self.assertEqual(expl1._gen.call_count, 1)
-                p1.close()
+                    # Identical image hits in-memory exact cache (0 extra API calls)
+                    s1_cached = expl1.analyze_image(img1)
+                    self.assertEqual(s1_cached.translation, "괜찮아")
+                    self.assertEqual(expl1._gen.call_count, 1)
 
-                # New instance reading same SQLite persistent cache hits 0 API calls
+                    # Different image bytes must NOT hit previous translation via fuzzy dHash
+                    s2 = expl1.analyze_image(img2)
+                    self.assertEqual(s2.sentence, "本当か")
+                    self.assertEqual(s2.translation, "진짜야")
+                    self.assertEqual(expl1._gen.call_count, 2)
+
+                    # Explicit bypass_cache=True forces fresh analysis even on identical image and updates cache
+                    s1_forced = expl1.analyze_image(img1, bypass_cache=True)
+                    self.assertEqual(s1_forced.translation, "괜찮아(재번역)")
+                    self.assertEqual(expl1._gen.call_count, 3)
+                finally:
+                    p1.close()
+
+                # New instance reading same SQLite persistent cache hits 0 API calls on exact img1
                 expl2 = GeminiExplainer(api_key="k", model="m")
                 p2 = expl2.enable_persistent_cache(db_path)
-                expl2._gen = MagicMock(side_effect=AssertionError("should load from PersistentLLMCache"))
-                s3 = expl2.analyze_image(img2)
-                self.assertEqual(s3.sentence, "大丈夫だ")
-                self.assertEqual(expl2.explain("大丈夫", "大丈夫だ"), "괜찮음")
-                p2.close()
+                try:
+                    expl2._gen = MagicMock(
+                        return_value='{"sentence":"大丈夫だ","translation":"괜찮아(강제)","words":[]}'
+                    )
+                    s3 = expl2.analyze_image(img1)
+                    self.assertEqual(s3.sentence, "大丈夫だ")
+                    self.assertEqual(s3.translation, "괜찮아(재번역)")
+                    self.assertEqual(expl2._gen.call_count, 0)
+                    self.assertEqual(expl2.explain("大丈夫", "大丈夫だ"), "괜찮음")
+
+                    # bypass_cache=True on new instance forces fresh call despite persistent cache
+                    s3_forced = expl2.analyze_image(img1, bypass_cache=True)
+                    self.assertEqual(s3_forced.translation, "괜찮아(강제)")
+                    self.assertEqual(expl2._gen.call_count, 1)
+                finally:
+                    p2.close()
+
+    def test_build_explainer_enables_persistent_cache_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = {
+                "LLM_BACKEND": "gemini",
+                "GEMINI_API_KEY": "fake-free-key",
+                "GEMINI_API_KEY_PAID": "",
+                "OPENAI_API_KEY": "",
+            }
+            with (
+                patch.dict(sys.modules, _fake_google_modules()),
+                patch.dict(os.environ, env, clear=False),
+                patch("llm.backend.APP_DIR", Path(tmpdir)),
+            ):
+                from llm.backend import build_explainer
+
+                expl = build_explainer()
+                self.assertIsNotNone(expl)
+                self.assertIsNotNone(expl._persistent_cache)
+                try:
+                    self.assertTrue((Path(tmpdir) / "llm_cache.db").exists())
+                finally:
+                    expl._persistent_cache.close()
 
 
 class PaginationAndInPlaceEditTests(unittest.TestCase):
@@ -296,13 +349,20 @@ class PaginationAndInPlaceEditTests(unittest.TestCase):
                     )
 
                 win = ReviewWindow(store)
+                win.show()
                 win.reload()
                 self.assertEqual(len(win._card_widgets), PAGE_SIZE)
                 self.assertTrue(win._btn_load_more.isVisible())
 
+                deleted_id = win._card_widgets[-1].row_id
+                win._delete(deleted_id)
+                self.assertEqual(win._count.text(), f"총 {total - 1}개")
+                self.assertEqual(len(win._card_widgets), PAGE_SIZE - 1)
+                self.assertEqual(len(win._filtered_rows), total - 1)
+
                 added = win.load_more_cards()
                 self.assertEqual(added, 15)
-                self.assertEqual(len(win._card_widgets), total)
+                self.assertEqual(len(win._card_widgets), total - 1)
                 self.assertFalse(win._btn_load_more.isVisible())
 
                 target_card = win._card_widgets[0]
@@ -317,6 +377,7 @@ class PaginationAndInPlaceEditTests(unittest.TestCase):
                 self.assertIs(win._card_widgets[1], sibling_card)
                 self.assertIsNot(win._card_widgets[0], target_card)
                 self.assertIn("수정된 뜻", str(win._card_widgets[0]._row["explanation"]))
+                win.close()
             finally:
                 store.close()
 

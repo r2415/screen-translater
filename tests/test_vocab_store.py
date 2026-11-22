@@ -401,6 +401,27 @@ class TestVocabStore(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_one_shot_word_with_jlpt_but_brief_explanation_is_unrefined(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "test_oneshot_unrefined.db")
+            try:
+                store.save(
+                    Saved(
+                        lemma="裏切る",
+                        surface="裏切る",
+                        reading="うらぎる",
+                        explanation="배신하다",
+                        jlpt="N1",
+                    )
+                )
+                unrefined = store.get_unrefined_words()
+                self.assertEqual([r["lemma"] for r in unrefined], ["裏切る"])
+
+                store.update_refined(unrefined[0]["id"], jlpt="N1", explanation="[핵심] 배신하다")
+                self.assertEqual(store.get_unrefined_words(), [])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

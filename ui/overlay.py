@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from morph.tokenizer import format_inline_furigana, merge_morphemes
+from morph.tokenizer import format_inline_furigana, get_lemma_reading, merge_morphemes
 from review.card import parse_card_explanation
 from review.store import Saved
 
@@ -281,6 +281,7 @@ class _RefineDoneSignal(QObject):
 
 class Overlay(QWidget):
     cancelled = Signal()
+    capture_requested = Signal()
     recapture_requested = Signal(object)  # QRect 전달
     auto_watch_toggled = Signal(bool)     # 고정 영역 자동 감시 온/오프
 
@@ -293,6 +294,7 @@ class Overlay(QWidget):
         self._last_anchor_rect: QRect | None = None
         self._llm_cache: dict[str, str] = {}
         self._brief_cache: dict[str, str] = {}
+        self._prefer_brief_keys: set[str] = set()
         self._active_kanji_fallback: str = ""
         self._trans_cache: dict[str, str] = {}      # 문장 전체 번역 (문장 → 한국어)
         self._active_key = ""
@@ -397,6 +399,14 @@ class Overlay(QWidget):
         self._trans_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._trans_btn.clicked.connect(self._on_translate_clicked)
 
+        self._new_capture_btn = QPushButton("✂ 새 영역 (C)")
+        self._new_capture_btn.setObjectName("transBtn")
+        self._new_capture_btn.setToolTip("새 영역 드래그 캡처 (Alt+C / C)")
+        self._new_capture_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._new_capture_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._new_capture_btn.clicked.connect(self._on_new_capture_clicked)
+        self._new_capture_btn.hide()
+
         self._recapture_btn = QPushButton("🔄 재캡처 (R)")
         self._recapture_btn.setObjectName("transBtn")
         self._recapture_btn.setToolTip("직전 영역 다시 캡처 (Alt+R / R)")
@@ -447,6 +457,7 @@ class Overlay(QWidget):
         trow.addStretch()
         trow.addWidget(self._prev_btn)
         trow.addWidget(self._next_btn)
+        trow.addWidget(self._new_capture_btn)
         trow.addWidget(self._recapture_btn)
         v.addLayout(trow)
 
@@ -539,7 +550,6 @@ class Overlay(QWidget):
         self._is_loading: bool = False
         self._cancelled: bool = False
         self._inflight_keys: set[str] = set()
-        self._refining_lemmas: set[str] = set()
         self.setStyleSheet(_STYLE)
 
     # ---------- 로딩 및 결과 표시 ----------
@@ -556,6 +566,7 @@ class Overlay(QWidget):
         self._trans_btn.hide()
         self._furi_btn.hide()
         self._watch_btn.hide()
+        self._new_capture_btn.hide()
         self._recapture_btn.hide()
         self._prev_btn.hide()
         self._next_btn.hide()
@@ -625,6 +636,7 @@ class Overlay(QWidget):
         self._chip_host.show()
         self._resize_grip.show()
         self._furi_btn.show()
+        self._new_capture_btn.show()
 
         if rect is not None:
             self._recapture_btn.show()
@@ -678,14 +690,24 @@ class Overlay(QWidget):
         for m in display_morphs:
             # 원샷 분석에서 넘어온 단어별 요약 설명은 즉시 미리보기용(_brief_cache)에 적재하고,
             # 이미 구조화된 상세 풀이인 경우에만 _llm_cache에 적재한다.
+            base_word, _ = self._base_word_and_reading(m)
             pre_meaning = getattr(m, "meaning", "")
-            if pre_meaning:
-                m_key = f"{m.lemma}|{text}"
-                if self._is_detailed_explanation(pre_meaning):
-                    self._llm_cache[m_key] = pre_meaning
-                else:
-                    self._brief_cache[m_key] = pre_meaning
-            is_saved = bool(m.lemma and m.lemma in saved_lemmas)
+            if base_word:
+                m_key = f"{base_word}|{text}"
+                if pre_meaning:
+                    if self._is_detailed_explanation(pre_meaning):
+                        self._prefer_brief_keys.discard(m_key)
+                        self._llm_cache[m_key] = pre_meaning
+                    else:
+                        self._llm_cache.pop(m_key, None)
+                        self._brief_cache[m_key] = pre_meaning
+                        if not _from_history:
+                            self._prefer_brief_keys.add(m_key)
+                elif not _from_history:
+                    self._llm_cache.pop(m_key, None)
+                    self._brief_cache.pop(m_key, None)
+                    self._prefer_brief_keys.discard(m_key)
+            is_saved = bool(base_word and base_word in saved_lemmas)
             chip = self._make_chip(m, is_saved=is_saved)
             self._chips.append(chip)
             self._chip_flow.addWidget(chip)
@@ -702,6 +724,19 @@ class Overlay(QWidget):
         self.activateWindow()
         self.setFocus()
 
+    @staticmethod
+    def _base_word_and_reading(m) -> tuple[str, str]:
+        surf = (getattr(m, "surface", "") or "").strip()
+        lemma = (getattr(m, "lemma", "") or "").strip() or surf
+        raw_read = (getattr(m, "reading", "") or "").strip()
+        if raw_read == "*":
+            raw_read = ""
+        if lemma and surf and lemma != surf:
+            reading = get_lemma_reading(lemma, raw_read)
+        else:
+            reading = raw_read or get_lemma_reading(lemma, "")
+        return lemma, reading
+
     def _make_chip(self, m, is_saved: bool = False) -> _ClickableChip:
         chip = _ClickableChip(m)
         chip.setObjectName("chip")
@@ -711,12 +746,13 @@ class Overlay(QWidget):
         lay = QVBoxLayout(chip)
         lay.setContentsMargins(9, 4, 9, 4)
         lay.setSpacing(1)
-        reading_txt = m.reading if (m.reading and m.reading != m.surface and m.reading != "*") else " "
+        base_word, base_reading = self._base_word_and_reading(m)
+        reading_txt = base_reading if (base_reading and base_reading != base_word and base_reading != "*") else " "
         reading = QLabel(reading_txt)
         reading.setObjectName("reading")
         reading.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        surf_txt = f"★ {m.surface}" if is_saved else m.surface
+        surf_txt = f"★ {base_word}" if is_saved else base_word
         surface = QLabel(surf_txt)
         surface.setObjectName("surface")
         surface.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -724,7 +760,9 @@ class Overlay(QWidget):
         lay.addWidget(reading)
         lay.addWidget(surface)
 
-        tip_parts = [f"기본형: {m.lemma}"]
+        tip_parts = [f"기본형: {base_word}"]
+        if m.surface and m.surface != base_word:
+            tip_parts.append(f"원문: {m.surface}")
         if m.pos:
             tip_parts.append(m.pos)
         if getattr(m, "meaning", ""):
@@ -847,24 +885,30 @@ class Overlay(QWidget):
             self._d_llm.setText(explanation)
 
     def _open_detail_for_morph(self, m):
+        base_word, base_reading = self._base_word_and_reading(m)
+        orig_surf = (getattr(m, "surface", "") or "").strip()
 
         # HTML 특수문자(<, >, &) 이스케이프로 렌더링 깨짐 방지
-        esc_surf = html.escape(m.surface or "")
-        esc_read = html.escape(m.reading or "") if m.reading != "*" else ""
-        esc_lemma = html.escape(m.lemma or "")
+        esc_surf = html.escape(base_word)
+        esc_read = html.escape(base_reading)
         esc_pos = html.escape(m.pos or "")
-        meta = " · ".join(filter(None, [esc_lemma, esc_pos]))
+        meta_parts = []
+        if orig_surf and orig_surf != base_word:
+            meta_parts.append(f"원문: {html.escape(orig_surf)}")
+        if esc_pos:
+            meta_parts.append(esc_pos)
+        meta = " · ".join(meta_parts)
 
         self._d_title.setText(
             f"{esc_surf}　<span style='color:#8fb6ff'>{esc_read}</span>"
             f"　<span style='color:#9aa0ad;font-size:16px'>{meta}</span>"
         )
-        kanji_text = self._format_kanji(m.surface or m.lemma)
+        kanji_text = self._format_kanji(base_word)
         self._active_kanji_fallback = kanji_text
         self._d_kanji.setText(kanji_text)
         self._d_kanji.setVisible(bool(kanji_text))
 
-        key = f"{m.lemma}|{self._sentence}"
+        key = f"{base_word}|{self._sentence}"
         self._active_key = key
 
         detailed = self._llm_cache.get(key) or ""
@@ -873,14 +917,14 @@ class Overlay(QWidget):
             detailed = brief
         if not detailed and self._explainer is not None:
             detail_fn = getattr(self._explainer, "get_cached_detail_explanation", None)
-            if callable(detail_fn):
-                cand = detail_fn(m.lemma, self._sentence) or detail_fn(m.surface, self._sentence)
+            if callable(detail_fn) and key not in self._prefer_brief_keys:
+                cand = detail_fn(base_word, self._sentence) or detail_fn(orig_surf, self._sentence)
                 if isinstance(cand, str) and cand:
                     detailed = cand
             if not detailed:
                 exp_fn = getattr(self._explainer, "get_cached_explanation", None)
                 if callable(exp_fn):
-                    cand = exp_fn(m.lemma, self._sentence) or exp_fn(m.surface, self._sentence)
+                    cand = exp_fn(base_word, self._sentence) or exp_fn(orig_surf, self._sentence)
                     if isinstance(cand, str) and cand:
                         if self._is_detailed_explanation(cand):
                             detailed = cand
@@ -892,9 +936,9 @@ class Overlay(QWidget):
             self._brief_cache[key] = brief
 
         self._current_saved = Saved(
-            lemma=m.lemma,
-            surface=m.surface,
-            reading=m.reading if m.reading != "*" else "",
+            lemma=base_word,
+            surface=orig_surf or base_word,
+            reading=base_reading,
             pos=m.pos,
             gloss="",
             explanation=(detailed or brief),
@@ -905,7 +949,7 @@ class Overlay(QWidget):
         already_saved = False
         if has_vocab and hasattr(self._vocab, "has_lemma"):
             try:
-                already_saved = self._vocab.has_lemma(m.lemma)
+                already_saved = self._vocab.has_lemma(base_word)
             except Exception:
                 already_saved = False
 
@@ -915,23 +959,19 @@ class Overlay(QWidget):
             "이미 단어장에 등록된 단어입니다" if already_saved else ("" if has_vocab else "(단어장 비활성)")
         )
 
-        # 한국어 설명 표시: 상세 풀이 캐시가 있으면 즉시 표시, 없으면 요약 먼저 보여주고 백그라운드 상세 풀이 요청
+        # 한국어 설명 표시: 상세 풀이 또는 원샷 요약 뜻이 있으면 추가 API 호출 없이 즉시 표시
         if detailed:
             self._render_detail_text(detailed, kanji_text)
+        elif brief:
+            self._render_detail_text(brief, kanji_text)
         elif self._explainer is None:
-            if brief:
-                self._render_detail_text(brief, kanji_text)
-            else:
-                self._d_llm.setText("한국어 설명: .env 에 GEMINI_API_KEY 또는 OPENAI_API_KEY 를 넣으면 표시됨")
+            self._d_llm.setText("한국어 설명: .env 에 GEMINI_API_KEY 또는 OPENAI_API_KEY 를 넣으면 표시됨")
         else:
-            if brief:
-                self._d_llm.setText(f"{brief}\n⏳ 상세 문맥 설명 불러오는 중…")
-            else:
-                self._d_llm.setText("⏳ 문맥 설명 생성 중… (완료 시 즉시 갱신)")
+            self._d_llm.setText("⏳ 문맥 설명 생성 중… (완료 시 즉시 갱신)")
             if key not in self._inflight_keys:
                 self._inflight_keys.add(key)
                 threading.Thread(
-                    target=self._llm_worker, args=(key, m.lemma, self._sentence), daemon=True
+                    target=self._llm_worker, args=(key, base_word, self._sentence), daemon=True
                 ).start()
 
         self._panel.show()
@@ -1024,7 +1064,7 @@ class Overlay(QWidget):
                     pending.explanation = exp
                     self._commit_save(pending, announce=(key == self._active_key))
         # 현재 선택된 단어가 이 문장의 단어이고 설명 패널이 열려 있으면 즉시 갱신
-        if self._sentence == sentence and self._panel.isVisible():
+        if self._sentence == sentence and self._widget_shown(self._panel):
             val = self._llm_cache.get(self._active_key) or self._brief_cache.get(self._active_key)
             if val:
                 if self._active_key in self._inflight_keys and not self._is_detailed_explanation(val):
@@ -1111,61 +1151,23 @@ class Overlay(QWidget):
     def _commit_save(self, saved: Saved, announce: bool):
         try:
             self._vocab.save(saved)
-            # 방금 저장된 단어 칩도 즉시 ★ 배지로 갱신
+            # 방금 저장된 단어 칩도 즉시 ★ 배지로 갱신 (정제는 단어장 오픈 시 일괄 수행)
             for chip in self._chips:
-                if chip._m.lemma == saved.lemma:
+                chip_base = (
+                    getattr(chip._m, "lemma", "") or getattr(chip._m, "surface", "") or ""
+                ).strip()
+                if chip_base == saved.lemma or chip._m.lemma == saved.lemma:
                     chip.setProperty("saved", "true")
                     if hasattr(chip, "_surface_label"):
-                        chip._surface_label.setText(f"★ {chip._m.surface}")
+                        chip._surface_label.setText(f"★ {chip_base or saved.lemma}")
                     chip.style().unpolish(chip)
                     chip.style().polish(chip)
             if announce:
                 self._add_btn.setText("✓ 추가됨")
                 self._add_btn.setEnabled(False)
                 self._add_status.setText(f"단어장 {self._vocab.count()}개")
-            self._maybe_auto_refine_saved(saved)
         except Exception as e:  # noqa: BLE001
             self._add_status.setText(f"저장 실패: {e}")
-
-    def _maybe_auto_refine_saved(self, saved: Saved) -> None:
-        """저장 직후 단어가 미정제 상태이면 백그라운드로 즉시 JLPT·구조화 해설 정제."""
-        if self._explainer is None or not hasattr(self._explainer, "refine_words_batch"):
-            return
-        lemma = (getattr(saved, "lemma", "") or "").strip()
-        if not lemma or lemma in self._refining_lemmas:
-            return
-        exp = getattr(saved, "explanation", "") or ""
-        jlpt = (getattr(saved, "jlpt", "") or "").strip()
-        is_structured = any(tag in exp for tag in ("[핵심]", "[문맥]", "[한자]"))
-        if is_structured and jlpt:
-            return
-        self._refining_lemmas.add(lemma)
-        context = getattr(saved, "context", "") or ""
-        threading.Thread(
-            target=self._auto_refine_worker,
-            args=(lemma, context),
-            daemon=True,
-        ).start()
-
-    def _auto_refine_worker(self, lemma: str, context: str) -> None:
-        try:
-            res_dict = self._explainer.refine_words_batch([(lemma, context)])
-            if not isinstance(res_dict, dict):
-                return
-            entry = res_dict.get(lemma)
-            if entry is None:
-                return
-            formatted = getattr(entry, "formatted_explanation", "")
-            if not isinstance(formatted, str) or not formatted.strip():
-                return
-            jlpt = str(getattr(entry, "jlpt", "") or "").strip().upper() or "기타"
-            if self._vocab is not None and hasattr(self._vocab, "update_refined_by_lemma"):
-                self._vocab.update_refined_by_lemma(lemma, jlpt, formatted)
-            self._refine_sig.done.emit(lemma, jlpt, formatted.strip())
-        except Exception:  # noqa: BLE001
-            pass
-        finally:
-            self._refining_lemmas.discard(lemma)
 
     def _on_auto_refine_done(self, lemma: str, jlpt: str, formatted: str) -> None:
         if self._sentence:
@@ -1176,7 +1178,7 @@ class Overlay(QWidget):
         ):
             self._current_saved.explanation = formatted
             self._current_saved.jlpt = jlpt
-            if self._panel.isVisible():
+            if self._widget_shown(self._panel):
                 self._render_detail_text(formatted, self._active_kanji_fallback)
                 self._relayout()
 
@@ -1236,6 +1238,11 @@ class Overlay(QWidget):
             _from_history=True,
         )
         return True
+
+    def _on_new_capture_clicked(self) -> None:
+        if self._is_loading:
+            return
+        self.capture_requested.emit()
 
     def _on_recapture_clicked(self) -> None:
         if self._is_loading or self._last_anchor_rect is None:
@@ -1353,6 +1360,7 @@ class Overlay(QWidget):
                 self._watch_btn,
                 self._prev_btn,
                 self._next_btn,
+                self._new_capture_btn,
                 self._recapture_btn,
             )
         )
@@ -1660,12 +1668,12 @@ class Overlay(QWidget):
             return
         # S 또는 Enter 키로 현재 선택 단어 단어장 저장
         if k in (Qt.Key.Key_S, Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if self._add_btn.isVisible() and self._add_btn.isEnabled():
+            if self._widget_shown(self._panel) and self._widget_shown(self._add_btn) and self._add_btn.isEnabled():
                 self._on_add_clicked()
             return
         # T 키로 문장 번역 요청
         if k == Qt.Key.Key_T:
-            if self._trans_btn.isVisible() and self._trans_btn.isEnabled():
+            if self._widget_shown(self._trans_btn) and self._trans_btn.isEnabled():
                 self._on_translate_clicked()
             return
         # F 키로 상단 원문 후리가나 토글
@@ -1676,9 +1684,14 @@ class Overlay(QWidget):
         if k == getattr(Qt.Key, "Key_R", 82):
             self._on_recapture_clicked()
             return
+        # C 키로 새 영역 드래그 캡처
+        if k == getattr(Qt.Key, "Key_C", 67):
+            self._on_new_capture_clicked()
+            return
         # W 키로 자동 감시 토글
         if k == getattr(Qt.Key, "Key_W", 87):
-            self.toggle_auto_watch()
+            if self._widget_shown(self._watch_btn):
+                self.toggle_auto_watch()
             return
         # [ / ] 키로 최근 캡처 히스토리 이전/다음 탐색
         if k == getattr(Qt.Key, "Key_BracketLeft", 91):

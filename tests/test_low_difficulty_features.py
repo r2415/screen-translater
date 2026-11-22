@@ -13,11 +13,14 @@ from tests.test_ui_fixes import _install_qt_stubs_if_needed
 _install_qt_stubs_if_needed()
 
 from PySide6.QtCore import QRect, Qt  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 from llm.backend import (  # noqa: E402
     ONE_SHOT_TEXT_PROMPT,
     ONE_SHOT_VISION_PROMPT,
+    Explainer,
     GeminiExplainer,
     RefinedEntry,
+    SceneAnalysis,
     needs_prefetch,
     parse_scene_json,
 )
@@ -71,21 +74,27 @@ class TestLowDifficultyFeatures(unittest.TestCase):
             self.assertNotIn("学校", prompt_called.splitlines()[-1])
             self.assertIn("行く", prompt_called.splitlines()[-1])
 
-    # ---------- [1-1] 단어 저장 즉시 자동 정제(Auto-Refine on Save) ----------
+    # ---------- [1-1] 저장 시 즉시 API 호출 제거 + 기본형 표시/저장 + 단어장 오픈 시 일괄 정제 ----------
     def test_auto_refine_on_save_updates_store_and_preserves_jlpt(self):
+        from morph.tokenizer import get_lemma_reading
+        from review.view import ReviewWindow
+
+        self.assertEqual(get_lemma_reading("食べる", "たべちゃった"), "たべる")
+
         with tempfile.TemporaryDirectory() as tmpdir:
             store = VocabStore(Path(tmpdir) / "auto_save.db")
             try:
                 explainer = MagicMock()
                 explainer.get_cached_explanation.return_value = None
+                explainer.get_cached_detail_explanation.return_value = None
                 done_evt = threading.Event()
 
                 def _refine(items):
                     done_evt.set()
                     return {
-                        "裏切り": RefinedEntry(
+                        "裏切る": RefinedEntry(
                             jlpt="N1",
-                            meaning="배신, 배반",
+                            meaning="배신하다, 저버리다",
                             nuance="믿음을 저버림",
                             kanji="裏(속 리) · 切(끊을 절)",
                         )
@@ -95,29 +104,64 @@ class TestLowDifficultyFeatures(unittest.TestCase):
 
                 overlay = Overlay(dictionary=None, explainer=explainer, vocab=store)
                 m = Morpheme(
-                    surface="裏切り",
-                    lemma="裏切り",
-                    reading="うらぎり",
-                    pos="名詞",
-                    meaning="배신",
+                    surface="裏切った",
+                    lemma="裏切る",
+                    reading="うらぎった",
+                    pos="動詞",
+                    meaning="배신했다",
                     jlpt="N1",
                 )
-                overlay.show_result("裏切りだ", [m], QRect(0, 0, 200, 60), translation="배신이다")
+                overlay.show_result("裏切ったのだ", [m], QRect(0, 0, 200, 60), translation="배신한 것이다")
+                # 칩 라벨은 활용형(裏切った) 대신 사전 기본형(裏切る)으로 표시됨
+                self.assertEqual(overlay._chips[0]._surface_label.text(), "裏切る")
+
                 overlay._on_chip_clicked(m)
+                self.assertIn("裏切る", overlay._d_title.text())
+                self.assertEqual(overlay._current_saved.lemma, "裏切る")
+                self.assertEqual(overlay._current_saved.surface, "裏切った")
+                self.assertEqual(overlay._current_saved.reading, "うらぎる")
                 self.assertEqual(overlay._current_saved.jlpt, "N1")
 
+                # 저장 시 즉시 refine_words_batch API를 호출하지 않고, 미정제 목록에 남음
                 overlay._on_add_clicked()
-                self.assertTrue(done_evt.wait(timeout=2.0))
-                # 백그라운드 DB 업데이트 완료 대기
-                deadline = time.monotonic() + 2.0
-                row = store.all()[0]
-                while "[핵심]" not in (row["explanation"] or "") and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                    row = store.all()[0]
+                explainer.refine_words_batch.assert_not_called()
+                self.assertEqual(overlay._chips[0]._surface_label.text(), "★ 裏切る")
+                saved_row = store.all()[0]
+                self.assertEqual(saved_row["lemma"], "裏切る")
+                self.assertEqual(saved_row["surface"], "裏切った")
+                self.assertEqual(saved_row["reading"], "うらぎる")
+                self.assertEqual(len(store.get_unrefined_words()), 1)
 
+                from review.card import WordCardWidget
+                from review.study import mask_cloze_context
+
+                card = WordCardWidget(saved_row)
+                self.assertEqual(card.word_label.text(), "裏切る")
+                self.assertIn("<span", card.context_label.text())
+                self.assertEqual(
+                    mask_cloze_context(saved_row["context"], saved_row["surface"], saved_row["lemma"]),
+                    "[ ___ ]のだ",
+                )
+                self.assertEqual(
+                    mask_cloze_context("彼女は笑って答えた。", "笑う", "笑う"),
+                    "彼女は[ ___ ]って答えた。",
+                )
+
+                # 나중에 단어장 창을 열 때(start_auto_refine) 일괄 정제 실행
+                win = ReviewWindow(store, explainer=explainer)
+                self.assertTrue(win.has_unrefined_words())
+                win.start_auto_refine()
+                self.assertTrue(done_evt.wait(timeout=2.0))
+                if win._refine_thread:
+                    win._refine_thread.join(timeout=2.0)
+                QApplication.processEvents()
+
+                row = store.all()[0]
                 self.assertEqual(row["jlpt"], "N1")
-                self.assertIn("[핵심] 배신, 배반", row["explanation"])
+                self.assertIn("[핵심] 배신하다, 저버리다", row["explanation"])
                 self.assertIn("[한자] 裏(속 리)", row["explanation"])
+                self.assertEqual(store.get_unrefined_words(), [])
+                win.close()
             finally:
                 store.close()
 
@@ -140,6 +184,41 @@ class TestLowDifficultyFeatures(unittest.TestCase):
         overlay.keyPressEvent(r_evt)
         self.assertEqual(len(emitted), 2)
         self.assertEqual(emitted[1], anchor)
+
+    def test_overlay_new_capture_button_c_key_and_trans_cache_overwrite(self):
+        overlay = Overlay()
+        anchor = QRect(100, 120, 400, 90)
+        m1 = Morpheme(surface="本", lemma="本", reading="ほん", pos="名詞", meaning="책")
+
+        overlay.show_loading(anchor)
+        self.assertFalse(overlay._new_capture_btn.isVisible())
+
+        overlay.show_result("本だ", [m1], anchor, translation="이전 번역")
+        self.assertTrue(overlay._new_capture_btn.isVisible())
+        self.assertEqual(overlay._trans_cache.get("本だ"), "이전 번역")
+
+        # Pre-populate stale detailed cache to ensure fresh brief meaning evicts it on re-capture
+        overlay._llm_cache["本|本だ"] = "[핵심] 이전 상세 뜻"
+
+        # Re-translating the same text must overwrite cached translation and brief meaning
+        m2 = Morpheme(surface="本", lemma="本", reading="ほん", pos="名詞", meaning="새 뜻")
+        overlay.show_result("本だ", [m2], anchor, translation="새 번역")
+        self.assertEqual(overlay._trans_cache.get("本だ"), "새 번역")
+        self.assertEqual(overlay._trans_label.text(), "새 번역")
+        self.assertEqual(overlay._brief_cache.get("本|本だ"), "새 뜻")
+        overlay._on_chip_clicked(m2)
+        self.assertEqual(overlay._d_llm.text(), "새 뜻")
+
+        captured = []
+        overlay.capture_requested.connect(lambda: captured.append(True))
+
+        overlay._new_capture_btn.clicked.emit()
+        self.assertEqual(len(captured), 1)
+
+        c_evt = MagicMock()
+        c_evt.key.return_value = Qt.Key.Key_C
+        overlay.keyPressEvent(c_evt)
+        self.assertEqual(len(captured), 2)
 
     def test_capture_rect_crops_target_region(self):
         from capture.region_select import capture_rect
@@ -258,6 +337,181 @@ class TestLowDifficultyFeatures(unittest.TestCase):
         coord.on_result(stale_req_id, "遅い文", [], rect, "느린 문장")
         self.assertFalse(overlay.isVisible())
         self.assertEqual(overlay._sentence, "")
+
+    @patch.dict("sys.modules", {"pynput": MagicMock(), "pynput.keyboard": MagicMock()})
+    def test_recapture_bypasses_cache_and_new_capture_signal_triggers_do_capture(self):
+        from main import Bridge, CaptureCoordinator
+
+        overlay = Overlay()
+        bridge = Bridge()
+        ocr = MagicMock()
+        rect = QRect(10, 10, 250, 70)
+        fake_img = Image.new("RGB", (60, 30), "white")
+
+        class _StubExplainer(Explainer):
+            def __init__(self):
+                self.calls = []
+
+            def explain(self, word: str, sentence: str) -> str:
+                return ""
+
+            def translate(self, sentence: str) -> str:
+                return ""
+
+            def analyze_image(self, image, *, bypass_cache: bool = False) -> SceneAnalysis:
+                self.calls.append(("analyze_image", bypass_cache))
+                return SceneAnalysis(
+                    sentence="新しい文",
+                    translation="새 번역" if bypass_cache else "이전 번역",
+                    morphs=[Morpheme(surface="新しい", lemma="新しい", reading="あたらしい", pos="形容詞")],
+                )
+
+            def analyze_image_stream(
+                self, image, on_partial=None, *, bypass_cache: bool = False
+            ) -> SceneAnalysis:
+                self.calls.append(("analyze_image_stream", bypass_cache))
+                return SceneAnalysis(
+                    sentence="新しい文",
+                    translation="새 번역" if bypass_cache else "이전 번역",
+                    morphs=[Morpheme(surface="新しい", lemma="新しい", reading="あたらしい", pos="形容詞")],
+                )
+
+        explainer = _StubExplainer()
+        select_calls = []
+
+        def _fake_select():
+            select_calls.append(True)
+            return None
+
+        coord = CaptureCoordinator(
+            overlay=overlay,
+            ocr=ocr,
+            explainer=explainer,
+            bridge=bridge,
+            select_fn=_fake_select,
+            capture_rect_fn=lambda r: (fake_img, r),
+            one_shot=True,
+        )
+
+        # Trigger recapture via overlay signal
+        overlay.show_result("古い文", [], rect, translation="이전 번역")
+        overlay.recapture_requested.emit(rect)
+        deadline = time.monotonic() + 2.0
+        while coord.busy and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.01)
+
+        self.assertFalse(coord.busy)
+        self.assertTrue(any(bypass for _, bypass in explainer.calls))
+        self.assertEqual(overlay._trans_label.text(), "새 번역")
+
+        # Trigger new capture via overlay capture_requested signal
+        overlay.capture_requested.emit()
+        self.assertEqual(len(select_calls), 1)
+
+    def test_overlay_keyboard_shortcuts_s_and_t_work_without_window_shown(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "keys_hidden.db")
+            try:
+                explainer = MagicMock()
+                explainer.get_cached_explanation.return_value = None
+                explainer.get_cached_detail_explanation.return_value = None
+
+                overlay = Overlay(dictionary=None, explainer=explainer, vocab=store)
+                m = Morpheme(surface="本", lemma="本", reading="ほん", pos="名詞", meaning="책")
+                overlay.show_result("本", [m], QRect(0, 0, 200, 60), translation="")
+                overlay.hide()  # Simulate offscreen/unshown parent state
+
+                # T shortcut must still trigger translation when _trans_btn is not hidden
+                gate_evt = threading.Event()
+                done_evt = threading.Event()
+
+                def _gated_translate(_s):
+                    gate_evt.wait(timeout=1.0)
+                    return "번역됨"
+
+                explainer.translate.side_effect = _gated_translate
+                on_done_marker = lambda _s, _t, _ok: done_evt.set()
+                overlay._trans_sig.done.connect(on_done_marker)
+                try:
+                    t_evt = MagicMock()
+                    t_evt.key.return_value = Qt.Key.Key_T
+                    overlay.keyPressEvent(t_evt)
+                    self.assertIn("불러오는 중", overlay._trans_label.text())
+                    gate_evt.set()
+                    deadline = time.monotonic() + 2.0
+                    while not done_evt.is_set() and time.monotonic() < deadline:
+                        QApplication.processEvents()
+                        time.sleep(0.01)
+                    self.assertTrue(done_evt.is_set())
+                    self.assertEqual(overlay._trans_label.text(), "번역됨")
+                finally:
+                    overlay._trans_sig.done.disconnect(on_done_marker)
+
+                # S shortcut before opening panel must NOT save; after opening panel MUST save
+                s_evt = MagicMock()
+                s_evt.key.return_value = Qt.Key.Key_S
+                overlay.keyPressEvent(s_evt)
+                self.assertEqual(store.count(), 0)
+
+                overlay._on_chip_clicked(m)
+                overlay.keyPressEvent(s_evt)
+                self.assertEqual(store.count(), 1)
+                overlay.close()
+            finally:
+                store.close()
+
+    def test_recapture_new_brief_meaning_not_shadowed_by_explainer_detail_cache(self):
+        mock_google = MagicMock()
+        mock_genai = MagicMock()
+        mock_google.genai = mock_genai
+        with patch.dict("sys.modules", {"google": mock_google, "google.genai": mock_genai}):
+            expl = GeminiExplainer(api_key="fake-key")
+            expl._gen = MagicMock(
+                side_effect=[
+                    "[핵심] 옛 뜻\n[문맥] 옛 문맥\n[한자] 本(근본 본)",
+                    '{"sentence":"本だ","translation":"새 번역","words":[{"s":"本","l":"本","r":"ほん","p":"名詞","m":"새 요약 뜻","j":"N5"}]}',
+                ]
+            )
+            # 1) Earlier detail fetch populates detail:本|本だ inside explainer
+            detail = expl.explain_detail("本", "本だ")
+            self.assertIn("옛 뜻", detail)
+            self.assertEqual(expl.get_cached_detail_explanation("本", "本だ"), detail)
+
+            # 2) Explicit recapture (bypass_cache=True) yields fresh scene with new brief meaning
+            scene = expl.analyze_image(Image.new("RGB", (32, 32), "white"), bypass_cache=True)
+            self.assertIsNone(expl.get_cached_detail_explanation("本", "本だ"))
+
+            overlay = Overlay(dictionary=None, explainer=expl)
+            overlay.show_result("本だ", scene.morphs, QRect(0, 0, 200, 60), translation=scene.translation)
+            overlay._on_chip_clicked(scene.morphs[0])
+            self.assertEqual(overlay._d_llm.text(), "새 요약 뜻")
+            overlay.close()
+
+    def test_w_key_ignored_when_watch_btn_hidden(self):
+        overlay = Overlay()
+        m = Morpheme(surface="本", lemma="本", reading="ほん", pos="名詞")
+        overlay.show_result("本", [m], None, translation="책")
+        self.assertFalse(overlay._widget_shown(overlay._watch_btn))
+        w_evt = MagicMock()
+        w_evt.key.return_value = Qt.Key.Key_W
+        overlay.keyPressEvent(w_evt)
+        self.assertFalse(overlay._auto_watch)
+        overlay.close()
+
+    @patch.dict("sys.modules", {"pynput": MagicMock(), "pynput.keyboard": MagicMock()})
+    def test_analyze_capture_does_not_swallow_unrelated_type_error(self):
+        from main import _analyze_capture
+
+        ocr = MagicMock()
+        ocr.ocr.return_value = "フォールバック"
+        explainer = MagicMock()
+        explainer.analyze_image.side_effect = TypeError("internal bug")
+        explainer.analyze_text.return_value = None
+
+        text, _, _ = _analyze_capture("fake_img", ocr, explainer, one_shot=True, bypass_cache=True)
+        self.assertEqual(text, "フォールバック")
+        self.assertEqual(explainer.analyze_image.call_count, 1)
 
 
 if __name__ == "__main__":

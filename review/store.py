@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS saved_words (
   srs_ease     REAL DEFAULT 2.5,
   srs_reps     INTEGER DEFAULT 0,
   srs_lapses   INTEGER DEFAULT 0,
-  jlpt         TEXT DEFAULT ''
+  jlpt         TEXT DEFAULT '',
+  refined      INTEGER DEFAULT 0
 );
 """
 
@@ -56,6 +57,7 @@ _SRS_COLUMNS = [
     ("srs_reps", "INTEGER DEFAULT 0"),
     ("srs_lapses", "INTEGER DEFAULT 0"),
     ("jlpt", "TEXT DEFAULT ''"),
+    ("refined", "INTEGER DEFAULT 0"),
 ]
 
 _ALLOWED_ORDERS = {
@@ -213,11 +215,12 @@ class VocabStore:
                     merged_explanation = incoming_exp
             else:
                 merged_explanation = incoming_exp
+            is_refined = 1 if _is_structured_explanation(merged_explanation) else 0
             self.conn.execute(
                 """
                 INSERT INTO saved_words
-                    (lemma, surface, reading, pos, gloss, explanation, context, first_seen, last_seen, jlpt)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (lemma, surface, reading, pos, gloss, explanation, context, first_seen, last_seen, jlpt, refined)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(lemma) DO UPDATE SET
                     seen_count  = seen_count + 1,
                     last_seen   = excluded.last_seen,
@@ -230,7 +233,9 @@ class VocabStore:
                     context     = CASE WHEN excluded.context != ''
                                        THEN excluded.context ELSE saved_words.context END,
                     jlpt        = CASE WHEN COALESCE(saved_words.jlpt, '') = ''
-                                       THEN excluded.jlpt ELSE saved_words.jlpt END
+                                       THEN excluded.jlpt ELSE saved_words.jlpt END,
+                    refined     = CASE WHEN COALESCE(saved_words.refined, 0) = 1 OR excluded.refined = 1
+                                       THEN 1 ELSE 0 END
                 """,
                 (
                     lemma,
@@ -243,6 +248,7 @@ class VocabStore:
                     now,
                     now,
                     jlpt_val,
+                    is_refined,
                 ),
             )
             self.conn.commit()
@@ -283,6 +289,7 @@ class VocabStore:
             clean_exp = explanation.strip()
             updates.append("explanation = ?")
             params.append(clean_exp)
+            updates.append("refined = 1")
             if jlpt is None and clean_exp:
                 updates.append("jlpt = CASE WHEN COALESCE(jlpt, '') = '' THEN '기타' ELSE jlpt END")
         if context is not None:
@@ -291,6 +298,8 @@ class VocabStore:
         if jlpt is not None:
             updates.append("jlpt = ?")
             params.append(_normalize_jlpt(jlpt, default=""))
+            if explanation is None:
+                updates.append("refined = 1")
         if not updates:
             return
         params.append(row_id)
@@ -307,7 +316,7 @@ class VocabStore:
         clean_exp = (explanation or "").strip()
         with self._lock:
             self.conn.execute(
-                "UPDATE saved_words SET jlpt = ?, "
+                "UPDATE saved_words SET jlpt = ?, refined = 1, "
                 "explanation = CASE WHEN ? != '' THEN ? ELSE COALESCE(explanation, '') END "
                 "WHERE id = ?",
                 (norm_jlpt, clean_exp, clean_exp, row_id),
@@ -323,7 +332,7 @@ class VocabStore:
         clean_exp = (explanation or "").strip()
         with self._lock:
             cur = self.conn.execute(
-                "UPDATE saved_words SET jlpt = ?, "
+                "UPDATE saved_words SET jlpt = ?, refined = 1, "
                 "explanation = CASE WHEN ? != '' THEN ? ELSE COALESCE(explanation, '') END "
                 "WHERE lemma = ?",
                 (norm_jlpt, clean_exp, clean_exp, clean_lemma),
@@ -332,9 +341,17 @@ class VocabStore:
             return cur.rowcount > 0
 
     def get_unrefined_words(self, limit: int = 20) -> list[sqlite3.Row]:
-        """미정제(JLPT 정보가 없는) 단어 목록을 반환."""
+        """미정제(JLPT 누락 또는 1줄 요약만 있는 미정제) 단어 목록을 반환."""
         with self._lock:
-            sql = "SELECT * FROM saved_words WHERE COALESCE(jlpt, '') = '' ORDER BY last_seen DESC"
+            sql = (
+                "SELECT * FROM saved_words "
+                "WHERE COALESCE(jlpt, '') = '' "
+                "   OR (COALESCE(refined, 0) = 0 "
+                "       AND COALESCE(explanation, '') NOT LIKE '%[핵심]%' "
+                "       AND COALESCE(explanation, '') NOT LIKE '%[문맥]%' "
+                "       AND COALESCE(explanation, '') NOT LIKE '%[한자]%') "
+                "ORDER BY last_seen DESC"
+            )
             if limit > 0:
                 sql += " LIMIT ?"
                 return self.conn.execute(sql, (limit,)).fetchall()
@@ -479,7 +496,8 @@ class VocabStore:
             context = (r["context"] or "").strip()
             jlpt = (r["jlpt"] or "").strip().upper()
 
-            front = f"{html.escape(surface)} ({html.escape(lemma)})" if lemma and lemma != surface else html.escape(surface)
+            headword = lemma or surface
+            front = html.escape(headword)
             meaning_html = html.escape(meaning).replace("\n", "<br>").replace("\t", " ")
             context_html = html.escape(context).replace("\n", "<br>").replace("\t", " ")
             tags = ["screen-translater"]
@@ -556,9 +574,9 @@ class VocabStore:
             jlpt = (r["jlpt"] or "").strip().upper()
             lapses = r["srs_lapses"] or 0
 
-            word_disp = f"{surface} ({lemma})" if lemma and lemma != surface else surface
+            word_disp = lemma or surface
             front_html = html.escape(word_disp)
-            if reading and reading != surface:
+            if reading and reading != word_disp:
                 front_html += f"<br><small>{html.escape(reading)}</small>"
 
             back_parts = []

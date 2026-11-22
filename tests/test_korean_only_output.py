@@ -13,8 +13,13 @@ from unittest.mock import MagicMock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PIL import Image
-from PySide6.QtCore import QRect
-from PySide6.QtWidgets import QApplication
+
+from tests.test_ui_fixes import _install_qt_stubs_if_needed
+
+_install_qt_stubs_if_needed()
+
+from PySide6.QtCore import QRect  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import llm.backend as llm_backend
 from dictionary.lookup import Dictionary, lookup_kanji_kr
@@ -155,6 +160,30 @@ class KoreanOnlyOutputTests(unittest.TestCase):
                 "行く", [Morpheme(surface="行く", lemma="行く", reading="いく", pos="動詞")]
             )
             self.assertEqual(res["行く"], "가다")
+
+    def test_openai_stream_strips_english_glosses_in_partial_callback(self) -> None:
+        oai_stream_expl = OpenAICompatExplainer(api_key="k", model="m")
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"content":"{\\"sentence\\":\\"\\u88cf\\u5207\\u308a\\","}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"\\"translation\\":\\"\\ubc30\\uc2e0 (betrayal)\\",\\"words\\":[]}"}}]}\n',
+            b"data: [DONE]\n",
+        ]
+
+        class _FakeSseResp:
+            def __enter__(self):
+                return iter(sse_lines)
+
+            def __exit__(self, *args):
+                return False
+
+        partials: list[tuple[str, str]] = []
+        with patch("llm.backend.urllib.request.urlopen", return_value=_FakeSseResp()):
+            oai_stream_expl.analyze_image_stream(
+                Image.new("RGB", (20, 20), "white"),
+                on_partial=lambda s, tr: partials.append((s, tr)),
+            )
+        self.assertTrue(partials)
+        self.assertEqual(partials[-1], ("裏切り", "배신"))
 
     def test_prompts_and_system_instruction_forbid_english_and_set_temperature(self) -> None:
         self.assertIn("영어", SYSTEM_INSTRUCTION)
@@ -408,7 +437,7 @@ class KoreanOnlyOutputTests(unittest.TestCase):
         ov._llm_sig.done.disconnect()
         ov._llm_sig.done.connect(_spy_done)
 
-        m = Morpheme(
+        m_brief = Morpheme(
             surface="裏切り",
             lemma="裏切り",
             reading="うらぎり",
@@ -417,14 +446,33 @@ class KoreanOnlyOutputTests(unittest.TestCase):
         )
         ov.show_result(
             "裏切りは許さない",
-            [m],
+            [m_brief],
             QRect(0, 0, 400, 80),
             translation="배신은 용서하지 않아",
         )
-        ov._on_chip_clicked(m)
+        # 원샷 요약 뜻이 이미 있으면 칩 클릭 시 추가 explain_detail API 호출 없이 즉시 표시
+        ov._on_chip_clicked(m_brief)
+        self._app.processEvents()
+        self.assertEqual(ov._d_llm.text(), "배신")
+        self.assertEqual(expl.calls, 0)
+
+        # 요약 뜻이 없는 경우에만(로컬 OCR 폴백 등) 백그라운드 상세 풀이 요청
+        m_empty = Morpheme(
+            surface="裏切り",
+            lemma="裏切り",
+            reading="うらぎり",
+            pos="名詞",
+            meaning="",
+        )
+        ov.show_result(
+            "裏切りは許さない2",
+            [m_empty],
+            QRect(0, 0, 400, 80),
+            translation="배신은 용서하지 않아",
+        )
+        ov._on_chip_clicked(m_empty)
         self._app.processEvents()
 
-        self.assertIn("배신", ov._d_llm.text())
         self.assertIn("⏳", ov._d_llm.text())
 
         gate.set()
@@ -443,12 +491,14 @@ class KoreanOnlyOutputTests(unittest.TestCase):
         self.assertIn("[한자]", ov._current_saved.explanation)
 
         # Second click hits cache immediately with 0 extra explain_detail calls
-        ov._on_chip_clicked(m)
+        ov._on_chip_clicked(m_empty)
         self._app.processEvents()
         self.assertEqual(expl.calls, 1)
+        ov._llm_sig.done.disconnect()
         ov.close()
 
     def test_overlay_detail_failure_falls_back_to_brief_meaning(self) -> None:
+        gate = threading.Event()
         done_evt = threading.Event()
 
         class _FailExplainer(Explainer):
@@ -459,6 +509,7 @@ class KoreanOnlyOutputTests(unittest.TestCase):
                 return ""
 
             def explain_detail(self, word: str, sentence: str) -> str:
+                gate.wait(timeout=2.0)
                 raise RuntimeError("network")
 
         ov = Overlay(dictionary=None, explainer=_FailExplainer())
@@ -476,10 +527,12 @@ class KoreanOnlyOutputTests(unittest.TestCase):
             lemma="裏切り",
             reading="うらぎり",
             pos="名詞",
-            meaning="배신",
+            meaning="",
         )
         ov.show_result("裏切りだ", [m], QRect(0, 0, 400, 80), translation="배신이다")
         ov._on_chip_clicked(m)
+        ov._brief_cache["裏切り|裏切りだ"] = "배신"
+        gate.set()
         deadline = time.monotonic() + 2.0
         while not done_evt.is_set() and time.monotonic() < deadline:
             self._app.processEvents()
@@ -489,6 +542,7 @@ class KoreanOnlyOutputTests(unittest.TestCase):
 
         self.assertEqual(ov._d_llm.text(), "배신")
         self.assertNotIn("실패", ov._d_llm.text())
+        ov._llm_sig.done.disconnect()
         ov.close()
 
     def test_dictionary_offline_korean_huneum_and_shinjitai_at_zero_ms(self) -> None:
@@ -582,7 +636,7 @@ class KoreanOnlyOutputTests(unittest.TestCase):
         ov._llm_sig.done.disconnect()
         ov._llm_sig.done.connect(_spy_done)
 
-        m = Morpheme(surface="裏切り", lemma="裏切り", reading="うらぎり", pos="名詞", meaning="배신")
+        m = Morpheme(surface="裏切り", lemma="裏切り", reading="うらぎり", pos="名詞", meaning="")
         ov.show_result("裏切り", [m], QRect(0, 0, 300, 60), translation="배신")
         ov._on_chip_clicked(m)
         self._app.processEvents()
@@ -603,6 +657,7 @@ class KoreanOnlyOutputTests(unittest.TestCase):
         self.assertNotIn("ばっく", ov._d_kanji.text())
         self.assertIn("[핵심] 배신, 배반", ov._d_llm.text())
         self.assertIn("[문맥] 믿음을 저버린", ov._d_llm.text())
+        ov._llm_sig.done.disconnect()
         ov.close()
 
 

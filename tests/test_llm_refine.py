@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 # Test file for Step 1 of Task 2
+from config import DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_REFINE_MODEL
 from llm.backend import (
     Explainer,
     GeminiExplainer,
@@ -85,9 +86,12 @@ class TestLlmRefine(unittest.TestCase):
         self.assertIn("走る", res)
         self.assertEqual(res["走る"].jlpt, "N5")
         self.assertEqual(res["走る"].meaning, "달리다")
+        self.assertEqual(explainer._model, DEFAULT_GEMINI_MODEL)
+        self.assertEqual(explainer._refine_model, DEFAULT_GEMINI_REFINE_MODEL)
+        self.assertEqual(explainer._gen.call_args.kwargs.get("model"), DEFAULT_GEMINI_REFINE_MODEL)
 
     def test_openai_compat_refine_words_batch(self):
-        explainer = OpenAICompatExplainer(api_key="fake-key")
+        explainer = OpenAICompatExplainer(api_key="fake-key", refine_model="gpt-5.4-mini")
         explainer._chat = MagicMock(return_value='''{
             "約束": {
                 "jlpt": "N4",
@@ -100,6 +104,7 @@ class TestLlmRefine(unittest.TestCase):
         self.assertIn("約束", res)
         self.assertEqual(res["約束"].jlpt, "N4")
         self.assertEqual(res["約束"].meaning, "약속")
+        self.assertEqual(explainer._chat.call_args.kwargs.get("model"), "gpt-5.4-mini")
 
     def test_gemini_fallback_refine_words_batch(self):
         free = MagicMock()

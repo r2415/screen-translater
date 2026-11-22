@@ -25,8 +25,24 @@ from PySide6.QtWidgets import (
 )
 
 from review import srs
-from review.card import get_jlpt_color
+from review.card import expand_context_targets, get_jlpt_color, parse_card_explanation
 from review.store import LEECH_LAPSE_THRESHOLD
+
+
+def format_review_meaning(raw_explanation: str | None, include_kanji: bool = True) -> str:
+    """복습 화면용 뜻 포맷터: [문맥] 줄을 제외하고 핵심 뜻(및 선택적 한자 풀이)만 반환."""
+    raw = (raw_explanation or "").strip()
+    if not raw:
+        return ""
+    parsed = parse_card_explanation(raw)
+    meaning = parsed.get("meaning", "").strip()
+    kanji = parsed.get("kanji", "").strip() if include_kanji else ""
+    parts = [p for p in (meaning, kanji) if p]
+    if parts:
+        return "\n".join(parts)
+    if not include_kanji and parsed.get("kanji"):
+        return ""
+    return raw
 
 SESSION_CAP = 20        # 한 세션 최대 신규/due 카드 수
 MAX_REQUEUE_PER_CARD = 2  # 한 세션 내 오답 카드 최대 재출제 횟수
@@ -38,15 +54,14 @@ STUDY_MODES = [
 
 
 def mask_cloze_context(context: str, surface: str, lemma: str = "") -> str:
-    """예문(context)에서 대상 단어(surface/lemma)를 [ ___ ]로 마스킹."""
+    """예문(context)에서 대상 단어(surface/lemma/어간)를 [ ___ ]로 마스킹."""
     ctx = (context or "").strip()
     if not ctx:
         return "[ ___ ]"
     first_line = ctx.splitlines()[0].strip()
-    for target in (surface, lemma):
-        t = (target or "").strip()
-        if t and t in first_line:
-            return first_line.replace(t, "[ ___ ]", 1)
+    for target in expand_context_targets([surface, lemma]):
+        if target in first_line:
+            return first_line.replace(target, "[ ___ ]", 1)
     return f"{first_line}\n( [ ___ ] )"
 
 
@@ -300,19 +315,21 @@ class ReviewSession(QWidget):
         if not self._queue or self._idx >= len(self._queue):
             return False
         row = self._queue[self._idx]
-        text = row["surface"] or row["lemma"] or row["reading"] or ""
+        text = row["lemma"] or row["surface"] or row["reading"] or ""
         return speak_japanese(text)
 
     def _show_front(self) -> None:
         self._showing_back = False
         row = self._queue[self._idx]
-        surf = row["surface"] or row["lemma"] or ""
+        surf = row["lemma"] or row["surface"] or ""
         if self._mode == "cloze":
             ctx = row["context"] or ""
-            front_txt = mask_cloze_context(ctx, surf, row["lemma"] or "") if ctx.strip() else surf
+            front_txt = mask_cloze_context(ctx, row["surface"] or surf, surf) if ctx.strip() else surf
             self._surface.setStyleSheet("font-size:26px;" if ctx.strip() else "")
         elif self._mode == "reverse":
-            meaning = (row["explanation"] or row["gloss"] or "").strip()
+            meaning = format_review_meaning(
+                row["explanation"] or row["gloss"] or "", include_kanji=False
+            )
             front_txt = meaning if meaning else surf
             self._surface.setStyleSheet("font-size:24px; color:#b7f5c8;" if meaning else "")
         else:
@@ -349,12 +366,13 @@ class ReviewSession(QWidget):
             return
         self._showing_back = True
         row = self._queue[self._idx]
-        # Cloze / Reverse 모드에서도 뒷면엔 원 일본어 단어를 명확히 복원
+        # Cloze / Reverse 모드에서도 뒷면엔 사전 기본형 일본어 단어를 명확히 복원하고 맥락/예문은 숨김
         self._surface.setStyleSheet("")
-        self._surface.setText(row["surface"] or row["lemma"] or "")
+        self._surface.setText(row["lemma"] or row["surface"] or "")
         self._set_field(self._reading, row["reading"] or "")
-        self._set_field(self._meaning, row["explanation"] or row["gloss"] or "")
-        self._set_field(self._context, row["context"] or "")
+        self._set_field(self._meaning, format_review_meaning(row["explanation"] or row["gloss"] or ""))
+        self._context.clear()
+        self._context.hide()
 
         jlpt_val = ""
         try:

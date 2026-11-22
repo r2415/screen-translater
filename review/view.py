@@ -33,6 +33,7 @@ from review.study import ReviewSession
 
 JLPT_TABS = ["전체", "N1", "N2", "N3", "N4", "N5", "기타"]
 PAGE_SIZE = 50
+REFINE_CHUNK_SIZE = 20
 
 
 def _get_row_val(row: sqlite3.Row | dict, key: str, default: str = "") -> str:
@@ -98,14 +99,10 @@ class WordEditDialog(QDialog):
         root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(12)
 
-        # 표제어 표시
+        # 표제어 표시 (기본형 우선)
         lemma = _get_row_val(row, "lemma")
         surface = _get_row_val(row, "surface")
-        word = surface or lemma
-        if lemma and lemma != word:
-            word_str = f"{word} ({lemma})"
-        else:
-            word_str = word
+        word_str = lemma or surface
 
         word_label = QLabel(f"단어: {word_str}")
         word_label.setStyleSheet("color: #7aa2f7; font-size: 16px; font-weight: bold;")
@@ -505,7 +502,7 @@ class ReviewWindow(QWidget):
         q = self._search.text().strip()
         starred_only = self._btn_star_filter.isChecked()
         jlpt_filter = self._jlpt_filter
-        shown = len(self._card_widgets) if shown_count is None else shown_count
+        shown = len(self._filtered_rows) if shown_count is None else shown_count
         total = self._vocab.count()
         has_filter = bool(q or starred_only or (jlpt_filter and jlpt_filter != "전체"))
         if has_filter:
@@ -560,10 +557,25 @@ class ReviewWindow(QWidget):
         for idx, card in enumerate(self._card_widgets):
             if getattr(card, "row_id", None) == row_id:
                 self._card_widgets.pop(idx)
+                self._rendered_count = max(0, self._rendered_count - 1)
                 card.setParent(None)
                 if hasattr(card, "deleteLater"):
                     card.deleteLater()
                 break
+        for idx, row in enumerate(self._filtered_rows):
+            try:
+                rid = int(row["id"])
+            except (KeyError, IndexError, TypeError, ValueError):
+                rid = getattr(row, "id", None)
+            if rid == row_id:
+                self._filtered_rows.pop(idx)
+                break
+        remaining = max(0, len(self._filtered_rows) - self._rendered_count)
+        if remaining > 0:
+            self._btn_load_more.setText(f"더 보기 ({remaining}개 남음)")
+            self._btn_load_more.show()
+        else:
+            self._btn_load_more.hide()
 
     def _toggle_star(self, row_id: int, value: bool) -> None:
         self._vocab.set_star(row_id, value)
@@ -659,9 +671,12 @@ class ReviewWindow(QWidget):
         def _worker() -> None:
             refined_count = 0
             try:
-                all_unrefined = self._vocab.get_unrefined_words(limit=0)
+                try:
+                    all_unrefined = self._vocab.get_unrefined_words(limit=0)
+                except sqlite3.ProgrammingError:
+                    return
                 tot = len(all_unrefined)
-                chunk_size = 10
+                chunk_size = REFINE_CHUNK_SIZE
                 processed = 0
 
                 for i in range(0, tot, chunk_size):
@@ -669,7 +684,10 @@ class ReviewWindow(QWidget):
                         break
                     chunk = all_unrefined[i : i + chunk_size]
                     batch_items = [
-                        (_get_row_val(r, "lemma"), _get_row_val(r, "context"))
+                        (
+                            _get_row_val(r, "lemma"),
+                            (_get_row_val(r, "context").splitlines() or [""])[0].strip(),
+                        )
                         for r in chunk
                     ]
                     try:
@@ -691,7 +709,10 @@ class ReviewWindow(QWidget):
                             jlpt = getattr(entry, "jlpt", "").strip().upper() or "기타"
                             exp = getattr(entry, "formatted_explanation", "") or ""
                             if hasattr(self._vocab, "update_refined"):
-                                self._vocab.update_refined(row_id, jlpt, exp)
+                                try:
+                                    self._vocab.update_refined(row_id, jlpt, exp)
+                                except sqlite3.ProgrammingError:
+                                    return
                                 refined_count += 1
                         processed += 1
                         self._refine_signals.progress.emit(processed, tot)
@@ -740,8 +761,17 @@ class ReviewWindow(QWidget):
             if (scroll_bar and hasattr(scroll_bar, "value"))
             else 0
         )
-        self.reload()
+        try:
+            self.reload()
+        except sqlite3.ProgrammingError:
+            return
         if scroll_bar and hasattr(scroll_bar, "setValue"):
+            if (
+                hasattr(scroll_bar, "maximum")
+                and hasattr(scroll_bar, "setMaximum")
+                and scroll_bar.maximum() < scroll_pos
+            ):
+                scroll_bar.setMaximum(scroll_pos)
             scroll_bar.setValue(scroll_pos)
 
     def showEvent(self, e) -> None:
@@ -755,4 +785,6 @@ class ReviewWindow(QWidget):
 
     def closeEvent(self, e) -> None:
         self._cancel_refine = True
+        if self._refine_thread is not None and self._refine_thread.is_alive():
+            self._refine_thread.join(timeout=0.5)
         super().closeEvent(e)

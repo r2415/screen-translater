@@ -55,10 +55,16 @@ class TestModernVocabView(unittest.TestCase):
 
                 # Search
                 win._search.setText("약속")
+                if win._search_timer is not None:
+                    win._search_timer.stop()
+                    win.reload()
                 self.assertEqual(len(win._card_widgets), 1)
                 self.assertEqual(win._card_widgets[0]._row["lemma"], "約束")
 
                 win._search.setText("")
+                if win._search_timer is not None:
+                    win._search_timer.stop()
+                    win.reload()
                 self.assertEqual(len(win._card_widgets), 2)
 
                 # Star filter

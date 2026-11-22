@@ -54,6 +54,41 @@ def to_hiragana(s: str) -> str:
     return "".join(out)
 
 
+def _is_kana_only(text: str) -> bool:
+    return bool(text) and all(
+        ("\u3041" <= ch <= "\u3096") or ("\u30a1" <= ch <= "\u30f6") or ch == "ー"
+        for ch in text
+    )
+
+
+def get_lemma_reading(lemma: str, fallback_reading: str = "") -> str:
+    """로컬 형태소 분석기로 사전 기본형(lemma)의 히라가나 읽기를 반환 (추가 API 호출 없음)."""
+    clean_lemma = (lemma or "").strip()
+    fb = (fallback_reading or "").strip()
+    if fb == "*":
+        fb = ""
+    if not clean_lemma:
+        return to_hiragana(fb) if fb else ""
+    if _is_kana_only(clean_lemma) or (fb and clean_lemma == fb):
+        return to_hiragana(clean_lemma)
+    tagger = _get_tagger()
+    if tagger is not None:
+        parts: list[str] = []
+        for node in tagger(clean_lemma):
+            f = node.feature
+            kana = (
+                _clean_feature(getattr(f, "kana", None))
+                or _clean_feature(getattr(f, "pron", None))
+                or node.surface
+            )
+            if kana:
+                parts.append(to_hiragana(kana))
+        joined = "".join(parts).strip()
+        if joined:
+            return joined
+    return to_hiragana(fb) if fb else clean_lemma
+
+
 def is_punct_token(surface: str, pos: str = "") -> bool:
     """토큰이 구두점/기호/공백인지 판별."""
     if pos in _PUNCT_POS:

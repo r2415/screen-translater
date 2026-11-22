@@ -9,9 +9,14 @@ from unittest.mock import MagicMock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PIL import Image
-from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import QApplication
+
+from tests.test_ui_fixes import _install_qt_stubs_if_needed
+
+_install_qt_stubs_if_needed()
+
+from PySide6.QtCore import QRect, Qt  # noqa: E402
+from PySide6.QtGui import QPixmap  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from capture import region_select
 from main import (
@@ -177,6 +182,50 @@ class CaptureUxAndSingleInstanceTests(unittest.TestCase):
             finally:
                 region_select._active_selector = None
                 sel2.close()
+
+    def test_hide_overlay_for_capture_sleeps_only_when_visible_and_not_offscreen(self) -> None:
+        from main import HIDE_OVERLAY_SETTLE_SEC
+
+        ov = Overlay(dictionary=None, explainer=None)
+        bridge = Bridge()
+        coord = CaptureCoordinator(
+            overlay=ov,
+            ocr=MagicMock(),
+            explainer=None,
+            bridge=bridge,
+            select_fn=lambda: None,
+            capture_rect_fn=lambda r: None,
+            one_shot=False,
+        )
+
+        # In offscreen mode, visible overlay hides without sleeping
+        ov.show_loading(QRect(0, 0, 120, 40))
+        with (
+            patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen"}),
+            patch("main.time.sleep") as mock_sleep,
+        ):
+            coord._hide_overlay_for_capture()
+            self.assertFalse(ov.isVisible())
+            mock_sleep.assert_not_called()
+
+        # When not offscreen and overlay is visible, it sleeps HIDE_OVERLAY_SETTLE_SEC before capture
+        ov.show_loading(QRect(0, 0, 120, 40))
+        with (
+            patch.dict(os.environ, {"QT_QPA_PLATFORM": "windows"}),
+            patch("main.time.sleep") as mock_sleep,
+        ):
+            coord._hide_overlay_for_capture()
+            self.assertFalse(ov.isVisible())
+            mock_sleep.assert_called_once_with(HIDE_OVERLAY_SETTLE_SEC)
+
+        # Hidden overlay never sleeps
+        with (
+            patch.dict(os.environ, {"QT_QPA_PLATFORM": "windows"}),
+            patch("main.time.sleep") as mock_sleep,
+        ):
+            coord._hide_overlay_for_capture()
+            mock_sleep.assert_not_called()
+        ov.close()
 
 
 if __name__ == "__main__":

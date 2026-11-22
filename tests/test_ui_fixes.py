@@ -1,4 +1,5 @@
 import inspect
+import os
 import sys
 import tempfile
 import types
@@ -11,13 +12,18 @@ from review.store import Saved, VocabStore
 
 
 def _install_qt_stubs_if_needed():
-    if "PySide6" in sys.modules:
+    if sys.modules.get("PySide6") is not None:
         return
-    try:
-        import PySide6  # noqa: F401
-        return
-    except ImportError:
-        pass
+    if "PySide6" not in sys.modules:
+        try:
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            from PySide6.QtWidgets import QApplication
+
+            if QApplication.instance() is None:
+                _install_qt_stubs_if_needed._app = QApplication([])
+            return
+        except ImportError:
+            pass
 
     qt_mod = types.ModuleType("PySide6")
     qt_core = types.ModuleType("PySide6.QtCore")
@@ -31,6 +37,12 @@ def _install_qt_stubs_if_needed():
 
         def connect(self, slot):
             self._slots.append(slot)
+
+        def disconnect(self, slot=None):
+            if slot is None:
+                self._slots.clear()
+            elif slot in self._slots:
+                self._slots.remove(slot)
 
         def emit(self, *args):
             for slot in list(self._slots):
@@ -88,6 +100,12 @@ def _install_qt_stubs_if_needed():
         def __sub__(self, other):
             return QPoint(self._x - other.x(), self._y - other.y())
 
+        def __eq__(self, other):
+            return isinstance(other, QPoint) and self._x == other.x() and self._y == other.y()
+
+        def __repr__(self):
+            return f"QPoint({self._x}, {self._y})"
+
     class QSize:
         def __init__(self, w=0, h=0):
             self._w = w
@@ -107,6 +125,12 @@ def _install_qt_stubs_if_needed():
             self._h += other.height()
             return self
 
+        def __eq__(self, other):
+            return isinstance(other, QSize) and self._w == other.width() and self._h == other.height()
+
+        def __repr__(self):
+            return f"QSize({self._w}, {self._h})"
+
     class QRect:
         def __init__(self, *args):
             if len(args) == 4:
@@ -114,6 +138,9 @@ def _install_qt_stubs_if_needed():
             elif len(args) == 2 and isinstance(args[0], QPoint) and isinstance(args[1], QSize):
                 self._x, self._y = args[0].x(), args[0].y()
                 self._w, self._h = args[1].width(), args[1].height()
+            elif len(args) == 1 and isinstance(args[0], QRect):
+                r = args[0]
+                self._x, self._y, self._w, self._h = r.x(), r.y(), r.width(), r.height()
             else:
                 self._x = self._y = self._w = self._h = 0
 
@@ -246,6 +273,7 @@ def _install_qt_stubs_if_needed():
             Key_9 = 57
             Key_Left = 37
             Key_Right = 39
+            Key_C = 67
             Key_F = 70
             Key_M = 77
             Key_P = 80
@@ -303,6 +331,9 @@ def _install_qt_stubs_if_needed():
             self._min_h = 0
             self._max_w = 16777215
             self._max_h = 16777215
+            self._window_title = ""
+            self._focus_policy = None
+            self._explicitly_hidden = False
 
         def setWindowFlags(self, _f):
             pass
@@ -310,8 +341,11 @@ def _install_qt_stubs_if_needed():
         def setAttribute(self, _a, _on=True):
             pass
 
-        def setFocusPolicy(self, _p):
-            pass
+        def setFocusPolicy(self, p):
+            self._focus_policy = p
+
+        def focusPolicy(self):
+            return self._focus_policy
 
         def setObjectName(self, _n):
             pass
@@ -350,6 +384,7 @@ def _install_qt_stubs_if_needed():
             return self._style
 
         def show(self):
+            self._explicitly_hidden = False
             self._visible = True
             self.showEvent(None)
 
@@ -357,6 +392,7 @@ def _install_qt_stubs_if_needed():
             pass
 
         def hide(self):
+            self._explicitly_hidden = True
             self._visible = False
             self.hideEvent(None)
 
@@ -364,6 +400,7 @@ def _install_qt_stubs_if_needed():
             pass
 
         def close(self):
+            self._explicitly_hidden = True
             self._visible = False
             self.closeEvent(None)
 
@@ -377,6 +414,7 @@ def _install_qt_stubs_if_needed():
             return not self._visible
 
         def setVisible(self, v):
+            self._explicitly_hidden = not bool(v)
             self._visible = bool(v)
 
         def setEnabled(self, v):
@@ -497,8 +535,23 @@ def _install_qt_stubs_if_needed():
         def pos(self):
             return self._pos
 
-        def setWindowTitle(self, _t):
-            pass
+        def x(self):
+            return self._pos.x()
+
+        def y(self):
+            return self._pos.y()
+
+        def size(self):
+            return QSize(self._w, self._h)
+
+        def font(self):
+            return QFont()
+
+        def setWindowTitle(self, t):
+            self._window_title = str(t)
+
+        def windowTitle(self):
+            return self._window_title
 
         def resize(self, w, h):
             self._w = max(self._min_w, min(int(w), self._max_w))
@@ -606,6 +659,8 @@ def _install_qt_stubs_if_needed():
             pass
 
         def addWidget(self, w, *_a):
+            if hasattr(w, "_explicitly_hidden") and not w._explicitly_hidden:
+                w._visible = True
             item = MagicMock()
             item.widget.return_value = w
             item.sizeHint.return_value = QSize(80, 40)
@@ -870,6 +925,10 @@ def _install_qt_stubs_if_needed():
         def __init__(self, *args, **kwargs):
             pass
 
+        @staticmethod
+        def instance():
+            return None
+
         def setQuitOnLastWindowClosed(self, _v):
             pass
 
@@ -901,14 +960,34 @@ def _install_qt_stubs_if_needed():
     qt_core.Qt = Qt
     qt_core.Signal = Signal
 
+    class QPixmap:
+        def __init__(self, w=0, h=0):
+            self._w = int(w)
+            self._h = int(h)
+
+        def width(self):
+            return self._w
+
+        def height(self):
+            return self._h
+
+        def toImage(self):
+            return MagicMock()
+
+    class QCursor:
+        @staticmethod
+        def pos():
+            return QPoint(0, 0)
+
     qt_gui.QColor = MagicMock
-    qt_gui.QCursor = MagicMock
+    qt_gui.QCursor = QCursor
     qt_gui.QFontMetrics = QFontMetrics
     qt_gui.QGuiApplication = QGuiApplication
     qt_gui.QFont = QFont
     qt_gui.QImage = MagicMock
     qt_gui.QPainter = MagicMock
     qt_gui.QPen = MagicMock
+    qt_gui.QPixmap = QPixmap
 
     qt_widgets.QApplication = QApplication
     qt_widgets.QAbstractItemView = QAbstractItemView

@@ -121,85 +121,107 @@ class StudyModeAndTtsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             store = VocabStore(Path(tmpdir) / "vocab.json")
-            store.save(
-                Saved(
-                    surface="食べた",
-                    lemma="食べる",
-                    reading="たべる",
-                    pos="動詞",
-                    gloss="먹다",
-                    context="朝ごはんを食べた。",
+            try:
+                store.save(
+                    Saved(
+                        surface="食べた",
+                        lemma="食べる",
+                        reading="たべる",
+                        pos="動詞",
+                        gloss="먹다",
+                        explanation="[핵심] 먹다\n[문맥] 아침 식사를 먹는 상황\n[한자] 食(먹을 식)",
+                        context="朝ごはんを食べた。",
+                    )
                 )
-            )
-            win = ReviewSession(store)
-            self.assertEqual(win._mode, "standard")
-            self.assertEqual(win._surface.text(), "食べた")
+                win = ReviewSession(store)
+                self.assertEqual(win._mode, "standard")
+                # 기본형 표시
+                self.assertEqual(win._surface.text(), "食べる")
 
-            win.set_mode("cloze")
-            self.assertEqual(win._mode, "cloze")
-            self.assertIn("[ ___ ]", win._surface.text())
+                win.set_mode("cloze")
+                self.assertEqual(win._mode, "cloze")
+                self.assertIn("[ ___ ]", win._surface.text())
 
-            win.set_mode("reverse")
-            self.assertEqual(win._mode, "reverse")
-            self.assertEqual(win._surface.text(), "먹다")
+                win.set_mode("reverse")
+                self.assertEqual(win._mode, "reverse")
+                self.assertIn("먹다", win._surface.text())
+                self.assertNotIn("아침 식사를 먹는 상황", win._surface.text())
+                self.assertNotIn("食", win._surface.text())
 
-            win.keyPressEvent(_KeyEvent(Qt.Key.Key_M))
-            self.assertEqual(win._mode, "standard")
-            self.assertEqual(win._surface.text(), "食べた")
+                win.keyPressEvent(_KeyEvent(Qt.Key.Key_M))
+                self.assertEqual(win._mode, "standard")
+                self.assertEqual(win._surface.text(), "食べる")
 
-            with patch("review.study.speak_japanese", return_value=True) as mock_tts:
-                win.keyPressEvent(_KeyEvent(Qt.Key.Key_P))
-                mock_tts.assert_called_once()
+                # 정답 확인 시 맥락 설명([문맥])과 원문 대사 예문(_context)이 제외됨
+                win._reveal()
+                self.assertIn("먹다", win._meaning.text())
+                self.assertIn("食(먹을 식)", win._meaning.text())
+                self.assertNotIn("아침 식사를 먹는 상황", win._meaning.text())
+                self.assertFalse(win._context.isVisible())
+                self.assertEqual(win._context.text(), "")
+
+                with patch("review.study.speak_japanese", return_value=True) as mock_tts:
+                    win.keyPressEvent(_KeyEvent(Qt.Key.Key_P))
+                    mock_tts.assert_called_once()
+                win.close()
+            finally:
+                store.close()
 
 
 class ContextAccumulationAndAnkiExportTests(unittest.TestCase):
     def test_save_accumulates_up_to_three_unique_contexts(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = VocabStore(Path(tmpdir) / "vocab.json")
-            for ctx in ["文1", "文2", "文2", "文3", "文4"]:
+            try:
+                for ctx in ["文1", "文2", "文2", "文3", "文4"]:
+                    store.save(
+                        Saved(
+                            surface="猫",
+                            lemma="猫",
+                            reading="ねこ",
+                            pos="名詞",
+                            gloss="고양이",
+                            context=ctx,
+                        )
+                    )
+                rows = store.all()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["context"].splitlines(), ["文1", "文2", "文3"])
+            finally:
+                store.close()
+
+    def test_export_anki_tsv_writes_tab_separated_cards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "vocab.json")
+            try:
                 store.save(
                     Saved(
                         surface="猫",
                         lemma="猫",
                         reading="ねこ",
                         pos="名詞",
-                        gloss="고양이",
-                        context=ctx,
+                        gloss="고양이\t귀여움",
+                        context="猫がいる。\n猫が寝る。",
+                        jlpt="N5",
                     )
                 )
-            rows = store.all()
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["context"].splitlines(), ["文1", "文2", "文3"])
-
-    def test_export_anki_tsv_writes_tab_separated_cards(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = VocabStore(Path(tmpdir) / "vocab.json")
-            store.save(
-                Saved(
-                    surface="猫",
-                    lemma="猫",
-                    reading="ねこ",
-                    pos="名詞",
-                    gloss="고양이\t귀여움",
-                    context="猫がいる。\n猫が寝る。",
-                    jlpt="N5",
-                )
-            )
-            out = Path(tmpdir) / "anki.tsv"
-            count = store.export_anki_tsv(out)
-            self.assertEqual(count, 1)
-            text = out.read_text(encoding="utf-8")
-            self.assertTrue(text.startswith("#separator:tab\n#html:true\n#tags column:6\n"))
-            data_lines = [line for line in text.splitlines() if not line.startswith("#")]
-            self.assertEqual(len(data_lines), 1)
-            fields = data_lines[0].split("\t")
-            self.assertEqual(len(fields), 6)
-            self.assertEqual(fields[0], "猫")
-            self.assertEqual(fields[1], "ねこ")
-            self.assertEqual(fields[2], "고양이 귀여움")
-            self.assertIn("猫がいる。<br>猫が寝る。", fields[3])
-            self.assertEqual(fields[4], "N5")
-            self.assertIn("JLPT::N5", fields[5])
+                out = Path(tmpdir) / "anki.tsv"
+                count = store.export_anki_tsv(out)
+                self.assertEqual(count, 1)
+                text = out.read_text(encoding="utf-8")
+                self.assertTrue(text.startswith("#separator:tab\n#html:true\n#tags column:6\n"))
+                data_lines = [line for line in text.splitlines() if not line.startswith("#")]
+                self.assertEqual(len(data_lines), 1)
+                fields = data_lines[0].split("\t")
+                self.assertEqual(len(fields), 6)
+                self.assertEqual(fields[0], "猫")
+                self.assertEqual(fields[1], "ねこ")
+                self.assertEqual(fields[2], "고양이 귀여움")
+                self.assertIn("猫がいる。<br>猫が寝る。", fields[3])
+                self.assertEqual(fields[4], "N5")
+                self.assertIn("JLPT::N5", fields[5])
+            finally:
+                store.close()
 
 
 class MergeMorphemesAndFuriganaTests(unittest.TestCase):
@@ -374,23 +396,27 @@ class InPlaceVocabViewTests(unittest.TestCase):
     def test_toggle_star_and_delete_update_without_recreating_sibling_cards(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = VocabStore(Path(tmpdir) / "vocab.json")
-            store.save(Saved(surface="猫", lemma="猫", reading="ねこ", pos="名詞", gloss="고양이"))
-            store.save(Saved(surface="犬", lemma="犬", reading="いぬ", pos="名詞", gloss="개"))
+            try:
+                store.save(Saved(surface="猫", lemma="猫", reading="ねこ", pos="名詞", gloss="고양이"))
+                store.save(Saved(surface="犬", lemma="犬", reading="いぬ", pos="名詞", gloss="개"))
 
-            win = ReviewWindow(store)
-            win.reload()
-            self.assertEqual(len(win._card_widgets), 2)
-            cat_card_before = next(c for c in win._card_widgets if c._row["lemma"] == "猫")
-            dog_card_before = next(c for c in win._card_widgets if c._row["lemma"] == "犬")
+                win = ReviewWindow(store)
+                win.reload()
+                self.assertEqual(len(win._card_widgets), 2)
+                cat_card_before = next(c for c in win._card_widgets if c._row["lemma"] == "猫")
+                dog_card_before = next(c for c in win._card_widgets if c._row["lemma"] == "犬")
 
-            win._toggle_star(cat_card_before.row_id, True)
-            cat_card_after = next(c for c in win._card_widgets if c._row["lemma"] == "猫")
-            self.assertIs(cat_card_before, cat_card_after)
-            self.assertTrue(cat_card_after._starred)
+                win._toggle_star(cat_card_before.row_id, True)
+                cat_card_after = next(c for c in win._card_widgets if c._row["lemma"] == "猫")
+                self.assertIs(cat_card_before, cat_card_after)
+                self.assertTrue(cat_card_after._starred)
 
-            win._delete(cat_card_before.row_id)
-            self.assertEqual(len(win._card_widgets), 1)
-            self.assertIs(win._card_widgets[0], dog_card_before)
+                win._delete(cat_card_before.row_id)
+                self.assertEqual(len(win._card_widgets), 1)
+                self.assertIs(win._card_widgets[0], dog_card_before)
+                win.close()
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

@@ -6,8 +6,12 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QRect
-from PySide6.QtWidgets import QApplication
+from tests.test_ui_fixes import _install_qt_stubs_if_needed
+
+_install_qt_stubs_if_needed()
+
+from PySide6.QtCore import QPoint, QRect  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import ui.overlay as overlay_mod
 from morph.tokenizer import Morpheme
