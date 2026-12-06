@@ -212,7 +212,8 @@ class KoreanOnlyOutputTests(unittest.TestCase):
         self.assertGreaterEqual(len(recorded), 2)
         for cfg in recorded:
             self.assertEqual(cfg.get("system_instruction"), SYSTEM_INSTRUCTION)
-            self.assertEqual(cfg.get("temperature"), 0.2)
+            self.assertNotIn("temperature", cfg)
+            self.assertIn("thinking_config", cfg)
 
         oai_expl = OpenAICompatExplainer(api_key="k", model="m")
         captured_payloads: list[dict] = []

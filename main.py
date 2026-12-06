@@ -40,7 +40,7 @@ from config import (
     RECAPTURE_HOTKEY,
     REVIEW_HOTKEY,
 )
-from dictionary.lookup import Dictionary
+from dictionary.lookup import Dictionary, build_local_word_chips, format_kanji_breakdown
 from llm.backend import (
     Explainer,
     build_explainer,
@@ -141,7 +141,7 @@ def _make_debounced(
         fn()
 
     return _wrapped
-from morph.tokenizer import tokenize
+from morph.tokenizer import has_kanji, tokenize
 from ocr import build_ocr
 from review.store import VocabStore
 from review.view import ReviewWindow
@@ -181,6 +181,7 @@ class Bridge(QObject):
     quit = Signal()
     escape = Signal()
     partial_result = Signal(int, str, str, object)  # (req_id, sentence, translation, rect)
+    sentence_ready = Signal(int, str, object, object)  # (req_id, sentence, morphs, rect)
     result = Signal(int, str, object, object, str)  # (req_id, text, morphs, rect, translation)
     capture_failed = Signal(int, str)               # (req_id, msg) — 인식 실패/빈결과
     prefetch_done = Signal(int, str, object)        # (req_id, sentence, dict[str, str])
@@ -201,11 +202,13 @@ class CaptureCoordinator:
         cancel_selection_fn=cancel_active_selection,
         capture_cooldown_sec: float = CAPTURE_HOTKEY_DEBOUNCE_SEC,
         clock=time.monotonic,
+        dictionary=None,
     ):
         self.overlay = overlay
         self.ocr = ocr
         self.explainer = explainer
         self.bridge = bridge
+        self.dictionary = dictionary if dictionary is not None else getattr(overlay, "_dict", None)
         self._select_fn = select_fn
         self._capture_rect_fn = capture_rect_fn
         self._one_shot = one_shot
@@ -219,6 +222,8 @@ class CaptureCoordinator:
         self._last_watch_dhash: int | None = None
 
         self.bridge.partial_result.connect(self.on_partial_result)
+        if hasattr(self.bridge, "sentence_ready"):
+            self.bridge.sentence_ready.connect(self.on_sentence_ready)
         self.bridge.result.connect(self.on_result)
         self.bridge.capture_failed.connect(self.on_capture_failed)
         self.bridge.prefetch_done.connect(self.on_prefetch_done)
@@ -340,7 +345,11 @@ class CaptureCoordinator:
         ).start()
 
     def _ocr_worker(self, req_id: int, image, rect, bypass_cache: bool = False) -> None:
-        def _on_partial(sent: str, trans: str) -> None:
+        def _on_sentence_ready(sent: str, morphs: list) -> None:
+            if req_id == self.req_id and sent.strip() and hasattr(self.bridge, "sentence_ready"):
+                self.bridge.sentence_ready.emit(req_id, sent, morphs, rect)
+
+        def _on_partial(sent: str, trans: str, *_args) -> None:
             if req_id == self.req_id and (sent or trans):
                 self.bridge.partial_result.emit(req_id, sent, trans, rect)
 
@@ -352,6 +361,8 @@ class CaptureCoordinator:
                 self._one_shot,
                 on_partial=_on_partial,
                 bypass_cache=bypass_cache,
+                on_sentence_ready=_on_sentence_ready,
+                dictionary=self.dictionary,
             )
             if req_id != self.req_id:
                 return
@@ -359,34 +370,21 @@ class CaptureCoordinator:
                 self.bridge.capture_failed.emit(req_id, "")
                 return
             self.bridge.result.emit(req_id, text, morphs, rect, translation)
-            if (
-                self.explainer is not None
-                and hasattr(self.explainer, "prefetch_explanations")
-                and needs_prefetch(morphs)
-            ):
-                def _prefetch_task(rid: int, sent: str, m_list: list):
-                    try:
-                        if rid != self.req_id:
-                            return
-                        res = self.explainer.prefetch_explanations(sent, m_list)
-                        if res and rid == self.req_id:
-                            self.bridge.prefetch_done.emit(rid, sent, res)
-                    except Exception as ex:  # noqa: BLE001
-                        print(f"프리페치 실패: {ex}", file=sys.stderr)
-
-                threading.Thread(
-                    target=_prefetch_task,
-                    args=(req_id, text, morphs),
-                    daemon=True,
-                ).start()
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
-            self.bridge.capture_failed.emit(req_id, str(e))
+            if req_id == self.req_id:
+                self.bridge.capture_failed.emit(req_id, str(e))
 
     def on_cancelled(self) -> None:
         """로딩 중 사용자가 Esc로 취소한 즉시 busy 잠금을 풀고 진행 중 요청 무효화."""
         self.req_id += 1
         self.busy = False
+
+    def on_sentence_ready(self, req_id: int, sentence: str, morphs, rect) -> None:
+        if req_id != self.req_id:
+            return
+        if hasattr(self.overlay, "show_sentence_chips"):
+            self.overlay.show_sentence_chips(sentence, morphs, rect)
 
     def on_partial_result(self, req_id: int, sentence: str, translation: str, rect) -> None:
         if req_id != self.req_id:
@@ -445,6 +443,18 @@ def _setup_tray(app: QApplication, overlay: Overlay, bridge: Bridge, open_review
         return None
 
 
+def _enrich_morphs_kanji(morphs: list, dictionary=None) -> list:
+    for m in morphs:
+        if getattr(m, "is_punct", False) or getattr(m, "kanji", ""):
+            continue
+        lemma = (getattr(m, "lemma", "") or "").strip()
+        surface = (getattr(m, "surface", "") or "").strip()
+        target = lemma if (lemma and has_kanji(lemma)) else (surface if has_kanji(surface) else "")
+        if target:
+            m.kanji = format_kanji_breakdown(target, dictionary)
+    return morphs
+
+
 def _analyze_capture(
     image,
     ocr,
@@ -452,13 +462,15 @@ def _analyze_capture(
     one_shot: bool,
     on_partial=None,
     bypass_cache: bool = False,
+    on_sentence_ready=None,
+    dictionary=None,
 ):
     """워커 스레드용 분석 파이프라인: (text, morphs, translation) 반환.
 
     1순위: one_shot=True 이고 explainer 가 있으면 analyze_image_stream(또는 analyze_image)
-          1회 호출로 원문 + 번역 + 단어 리스트를 한 번에 가져온다.
+          1회 호출로 원문 + 번역을 스트리밍하고, 원문 완성 즉시 로컬 morph+사전 칩을 생성한다.
     2순위: 비전 원샷이 실패하거나 텍스트 전용 백엔드면 ocr.ocr(image) 로 원문을 읽은 뒤,
-          one_shot 텍스트 분석(analyze_text) 또는 로컬 fugashi tokenize(text) 로 폴백한다.
+          로컬 칩 선표시 후 one_shot 텍스트 분석(analyze_text) 또는 로컬 fugashi 로 폴백한다.
     """
     def _call_analysis(fn, *args, **kwargs):
         if bypass_cache:
@@ -470,14 +482,37 @@ def _analyze_capture(
                     raise
         return fn(*args, **kwargs)
 
+    early_state: dict[str, object] = {"sent": "", "morphs": None}
+
+    def _stream_partial(sent: str, trans: str, sent_done: bool = False) -> None:
+        sent_clean = (sent or "").strip()
+        if sent_clean and (sent_done or sent_clean) and not early_state["sent"]:
+            early_morphs = build_local_word_chips(sent_clean, dictionary)
+            early_state["sent"] = sent_clean
+            early_state["morphs"] = early_morphs
+            if on_sentence_ready is not None:
+                on_sentence_ready(sent_clean, early_morphs)
+        if on_partial is not None:
+            on_partial(sent, trans)
+
     if one_shot and explainer is not None:
         try:
-            if on_partial is not None and isinstance(explainer, Explainer):
-                scene = _call_analysis(explainer.analyze_image_stream, image, on_partial=on_partial)
+            if (on_partial is not None or on_sentence_ready is not None) and isinstance(
+                explainer, Explainer
+            ):
+                scene = _call_analysis(
+                    explainer.analyze_image_stream, image, on_partial=_stream_partial
+                )
             else:
                 scene = _call_analysis(explainer.analyze_image, image)
             if scene and scene.sentence.strip():
-                morphs = scene.morphs if scene.morphs else tokenize(scene.sentence)
+                final_sent = scene.sentence.strip()
+                if scene.morphs:
+                    morphs = _enrich_morphs_kanji(scene.morphs, dictionary)
+                elif early_state["morphs"] is not None and early_state["sent"] == final_sent:
+                    morphs = early_state["morphs"]  # type: ignore[assignment]
+                else:
+                    morphs = build_local_word_chips(scene.sentence, dictionary)
                 return scene.sentence, morphs, scene.translation
         except Exception as e:  # noqa: BLE001
             print(f"원샷 비전 분석 실패 → OCR 폴백 전환: {e}", file=sys.stderr)
@@ -486,17 +521,26 @@ def _analyze_capture(
     if not text:
         return "", [], ""
 
+    local_morphs = build_local_word_chips(text, dictionary)
+    if on_sentence_ready is not None:
+        on_sentence_ready(text, local_morphs)
+
     if one_shot and explainer is not None:
         try:
             scene = _call_analysis(explainer.analyze_text, text)
             if scene:
                 final_text = scene.sentence.strip() or text
-                morphs = scene.morphs if scene.morphs else tokenize(final_text)
+                if scene.morphs:
+                    morphs = _enrich_morphs_kanji(scene.morphs, dictionary)
+                elif final_text == text:
+                    morphs = local_morphs
+                else:
+                    morphs = build_local_word_chips(final_text, dictionary)
                 return final_text, morphs, scene.translation
         except Exception as e:  # noqa: BLE001
             print(f"원샷 텍스트 분석 실패 → 로컬 형태소 분석 폴백: {e}", file=sys.stderr)
 
-    return text, tokenize(text), ""
+    return text, local_morphs, ""
 
 
 def main() -> int:
@@ -548,7 +592,14 @@ def main() -> int:
         overlay = Overlay(dictionary, explainer, vocab)
         review_window = {"w": None}
         bridge = Bridge()
-        coordinator = CaptureCoordinator(overlay, ocr, explainer, bridge, one_shot=ONE_SHOT_MODE)
+        coordinator = CaptureCoordinator(
+            overlay,
+            ocr,
+            explainer,
+            bridge,
+            one_shot=ONE_SHOT_MODE,
+            dictionary=dictionary,
+        )
 
         def open_review() -> None:
             if coordinator.busy:

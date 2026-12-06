@@ -112,3 +112,19 @@ ONE_SHOT_MODE = _env_bool("ONE_SHOT_MODE", True)
 # 비전 LLM 전송 이미지 최적화 설정 (긴 변 최대 픽셀, WebP 품질)
 VISION_MAX_DIM = _env_int("VISION_MAX_DIM", 1080)
 VISION_WEBP_QUALITY = _env_int("VISION_WEBP_QUALITY", 80)
+
+VALID_VISION_MEDIA_RESOLUTIONS = ("low", "medium", "high")
+
+
+def _env_media_resolution(
+    name: str = "VISION_MEDIA_RESOLUTION",
+    default: str = "medium",
+) -> str:
+    val = os.environ.get(name, default).strip().lower()
+    if val in VALID_VISION_MEDIA_RESOLUTIONS:
+        return val
+    return default
+
+
+# Gemini 비전 파트 media_resolution (허용값: low / medium / high, 기본 medium)
+VISION_MEDIA_RESOLUTION = _env_media_resolution()

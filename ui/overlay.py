@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from dictionary.lookup import format_kanji_breakdown
 from morph.tokenizer import format_inline_furigana, get_lemma_reading, merge_morphemes
 from review.card import parse_card_explanation
 from review.store import Saved
@@ -309,6 +310,7 @@ class Overlay(QWidget):
         self._selected_idx: int = -1
         self._drag_off = None                       # 창 드래그 이동용 오프셋
         self._partial_sentence: str = ""
+        self._stream_chips_sentence: str = ""
         self._user_width: int | None = None
         self._resize_edges: set[str] = set()
         self._resize_start_global: QPoint | None = None
@@ -558,6 +560,7 @@ class Overlay(QWidget):
         self._is_loading = True
         self._cancelled = False
         self._partial_sentence = ""
+        self._stream_chips_sentence = ""
         self._last_anchor_rect = rect
         self._title_bar.show()
         self._text.setText("<span style='color:#7aa2f7;font-size:18px;'>⚡ <b>인식 및 번역 중…</b></span>")
@@ -579,54 +582,17 @@ class Overlay(QWidget):
         self.raise_()
         self.activateWindow()
 
-    def show_partial_translation(self, sentence: str, translation: str, rect: QRect) -> None:
-        """스트리밍 응답 중 원문과 한국어 번역문이 생성되는 즉시 선행 표시."""
-        if self._cancelled or not self._is_loading:
+    def show_sentence_chips(self, text: str, morphs: list, rect: QRect) -> None:
+        """2단계 스트리밍 1단계: 번역 스트리밍 중 원문 + 로컬 단어 칩을 즉시 렌더링."""
+        if self._cancelled or not (text or "").strip():
             return
-        if sentence:
-            self._partial_sentence = sentence
-            self._text.setText(html.escape(sentence).replace("\n", "<br>"))
-        if translation:
-            self._trans_label.setText(translation)
-            self._trans_label.show()
-        self._relayout(recompute_width=(self._user_width is None))
-
-    def show_result(
-        self,
-        text: str,
-        morphs: list,
-        rect: QRect,
-        translation: str = "",
-        _from_history: bool = False,
-    ):
-        if self._cancelled and not _from_history:
-            self._is_loading = False
-            self._cancelled = False
-            return
-        was_visible = self.isVisible()
         self._is_loading = False
-        self._cancelled = False
-        self._partial_sentence = ""
+        self._partial_sentence = text
+        self._stream_chips_sentence = text
         self._sentence = text
         self._current_morphs = list(morphs)
         self._last_anchor_rect = rect
         self._title_bar.show()
-
-        if not _from_history and text.strip():
-            entry = {
-                "text": text,
-                "morphs": list(morphs),
-                "rect": rect,
-                "translation": translation,
-            }
-            if self._history and self._history[-1]["text"] == text:
-                self._history[-1] = entry
-            else:
-                self._history.append(entry)
-                if len(self._history) > self._max_history:
-                    self._history = self._history[-self._max_history :]
-            self._history_idx = len(self._history) - 1
-
         self._render_sentence_text()
         self._panel.hide()
         self._current_saved = None
@@ -637,29 +603,37 @@ class Overlay(QWidget):
         self._resize_grip.show()
         self._furi_btn.show()
         self._new_capture_btn.show()
-
+        self._trans_btn.hide()
         if rect is not None:
             self._recapture_btn.show()
             self._watch_btn.show()
         else:
             self._recapture_btn.hide()
             self._watch_btn.hide()
-        self._update_history_buttons()
-
-        # 번역 표시 처리: 원샷 결과나 캐시에 번역이 있으면 즉시 표시하고 버튼은 숨김
-        cached_tr = (translation or "").strip() or self._trans_cache.get(text, "")
-        if cached_tr:
-            self._trans_cache[text] = cached_tr
-            self._trans_label.setText(cached_tr)
+        if not self._trans_label.text().strip():
+            self._trans_label.setText("⏳ 번역 중…")
             self._trans_label.show()
-            self._trans_btn.hide()
-        else:
-            self._trans_label.clear()
-            self._trans_label.hide()
-            self._trans_btn.setEnabled(True)
-            self._trans_btn.setText("문장 전체 번역 (T)")
-            self._trans_btn.show()
+        self._render_chips(text, morphs, _from_history=False)
+        self._place(rect)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
+    def show_partial_translation(self, sentence: str, translation: str, rect: QRect) -> None:
+        """스트리밍 응답 중 원문과 한국어 번역문이 생성되는 즉시 선행 표시."""
+        if self._cancelled or not (self._is_loading or self._stream_chips_sentence):
+            return
+        if sentence and self._stream_chips_sentence != sentence:
+            self._partial_sentence = sentence
+            self._text.setText(html.escape(sentence).replace("\n", "<br>"))
+        if translation:
+            self._trans_label.setText(translation)
+            self._trans_label.show()
+        self._relayout(
+            recompute_width=(self._user_width is None and not self._stream_chips_sentence)
+        )
+
+    def _render_chips(self, text: str, morphs: list, *, _from_history: bool = False) -> None:
         # 기존 칩 정리
         self._chips.clear()
         while self._chip_flow.count() > 0:
@@ -682,7 +656,14 @@ class Overlay(QWidget):
             m for m in morphs
             if not getattr(m, "is_punct", False)
             and getattr(m, "pos", "") not in _PUNCT_POS
-            and not (len(getattr(m, "surface", "")) == 1 and (getattr(m, "pos", "") == "助詞" or getattr(m, "pos", "").startswith("助詞") or getattr(m, "surface", "") in _single_char_particles))
+            and not (
+                len(getattr(m, "surface", "")) == 1
+                and (
+                    getattr(m, "pos", "") == "助詞"
+                    or getattr(m, "pos", "").startswith("助詞")
+                    or getattr(m, "surface", "") in _single_char_particles
+                )
+            )
         ]
         if not display_morphs:
             display_morphs = list(morphs)
@@ -715,7 +696,89 @@ class Overlay(QWidget):
             if hasattr(chip, "ensurePolished"):
                 chip.ensurePolished()
 
-        if _from_history and was_visible:
+    def show_result(
+        self,
+        text: str,
+        morphs: list,
+        rect: QRect,
+        translation: str = "",
+        _from_history: bool = False,
+    ):
+        if self._cancelled and not _from_history:
+            self._is_loading = False
+            self._cancelled = False
+            self._stream_chips_sentence = ""
+            return
+        was_visible = self.isVisible()
+        reuse_chips = (
+            (not _from_history)
+            and bool(self._stream_chips_sentence)
+            and (self._stream_chips_sentence == text)
+            and bool(self._chips)
+        )
+        self._is_loading = False
+        self._cancelled = False
+        self._partial_sentence = ""
+        self._stream_chips_sentence = ""
+        self._sentence = text
+        if not reuse_chips:
+            self._current_morphs = list(morphs)
+        self._last_anchor_rect = rect
+        self._title_bar.show()
+
+        if not _from_history and text.strip():
+            entry = {
+                "text": text,
+                "morphs": list(self._current_morphs if reuse_chips else morphs),
+                "rect": rect,
+                "translation": translation,
+            }
+            if self._history and self._history[-1]["text"] == text:
+                self._history[-1] = entry
+            else:
+                self._history.append(entry)
+                if len(self._history) > self._max_history:
+                    self._history = self._history[-self._max_history :]
+            self._history_idx = len(self._history) - 1
+
+        self._render_sentence_text()
+        if not reuse_chips:
+            self._panel.hide()
+            self._current_saved = None
+            self._active_key = ""
+            self._selected_idx = -1
+        self._body_scroll.show()
+        self._chip_host.show()
+        self._resize_grip.show()
+        self._furi_btn.show()
+        self._new_capture_btn.show()
+
+        if rect is not None:
+            self._recapture_btn.show()
+            self._watch_btn.show()
+        else:
+            self._recapture_btn.hide()
+            self._watch_btn.hide()
+        self._update_history_buttons()
+
+        # 번역 표시 처리: 원샷 결과나 캐시에 번역이 있으면 즉시 표시하고 버튼은 숨김
+        cached_tr = (translation or "").strip() or self._trans_cache.get(text, "")
+        if cached_tr:
+            self._trans_cache[text] = cached_tr
+            self._trans_label.setText(cached_tr)
+            self._trans_label.show()
+            self._trans_btn.hide()
+        else:
+            self._trans_label.clear()
+            self._trans_label.hide()
+            self._trans_btn.setEnabled(True)
+            self._trans_btn.setText("문장 전체 번역 (T)")
+            self._trans_btn.show()
+
+        if not reuse_chips:
+            self._render_chips(text, morphs, _from_history=_from_history)
+
+        if reuse_chips or (_from_history and was_visible):
             self._relayout(recompute_width=False)
         else:
             self._place(rect)
@@ -903,7 +966,7 @@ class Overlay(QWidget):
             f"{esc_surf}　<span style='color:#8fb6ff'>{esc_read}</span>"
             f"　<span style='color:#9aa0ad;font-size:16px'>{meta}</span>"
         )
-        kanji_text = self._format_kanji(base_word)
+        kanji_text = getattr(m, "kanji", "") or self._format_kanji(base_word)
         self._active_kanji_fallback = kanji_text
         self._d_kanji.setText(kanji_text)
         self._d_kanji.setVisible(bool(kanji_text))
@@ -981,26 +1044,7 @@ class Overlay(QWidget):
         """오프라인 한자 분해: 한국어 훈음(또는 음) + 음독 + 훈독(영어 뜻 제외)."""
         if not self._dict:
             return ""
-        lines = []
-        for k in self._dict.kanji_breakdown(text):
-            huneum = (k.get("kr_huneum") or "").strip()
-            kor = "/".join(k.get("korean") or [])
-            kr_part = huneum if huneum else (f"음 {kor}" if kor else "")
-            on = "/".join((k.get("on") or [])[:2])
-            kun = "/".join((k.get("kun") or [])[:2])
-            parts = list(
-                filter(
-                    None,
-                    [
-                        kr_part,
-                        f"音 {on}" if on else "",
-                        f"訓 {kun}" if kun else "",
-                    ],
-                )
-            )
-            if parts:
-                lines.append(f"{k['literal']}   " + "  ·  ".join(parts))
-        return "\n".join(lines)
+        return format_kanji_breakdown(text, self._dict)
 
     def _llm_worker(self, key: str, word: str, sentence: str):
         try:
@@ -1255,6 +1299,7 @@ class Overlay(QWidget):
         if self._is_loading:
             self._cancelled = True
             self._is_loading = False
+        self._stream_chips_sentence = ""
         self._end_resize()
         self._drag_off = None
         self.hide()

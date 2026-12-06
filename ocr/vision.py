@@ -21,8 +21,11 @@ from config import (
 from llm.backend import (
     SHARED_GEMINI_KEY_STATE,
     GeminiKeyFallback,
+    build_gemini_config,
+    build_gemini_image_part,
     encode_image_for_vision,
     post_openai_chat,
+    sanitize_repetition_loop,
 )
 
 from .base import OcrEngine
@@ -61,12 +64,20 @@ class GeminiVisionOcr(OcrEngine):
         from google.genai import types
 
         img_bytes, mime_type = encode_image_for_vision(image)
-        part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
+        part = build_gemini_image_part(types, img_bytes, mime_type)
+        cfg = build_gemini_config(
+            types,
+            self._model,
+            system_instruction=None,
+            json_mode=False,
+        )
         r = self._client.models.generate_content(
-            model=self._model, contents=[part, OCR_PROMPT]
+            model=self._model,
+            contents=[OCR_PROMPT, part],
+            config=cfg,
         )
         lines = [ln.strip() for ln in (r.text or "").splitlines() if ln.strip()]
-        return "\n".join(lines)
+        return sanitize_repetition_loop("\n".join(lines))
 
 
 class OpenAIVisionOcr(OcrEngine):
@@ -112,7 +123,7 @@ class OpenAIVisionOcr(OcrEngine):
         }
         raw = post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-        return "\n".join(lines)
+        return sanitize_repetition_loop("\n".join(lines))
 
 
 class GeminiVisionFallbackOcr(OcrEngine):

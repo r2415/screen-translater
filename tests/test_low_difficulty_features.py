@@ -30,12 +30,17 @@ from ui.overlay import Overlay  # noqa: E402
 
 
 class TestLowDifficultyFeatures(unittest.TestCase):
-    # ---------- [3-1] 원샷 프롬프트 m/j 통합 및 2차 프리페치 생략 ----------
+    # ---------- [3-1] 원샷 프롬프트 경량화(sentence/translation 2필드) 및 세로쓰기 지침 ----------
     def test_one_shot_prompts_include_meaning_and_jlpt(self):
-        self.assertIn('"m"', ONE_SHOT_VISION_PROMPT)
-        self.assertIn('"j"', ONE_SHOT_VISION_PROMPT)
-        self.assertIn('"m"', ONE_SHOT_TEXT_PROMPT)
-        self.assertIn('"j"', ONE_SHOT_TEXT_PROMPT)
+        self.assertIn('"sentence"', ONE_SHOT_VISION_PROMPT)
+        self.assertIn('"translation"', ONE_SHOT_VISION_PROMPT)
+        self.assertIn("가장 오른쪽 열부터 왼쪽 열", ONE_SHOT_VISION_PROMPT)
+        self.assertNotIn('"words"', ONE_SHOT_VISION_PROMPT)
+        self.assertNotIn('"m":', ONE_SHOT_VISION_PROMPT)
+        self.assertNotIn('"j":', ONE_SHOT_VISION_PROMPT)
+        self.assertIn('"sentence"', ONE_SHOT_TEXT_PROMPT)
+        self.assertIn('"translation"', ONE_SHOT_TEXT_PROMPT)
+        self.assertNotIn('"words"', ONE_SHOT_TEXT_PROMPT)
 
     def test_parse_scene_json_extracts_meaning_and_jlpt(self):
         raw = '''{

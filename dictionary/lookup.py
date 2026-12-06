@@ -11,6 +11,7 @@ DB(~/.jamdict/data/jamdict.db)는 tools/setup_jamdict_db.py 로 1회 설치.
 from __future__ import annotations
 
 import json
+import threading
 import unicodedata
 from pathlib import Path
 
@@ -51,23 +52,40 @@ class Dictionary:
     def __init__(self):
         from jamdict import Jamdict
 
+        self._owner_tid = threading.get_ident()
+        self._thread_local = threading.local()
+        self._lock = threading.RLock()
         self._jam = Jamdict()  # ~/.jamdict/data/jamdict.db 자동 탐지
         self._kanji_cache: dict[str, dict | None] = {}
         self._word_cache: dict[str, str] = {}
 
+    def _get_jam(self):
+        if type(self._jam).__module__.startswith("unittest.mock"):
+            return self._jam
+        if threading.get_ident() == self._owner_tid:
+            return self._jam
+        jam = getattr(self._thread_local, "jam", None)
+        if jam is None:
+            from jamdict import Jamdict
+
+            jam = Jamdict()
+            self._thread_local.jam = jam
+        return jam
+
     def available(self) -> bool:
         try:
-            return bool(self._jam.is_available())
+            return bool(self._get_jam().is_available())
         except Exception:
             return False
 
     def kanji_info(self, ch: str) -> dict | None:
         """한 글자 → {literal, on, kun, korean, kr_huneum, meanings}. 없으면 None."""
-        if ch in self._kanji_cache:
-            return self._kanji_cache[ch]
+        with self._lock:
+            if ch in self._kanji_cache:
+                return self._kanji_cache[ch]
         kr_huneum = lookup_kanji_kr(ch)
         try:
-            res = self._jam.lookup(ch, lookup_chars=True, lookup_ne=False)
+            res = self._get_jam().lookup(ch, lookup_chars=True, lookup_ne=False)
         except Exception:
             return None  # 일시적 오류는 캐시하지 않음 (복구 후 재조회 가능)
         if not res.chars:
@@ -80,9 +98,11 @@ class Dictionary:
                     "kr_huneum": kr_huneum,
                     "meanings": [],
                 }
-                self._kanji_cache[ch] = info
+                with self._lock:
+                    self._kanji_cache[ch] = info
                 return info
-            self._kanji_cache[ch] = None  # 안정적 '없음'은 캐시
+            with self._lock:
+                self._kanji_cache[ch] = None  # 안정적 '없음'은 캐시
             return None
         c = res.chars[0]
         if not kr_huneum and c.literal != ch:
@@ -106,7 +126,8 @@ class Dictionary:
             "kr_huneum": kr_huneum,
             "meanings": meanings,
         }
-        self._kanji_cache[ch] = info
+        with self._lock:
+            self._kanji_cache[ch] = info
         return info
 
     def kanji_breakdown(self, text: str) -> list[dict]:
@@ -126,16 +147,18 @@ class Dictionary:
         query = (lemma or surface).strip()
         if not query:
             return ""
-        if query in self._word_cache:
-            return self._word_cache[query]
+        with self._lock:
+            if query in self._word_cache:
+                return self._word_cache[query]
 
         candidates = [query]
         if surface and surface.strip() and surface.strip() != query:
             candidates.append(surface.strip())
 
+        jam = self._get_jam()
         for q in candidates:
             try:
-                res = self._jam.lookup(q, lookup_chars=False, lookup_ne=False)
+                res = jam.lookup(q, lookup_chars=False, lookup_ne=False)
             except Exception:
                 return ""
             if res and getattr(res, "entries", None):
@@ -153,8 +176,74 @@ class Dictionary:
                         break
                 if senses_out:
                     summary = " / ".join(senses_out)
-                    self._word_cache[query] = summary
+                    with self._lock:
+                        self._word_cache[query] = summary
                     return summary
 
-        self._word_cache[query] = ""
+        with self._lock:
+            self._word_cache[query] = ""
         return ""
+
+
+def format_kanji_breakdown(text: str, dictionary: Dictionary | None = None) -> str:
+    """한자 글자별 한국어 훈음(또는 음) + 음독 + 훈독 요약 문자열 생성 (영어 뜻 제외)."""
+    if not text:
+        return ""
+    items: list[dict] = []
+    if dictionary is not None:
+        items = list(dictionary.kanji_breakdown(text) or [])
+    else:
+        seen: set[str] = set()
+        for ch in text:
+            if _is_kanji(ch) and ch not in seen:
+                seen.add(ch)
+                huneum = lookup_kanji_kr(ch)
+                if huneum:
+                    items.append(
+                        {
+                            "literal": ch,
+                            "on": [],
+                            "kun": [],
+                            "korean": [],
+                            "kr_huneum": huneum,
+                        }
+                    )
+
+    lines: list[str] = []
+    for k in items:
+        huneum = (k.get("kr_huneum") or "").strip()
+        kor = "/".join(k.get("korean") or [])
+        kr_part = huneum if huneum else (f"음 {kor}" if kor else "")
+        on = "/".join((k.get("on") or [])[:2])
+        kun = "/".join((k.get("kun") or [])[:2])
+        parts = [
+            p
+            for p in (
+                kr_part,
+                f"音 {on}" if on else "",
+                f"訓 {kun}" if kun else "",
+            )
+            if p
+        ]
+        if parts:
+            lines.append(f"{k['literal']}   " + "  ·  ".join(parts))
+    return "\n".join(lines)
+
+
+def build_local_word_chips(
+    sentence: str,
+    dictionary: Dictionary | None = None,
+) -> list:
+    """로컬 형태소 분석(활용형 병합) + 한자 훈음/음독/훈독을 결합해 오버레이 칩용 리스트를 생성한다."""
+    from morph.tokenizer import has_kanji, tokenize
+
+    morphs = tokenize(sentence)
+    for m in morphs:
+        if getattr(m, "is_punct", False):
+            continue
+        lemma = (getattr(m, "lemma", "") or "").strip()
+        surface = (getattr(m, "surface", "") or "").strip()
+        target = lemma if (lemma and has_kanji(lemma)) else (surface if has_kanji(surface) else "")
+        if target and not getattr(m, "kanji", ""):
+            m.kanji = format_kanji_breakdown(target, dictionary)
+    return morphs

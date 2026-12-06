@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -39,7 +40,9 @@ from config import (
     FREE_KEY_COOLDOWN_SEC,
     GEMINI_TIMEOUT_MS,
     LLM_BACKEND,
+    VALID_VISION_MEDIA_RESOLUTIONS,
     VISION_MAX_DIM,
+    VISION_MEDIA_RESOLUTION,
     VISION_WEBP_QUALITY,
 )
 from morph.tokenizer import Morpheme, is_punct_token, to_hiragana
@@ -92,28 +95,35 @@ BATCH_EXPLAIN_PROMPT = (
     "단어 목록: {words}"
 )
 
+CACHE_SCHEMA_VERSION = "v2"
+
+ONE_SHOT_SCENE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "sentence": {"type": "string"},
+        "translation": {"type": "string"},
+    },
+    "required": ["sentence", "translation"],
+}
+
 ONE_SHOT_VISION_PROMPT = (
-    "이미지에 보이는 일본어 텍스트를 전사하고 한국어로 번역한 뒤, 핵심 단어를 추출해 JSON으로 답해줘.\n"
+    "이미지에 보이는 일본어 텍스트를 전사하고 한국어로 번역해 JSON으로 답해줘.\n"
     "규칙:\n"
-    "1. 언어 제한: 모든 번역과 단어 설명은 반드시 일본어·한국어만 사용하라. 영어 단어·영문 사전 뜻·괄호 영문 병기·로마자는 절대 출력하지 마라.\n"
-    "2. sentence: 이미지의 일본어 원문 그대로 전사 (한 문장이 여러 줄로 접혀 있으면 한 줄로 잇고, 서로 다른 대사·말풍선만 \\n 구분. 후리가나는 제외).\n"
-    "3. translation: 문맥에 맞는 자연스러운 한국어 번역 (영어 병기·강조 기호 없이).\n"
-    "4. words: 학습 가치가 있는 주요 어절/단어 배열.\n"
-    "   - 필수 제외: 1글자 단순 조사(の, が, は, を, に, で, と 등) 및 단순 구두점은 절대 포함하지 말 것.\n"
-    "   - 동사·형용사 활용형은 어미까지 한 덩어리로 묶음 (예: 食べちゃった -> s:'食べちゃった', l:'食べる', r:'たべる', p:'動詞').\n"
-    "   - s: 문장 내 표면형, l: 사전 기본형, r: 사전 기본형(l)의 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻(간결하게 1~3어절, 한자 훈음·영어·강조 기호 제외), j: JLPT 등급(N1~N5 또는 기타)\n"
-    "일본어 텍스트가 없으면 sentence, translation은 빈 문자열, words는 빈 배열로 반환.\n"
-    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"...","m":"...","j":"N3"}]}'
+    "1. 세로쓰기 일본어는 가장 오른쪽 열부터 왼쪽 열 순서로, 각 열은 위에서 아래로 전사하며 작은 후리가나(루비)는 본문 전사에서 제외한다.\n"
+    "2. 언어 제한: 모든 번역은 반드시 일본어·한국어만 사용하라. 영어 단어·영문 사전 뜻·괄호 영문 병기·로마자는 절대 출력하지 마라.\n"
+    "3. sentence: 이미지의 일본어 원문 그대로 전사 (한 문장이 여러 줄로 접혀 있으면 한 줄로 잇고, 서로 다른 대사·말풍선만 \\n 구분).\n"
+    "4. translation: 문맥에 맞는 자연스러운 한국어 번역 (영어 병기·강조 기호 없이).\n"
+    "일본어 텍스트가 없으면 sentence, translation 모두 빈 문자열로 반환.\n"
+    '출력 JSON 형식: {"sentence":"...","translation":"..."}'
 )
 
 ONE_SHOT_TEXT_PROMPT = (
-    "다음 일본어 문장을 자연스러운 한국어로 번역하고, 핵심 단어를 추출해 JSON으로 답해줘.\n"
+    "다음 일본어 문장을 자연스러운 한국어로 번역해 JSON으로 답해줘.\n"
     "규칙:\n"
-    "1. 언어 제한: 번역과 단어 설명은 반드시 일본어·한국어만 사용하고, 영어 단어·영문 사전 뜻·괄호 영문 병기·로마자는 절대 쓰지 마라.\n"
-    "2. translation: 문맥에 맞는 자연스러운 한국어 번역 (영어 병기·강조 기호 없이).\n"
-    "3. words: 학습 가치가 있는 주요 어절/단어 배열 (1글자 단순 조사 및 구두점 제외, 동사·형용사 활용형은 한 덩어리).\n"
-    "   - s: 표면형, l: 사전 기본형, r: 사전 기본형(l)의 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻(간결하게 1~3어절, 한자 훈음·영어·강조 기호 제외), j: JLPT 등급(N1~N5 또는 기타)\n"
-    '출력 JSON 형식: {{"sentence":"...","translation":"...","words":[{{"s":"...","l":"...","r":"...","p":"...","m":"...","j":"N3"}}]}}\n'
+    "1. 언어 제한: 번역은 반드시 일본어·한국어만 사용하고, 영어 단어·영문 사전 뜻·괄호 영문 병기·로마자는 절대 쓰지 마라.\n"
+    "2. sentence: 입력 일본어 문장 원문 그대로 유지.\n"
+    "3. translation: 문맥에 맞는 자연스러운 한국어 번역 (영어 병기·강조 기호 없이).\n"
+    '출력 JSON 형식: {{"sentence":"...","translation":"..."}}\n'
     "문장: {sentence}"
 )
 
@@ -131,6 +141,23 @@ VOCAB_REFINE_PROMPT = (
 )
 
 _EN_PAREN_RE = re.compile(r"\s*[(\（]([A-Za-z0-9\s,;:/'\"~!?.\-+=&]+)[)\）]")
+_CHAR_REPEAT_RE = re.compile(r"(.)\1{4,}", re.DOTALL)
+_PHRASE_REPEAT_RE = re.compile(
+    r"(.{2,80}?)(?:[ \t\r\n、。！？,.!?]*\1){3,}",
+    re.DOTALL,
+)
+
+
+def sanitize_repetition_loop(text: str) -> str:
+    """VLM 반복 루프(2자 이상 구절 4회 이상 또는 동일 문자 5회 이상 연속 반복)를 절단한다.
+
+    일본어 의성어·의태어(わくわく, どんどん, あああ 등 2~3회 정상 반복)는 유지한다.
+    """
+    if not text:
+        return ""
+    cleaned = _CHAR_REPEAT_RE.sub(r"\1\1\1", str(text))
+    cleaned = _PHRASE_REPEAT_RE.sub(r"\1", cleaned)
+    return cleaned
 
 
 def strip_english_glosses(text: str) -> str:
@@ -260,19 +287,18 @@ def encode_image_for_vision(
     max_dim: int = VISION_MAX_DIM,
     webp_quality: int = VISION_WEBP_QUALITY,
 ) -> tuple[bytes, str]:
-    """이미지를 비전 API 전송용으로 최적화(작은 캡처 샤프닝 + 긴 변 제한 + WebP 인코딩, 실패 시 PNG)."""
+    """이미지를 비전 API 전송용으로 최적화(2x 업스케일 없이 크롭 원본 유지 + 긴 변 제한 + WebP 인코딩)."""
     from PIL import Image as PILImage
-    from PIL import ImageFilter
+    from ocr.preprocess import prepare_ocr_image
 
     if isinstance(image, str):
         image = PILImage.open(image)
-    img = image.convert("RGB")
+    img = prepare_ocr_image(image, for_vlm=True)
     w, h = img.size
     if w <= 0 or h <= 0:
         return b"", "image/png"
-    # 작은 대사창/말풍선 캡처는 경미한 샤프닝과 고품질 WebP(Q92) 적용
+    # 작은 대사창/말풍선 캡처는 고품질 WebP(Q92) 적용 (VLM 경로에서는 2x 업스케일/필터 미적용)
     if max(w, h) < 400:
-        img = img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=90, threshold=2))
         webp_quality = max(webp_quality, 92)
     if max_dim > 0 and max(w, h) > max_dim:
         scale = max_dim / float(max(w, h))
@@ -315,29 +341,70 @@ def post_openai_chat(
     return (msg.get("content") or "").strip()
 
 
-def _extract_json_string_field(raw: str, field: str, allow_partial: bool = False) -> str:
+def _extract_json_string_field_with_state(
+    raw: str,
+    field: str,
+    allow_partial: bool = False,
+) -> tuple[str, bool]:
     pat = re.compile(rf'"{re.escape(field)}"\s*:\s*"((?:\\.|[^"\\])*)("?)', re.DOTALL)
     m = pat.search(raw)
     if not m:
-        return ""
-    val, closed = m.group(1), m.group(2)
+        return "", False
+    val, closed = m.group(1), bool(m.group(2))
     if not closed and not allow_partial:
-        return ""
+        return "", False
     if val.endswith("\\"):
         val = val[:-1]
     try:
-        return json.loads(f'"{val}"').replace("\\n", "\n").strip()
+        return json.loads(f'"{val}"').replace("\\n", "\n").strip(), closed
     except Exception:
-        return val.replace("\\n", "\n").strip()
+        return val.replace("\\n", "\n").strip(), closed
+
+
+def _extract_json_string_field(raw: str, field: str, allow_partial: bool = False) -> str:
+    val, _ = _extract_json_string_field_with_state(raw, field, allow_partial=allow_partial)
+    return val
+
+
+def extract_partial_scene_state(raw: str) -> tuple[str, str, bool]:
+    """스트리밍 중인 JSON에서 (sentence, translation, sentence_done)을 조기 추출."""
+    if not raw:
+        return "", "", False
+    raw_sent, sentence_done = _extract_json_string_field_with_state(
+        raw, "sentence", allow_partial=False
+    )
+    sentence = sanitize_repetition_loop(raw_sent) if sentence_done else ""
+    raw_trans, _ = _extract_json_string_field_with_state(
+        raw, "translation", allow_partial=True
+    )
+    translation = sanitize_repetition_loop(raw_trans) if raw_trans else ""
+    return sentence, translation, sentence_done
 
 
 def extract_partial_scene(raw: str) -> tuple[str, str]:
     """스트리밍 중인 미완성 JSON에서 원문(sentence)과 번역(translation)을 조기 추출."""
-    if not raw:
-        return "", ""
-    sentence = _extract_json_string_field(raw, "sentence", allow_partial=False)
-    translation = _extract_json_string_field(raw, "translation", allow_partial=True)
+    sentence, translation, _ = extract_partial_scene_state(raw)
     return sentence, translation
+
+
+def _emit_partial(on_partial, sent: str, trans: str, sent_done: bool) -> None:
+    if on_partial is None:
+        return
+    try:
+        sig = inspect.signature(on_partial)
+        params = list(sig.parameters.values())
+        accepts_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        pos_count = sum(
+            1
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        if accepts_varargs or pos_count >= 3:
+            on_partial(sent, trans, sent_done)
+            return
+    except (TypeError, ValueError):
+        pass
+    on_partial(sent, trans)
 
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -394,10 +461,12 @@ def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
 
     raw_sentence = str(data.get("sentence") or fallback_sentence or "").replace("\\n", "\n").strip()
     lines = [ln.strip() for ln in raw_sentence.splitlines() if ln.strip()]
-    sentence = "\n".join(lines)
-    translation = strip_english_glosses(
-        str(data.get("translation") or "").replace("\\n", "\n")
-    ).strip()
+    sentence = sanitize_repetition_loop("\n".join(lines))
+    translation = sanitize_repetition_loop(
+        strip_english_glosses(
+            str(data.get("translation") or "").replace("\\n", "\n")
+        ).strip()
+    )
 
     words_raw = data.get("words")
     morphs: list[Morpheme] = []
@@ -545,10 +614,12 @@ class Explainer(ABC):
 
 
 def _scene_to_json(scene: SceneAnalysis) -> str:
-    payload = {
+    payload: dict = {
         "sentence": scene.sentence,
         "translation": scene.translation,
-        "words": [
+    }
+    if scene.morphs:
+        payload["words"] = [
             {
                 "s": m.surface,
                 "l": m.lemma,
@@ -557,9 +628,8 @@ def _scene_to_json(scene: SceneAnalysis) -> str:
                 "m": getattr(m, "meaning", ""),
                 "j": getattr(m, "jlpt", ""),
             }
-            for m in (scene.morphs or [])
-        ],
-    }
+            for m in scene.morphs
+        ]
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -675,7 +745,8 @@ class _CachedTextExplainer(Explainer):
         self, image, bypass_cache: bool
     ) -> tuple[bytes, str, str, SceneAnalysis | None]:
         img_bytes, mime_type = encode_image_for_vision(image)
-        img_hash = hashlib.md5(img_bytes).hexdigest()
+        res_lvl = resolve_vision_media_resolution()
+        img_hash = f"{CACHE_SCHEMA_VERSION}:{res_lvl}:{hashlib.md5(img_bytes).hexdigest()}"
         if not bypass_cache:
             cached, _ = self._lookup_cached_scene(image, img_hash)
             if cached is not None:
@@ -761,8 +832,10 @@ class _CachedTextExplainer(Explainer):
         cached = self._get_cached_text(cache_key)
         if cached:
             return cached
-        res = strip_english_glosses(
-            self._call_text_llm(TRANSLATE_PROMPT.format(sentence=sentence), json_mode=False)
+        res = sanitize_repetition_loop(
+            strip_english_glosses(
+                self._call_text_llm(TRANSLATE_PROMPT.format(sentence=sentence), json_mode=False)
+            )
         )
         self._put_cached_text(cache_key, res)
         return res
@@ -831,16 +904,19 @@ class _CachedTextExplainer(Explainer):
                 raise
             return {}
 
+    def _call_one_shot_text_llm(self, prompt: str) -> str:
+        return self._call_text_llm(prompt, json_mode=True)
+
     def analyze_text(self, sentence: str, *, bypass_cache: bool = False) -> SceneAnalysis:
         sentence = (sentence or "").strip()
         if not sentence:
             return SceneAnalysis()
-        cache_key = f"scene:{sentence}"
+        cache_key = f"scene:{CACHE_SCHEMA_VERSION}:{sentence}"
         if not bypass_cache:
             cached = self._text_cache.get(cache_key)
             if isinstance(cached, SceneAnalysis):
                 return cached
-        raw = self._call_text_llm(ONE_SHOT_TEXT_PROMPT.format(sentence=sentence), json_mode=True)
+        raw = self._call_one_shot_text_llm(ONE_SHOT_TEXT_PROMPT.format(sentence=sentence))
         scene = parse_scene_json(raw, fallback_sentence=sentence)
         if bypass_cache:
             self._invalidate_detail_cache(scene)
@@ -866,6 +942,122 @@ class _CachedTextExplainer(Explainer):
                 if self._persistent_cache is not None:
                     self._persistent_cache.put_text(k1, m.meaning)
                     self._persistent_cache.put_text(k2, m.meaning)
+
+
+_MEDIA_RESOLUTION_ENUM_NAMES = {
+    "low": "MEDIA_RESOLUTION_LOW",
+    "medium": "MEDIA_RESOLUTION_MEDIUM",
+    "high": "MEDIA_RESOLUTION_HIGH",
+}
+
+
+def resolve_vision_media_resolution(resolution: str | None = None) -> str:
+    raw = (
+        resolution
+        if resolution is not None
+        else os.environ.get("VISION_MEDIA_RESOLUTION", VISION_MEDIA_RESOLUTION)
+    )
+    val = str(raw or "").strip().lower()
+    if val in VALID_VISION_MEDIA_RESOLUTIONS:
+        return val
+    return VISION_MEDIA_RESOLUTION if VISION_MEDIA_RESOLUTION in VALID_VISION_MEDIA_RESOLUTIONS else "medium"
+
+
+def _resolve_sdk_media_resolution(types_mod, resolution: str):
+    enum_name = _MEDIA_RESOLUTION_ENUM_NAMES[resolution]
+    part_res_cls = getattr(types_mod, "PartMediaResolution", None)
+    if part_res_cls is not None:
+        level_enum = getattr(types_mod, "PartMediaResolutionLevel", None)
+        level_val = getattr(level_enum, enum_name, enum_name) if level_enum is not None else enum_name
+        try:
+            return part_res_cls(level=level_val)
+        except Exception:
+            pass
+    media_res_enum = getattr(types_mod, "MediaResolution", None)
+    if media_res_enum is not None and hasattr(media_res_enum, enum_name):
+        return getattr(media_res_enum, enum_name)
+    return enum_name
+
+
+def build_gemini_image_part(
+    types_mod,
+    img_bytes: bytes,
+    mime_type: str,
+    resolution: str | None = None,
+):
+    """Gemini 비전 이미지 파트 생성 + media_resolution 적용 (테스트 스텁 하위 호환)."""
+    res_key = resolve_vision_media_resolution(resolution)
+    res_obj = _resolve_sdk_media_resolution(types_mod, res_key)
+
+    from_bytes = types_mod.Part.from_bytes
+    supports_media_res = False
+    try:
+        sig = inspect.signature(from_bytes)
+        supports_media_res = (
+            "media_resolution" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
+    except (TypeError, ValueError):
+        supports_media_res = True
+
+    if supports_media_res:
+        try:
+            return from_bytes(data=img_bytes, mime_type=mime_type, media_resolution=res_obj)
+        except TypeError:
+            pass
+
+    blob_cls = getattr(types_mod, "Blob", None)
+    if blob_cls is not None and callable(getattr(types_mod, "Part", None)):
+        try:
+            part_sig = inspect.signature(types_mod.Part)
+            if "inline_data" in part_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in part_sig.parameters.values()
+            ):
+                return types_mod.Part(
+                    inline_data=blob_cls(data=img_bytes, mime_type=mime_type),
+                    media_resolution=res_obj,
+                )
+        except Exception:
+            pass
+
+    return from_bytes(data=img_bytes, mime_type=mime_type)
+
+
+def build_gemini_config(
+    types_mod,
+    target_model: str,
+    *,
+    system_instruction: str | None = SYSTEM_INSTRUCTION,
+    json_mode: bool = False,
+    response_json_schema: dict | None = None,
+):
+    """Gemini 3.5+ 규격 GenerateContentConfig 생성 (폐기 파라미터 미포함)."""
+    model_l = str(target_model or "").strip().lower()
+    thinking_level = "low" if model_l.startswith("gemini-4") else "minimal"
+
+    thinking_cls = getattr(types_mod, "ThinkingConfig", None)
+    thinking_cfg = (
+        thinking_cls(thinking_level=thinking_level)
+        if thinking_cls is not None
+        else {"thinking_level": thinking_level}
+    )
+
+    kwargs: dict = {"thinking_config": thinking_cfg}
+    if system_instruction is not None:
+        kwargs["system_instruction"] = system_instruction
+    if json_mode:
+        kwargs["response_mime_type"] = "application/json"
+        if response_json_schema is not None:
+            kwargs["response_json_schema"] = response_json_schema
+
+    try:
+        return types_mod.GenerateContentConfig(**kwargs)
+    except TypeError:
+        if "response_json_schema" in kwargs:
+            schema = kwargs.pop("response_json_schema")
+            kwargs["response_schema"] = schema
+            return types_mod.GenerateContentConfig(**kwargs)
+        raise
 
 
 class GeminiExplainer(_CachedTextExplainer):
@@ -904,19 +1096,32 @@ class GeminiExplainer(_CachedTextExplainer):
     def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str:
         return self._gen(prompt, json_mode=json_mode)
 
+    def _call_one_shot_text_llm(self, prompt: str) -> str:
+        if "_call_text_llm" in self.__dict__:
+            return self._call_text_llm(prompt, json_mode=True)
+        return self._gen(prompt, json_mode=True, response_json_schema=ONE_SHOT_SCENE_SCHEMA)
+
     def _call_refine_llm(self, prompt: str, json_mode: bool = True) -> str:
         return self._gen(prompt, model=self._refine_model, json_mode=json_mode)
 
-    def _gen(self, contents, model: str | None = None, json_mode: bool = False) -> str:
+    def _gen(
+        self,
+        contents,
+        model: str | None = None,
+        json_mode: bool = False,
+        response_json_schema: dict | None = None,
+    ) -> str:
         from google.genai import types
 
         target_model = model or self._model
         if json_mode:
             try:
-                cfg = types.GenerateContentConfig(
-                    response_mime_type="application/json",
+                cfg = build_gemini_config(
+                    types,
+                    target_model,
                     system_instruction=SYSTEM_INSTRUCTION,
-                    temperature=0.2,
+                    json_mode=True,
+                    response_json_schema=response_json_schema,
                 )
                 r = self._client.models.generate_content(
                     model=target_model, contents=contents, config=cfg
@@ -925,9 +1130,11 @@ class GeminiExplainer(_CachedTextExplainer):
             except Exception as e:
                 if _is_quota_error(e) or _is_auth_error(e):
                     raise
-        cfg = types.GenerateContentConfig(
+        cfg = build_gemini_config(
+            types,
+            target_model,
             system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.2,
+            json_mode=False,
         )
         r = self._client.models.generate_content(
             model=target_model, contents=contents, config=cfg
@@ -941,8 +1148,13 @@ class GeminiExplainer(_CachedTextExplainer):
         if cached is not None:
             return cached
 
-        part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
-        raw = self._gen([part, ONE_SHOT_VISION_PROMPT], model=self._vision_model, json_mode=True)
+        part = build_gemini_image_part(types, img_bytes, mime_type)
+        raw = self._gen(
+            [ONE_SHOT_VISION_PROMPT, part],
+            model=self._vision_model,
+            json_mode=True,
+            response_json_schema=ONE_SHOT_SCENE_SCHEMA,
+        )
         return self._finalize_vision_scene(img_hash, parse_scene_json(raw), bypass_cache)
 
     def analyze_image_stream(
@@ -959,18 +1171,20 @@ class GeminiExplainer(_CachedTextExplainer):
         if "_gen" in self.__dict__ or not callable(stream_fn):
             return self.analyze_image(image, bypass_cache=bypass_cache)
 
-        part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
-        cfg = types.GenerateContentConfig(
-            response_mime_type="application/json",
+        part = build_gemini_image_part(types, img_bytes, mime_type)
+        cfg = build_gemini_config(
+            types,
+            self._vision_model,
             system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.2,
+            json_mode=True,
+            response_json_schema=ONE_SHOT_SCENE_SCHEMA,
         )
         chunks: list[str] = []
-        last_sent, last_trans = "", ""
+        last_sent, last_trans, last_done = "", "", False
         try:
             for chunk in stream_fn(
                 model=self._vision_model,
-                contents=[part, ONE_SHOT_VISION_PROMPT],
+                contents=[ONE_SHOT_VISION_PROMPT, part],
                 config=cfg,
             ):
                 txt = getattr(chunk, "text", None) or ""
@@ -978,11 +1192,13 @@ class GeminiExplainer(_CachedTextExplainer):
                     continue
                 chunks.append(txt)
                 if on_partial is not None:
-                    sent, trans = extract_partial_scene("".join(chunks))
+                    sent, trans, sent_done = extract_partial_scene_state("".join(chunks))
                     trans = strip_english_glosses(trans) if trans else ""
-                    if (sent or trans) and (sent != last_sent or trans != last_trans):
-                        last_sent, last_trans = sent, trans
-                        on_partial(sent, trans)
+                    if (sent or trans or sent_done) and (
+                        (sent, trans, sent_done) != (last_sent, last_trans, last_done)
+                    ):
+                        last_sent, last_trans, last_done = sent, trans, sent_done
+                        _emit_partial(on_partial, sent, trans, sent_done)
         except Exception as e:
             if _is_quota_error(e) or _is_auth_error(e):
                 raise
@@ -1116,7 +1332,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             "User-Agent": "screen-translater/2.0",
         }
         chunks: list[str] = []
-        last_sent, last_trans = "", ""
+        last_sent, last_trans, last_done = "", "", False
         try:
             req = urllib.request.Request(
                 url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
@@ -1136,11 +1352,13 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                         delta = ""
                     if delta:
                         chunks.append(delta)
-                        sent, trans = extract_partial_scene("".join(chunks))
+                        sent, trans, sent_done = extract_partial_scene_state("".join(chunks))
                         trans = strip_english_glosses(trans) if trans else ""
-                        if (sent or trans) and (sent != last_sent or trans != last_trans):
-                            last_sent, last_trans = sent, trans
-                            on_partial(sent, trans)
+                        if (sent or trans or sent_done) and (
+                            (sent, trans, sent_done) != (last_sent, last_trans, last_done)
+                        ):
+                            last_sent, last_trans, last_done = sent, trans, sent_done
+                            _emit_partial(on_partial, sent, trans, sent_done)
         except Exception as e:
             if _is_quota_error(e) or _is_auth_error(e):
                 raise
