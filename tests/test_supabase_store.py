@@ -1088,6 +1088,139 @@ class TestSupabaseMergeAndApply(unittest.TestCase):
         self.assertEqual(merged["jlpt"], "N5")
         self.assertEqual(merged["meta_updated_at"], t2)
 
+    def test_merge_meta_updated_at_none_loses_to_explicit_meta_timestamp(self) -> None:
+        from review.store import merge_word_rows
+
+        t2 = "2026-12-20T09:00:02.000Z"
+        t3 = "2026-12-20T09:00:03.000Z"
+
+        local_no_meta_ts = {
+            "lemma": "飲む",
+            "surface": "飲む",
+            "reading": "stale_reading",
+            "pos": "動詞",
+            "gloss": "old gloss",
+            "explanation": "비구조화 옛 설명",
+            "context": "L1",
+            "seen_count": 2,
+            "first_seen": "2026-12-20T10:00:00",
+            "last_seen": "2026-12-20T12:00:00",
+            "starred": 0,
+            "srs_due": None,
+            "srs_interval": 0,
+            "srs_ease": 2.5,
+            "srs_reps": 0,
+            "srs_lapses": 0,
+            "jlpt": "N5",
+            "manual_edited": 0,
+            "updated_at": t3,
+            "srs_updated_at": None,
+            "starred_updated_at": None,
+            "meta_updated_at": None,
+            "deleted_at": None,
+            "reset_at": None,
+        }
+        remote_with_meta_ts = dict(
+            local_no_meta_ts,
+            reading="のむ",
+            gloss="drink",
+            explanation="새 설명",
+            jlpt="N4",
+            updated_at=t2,
+            meta_updated_at=t2,
+        )
+
+        merged = merge_word_rows(local_no_meta_ts, remote_with_meta_ts)
+        self.assertEqual(merged["reading"], "のむ")
+        self.assertEqual(merged["gloss"], "drink")
+        self.assertEqual(merged["jlpt"], "N4")
+        self.assertEqual(merged["explanation"], "새 설명")
+        self.assertEqual(merged["meta_updated_at"], t2)
+        self.assertEqual(merged["updated_at"], t3)
+
+        # 양쪽 모두 meta_updated_at=None이면 updated_at 비교로 폴백하고 meta_updated_at=None 유지
+        remote_also_none = dict(
+            remote_with_meta_ts,
+            meta_updated_at=None,
+            updated_at=t2,
+        )
+        merged_both_none = merge_word_rows(local_no_meta_ts, remote_also_none)
+        self.assertEqual(merged_both_none["reading"], "stale_reading")
+        self.assertIsNone(merged_both_none["meta_updated_at"])
+
+    def test_merge_reset_at_strictly_newer_generation_dominates_even_when_other_updated_at_newer(
+        self,
+    ) -> None:
+        from review.store import merge_word_rows
+
+        t3 = "2026-12-20T09:00:03.000Z"
+        t4 = "2026-12-20T09:00:04.000Z"
+
+        local_resurrected = {
+            "lemma": "約束",
+            "surface": "約束",
+            "reading": "やくそく",
+            "pos": "名詞",
+            "gloss": "new promise",
+            "explanation": "새 뜻",
+            "context": "fresh",
+            "seen_count": 1,
+            "first_seen": "2026-12-20T12:00:00",
+            "last_seen": "2026-12-20T12:00:00",
+            "starred": 0,
+            "srs_due": None,
+            "srs_interval": 0,
+            "srs_ease": 2.5,
+            "srs_reps": 0,
+            "srs_lapses": 0,
+            "jlpt": "",
+            "manual_edited": 0,
+            "updated_at": t3,
+            "srs_updated_at": None,
+            "starred_updated_at": None,
+            "meta_updated_at": t3,
+            "deleted_at": None,
+            "reset_at": t3,
+        }
+        remote_older_gen_newer_upd = {
+            "lemma": "約束",
+            "surface": "約束",
+            "reading": "やくそく",
+            "pos": "名詞",
+            "gloss": "old promise",
+            "explanation": "옛 설명",
+            "context": "stale",
+            "seen_count": 7,
+            "first_seen": "2026-12-01T00:00:00+00:00",
+            "last_seen": "2026-12-19T00:00:00+00:00",
+            "starred": 1,
+            "srs_due": "2027-01-20",
+            "srs_interval": 20,
+            "srs_ease": 2.8,
+            "srs_reps": 5,
+            "srs_lapses": 1,
+            "jlpt": "N3",
+            "manual_edited": 1,
+            "updated_at": t4,
+            "srs_updated_at": t4,
+            "starred_updated_at": t4,
+            "meta_updated_at": t4,
+            "deleted_at": None,
+            "reset_at": None,
+        }
+
+        merged = merge_word_rows(local_resurrected, remote_older_gen_newer_upd)
+        self.assertEqual(merged["reset_at"], t3)
+        self.assertEqual(merged["updated_at"], t3)
+        self.assertEqual(merged["context"], "fresh")
+        self.assertEqual(merged["srs_reps"], 0)
+        self.assertIsNone(merged["srs_due"])
+        self.assertEqual(merged["starred"], 0)
+        self.assertEqual(merged["manual_edited"], 0)
+        self.assertEqual(merged["seen_count"], 1)
+        self.assertEqual(merged["explanation"], "새 뜻")
+        self.assertEqual(merged["jlpt"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

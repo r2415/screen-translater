@@ -406,9 +406,9 @@ def merge_word_rows(
     r_reset = _parse_utc_ts(rem["reset_at"])
 
     # 규칙 0: 세대 초기화(reset_at) 우선 비교
-    if l_reset is not None and _ts_gt(l_reset, r_reset) and (r_upd is None or l_reset >= r_upd):
+    if l_reset is not None and _ts_gt(l_reset, r_reset):
         return dict(loc)
-    if r_reset is not None and _ts_gt(r_reset, l_reset) and (l_upd is None or r_reset >= l_upd):
+    if r_reset is not None and _ts_gt(r_reset, l_reset):
         return dict(rem)
 
     # 규칙 1: 삭제 vs 활성 상태 (updated_at 최신 우선, 동률이면 원격 우선)
@@ -460,14 +460,19 @@ def merge_word_rows(
         else:
             star_winner = newer
 
-    l_meta_dt = _parse_utc_ts(loc["meta_updated_at"]) or l_upd
-    r_meta_dt = _parse_utc_ts(rem["meta_updated_at"]) or r_upd
-    if _ts_gt(l_meta_dt, r_meta_dt):
-        meta_newer, meta_older = loc, rem
-    elif _ts_gt(r_meta_dt, l_meta_dt):
-        meta_newer, meta_older = rem, loc
+    l_meta_dt = _parse_utc_ts(loc["meta_updated_at"])
+    r_meta_dt = _parse_utc_ts(rem["meta_updated_at"])
+    if l_meta_dt is not None or r_meta_dt is not None:
+        if _ts_gt(l_meta_dt, r_meta_dt):
+            meta_newer, meta_older = loc, rem
+        elif _ts_gt(r_meta_dt, l_meta_dt):
+            meta_newer, meta_older = rem, loc
+        else:
+            meta_newer, meta_older = newer, older
+        merged_meta_ts = _max_ts_str(loc["meta_updated_at"], rem["meta_updated_at"])
     else:
         meta_newer, meta_older = newer, older
+        merged_meta_ts = None
 
     l_manual = bool(loc["manual_edited"])
     r_manual = bool(rem["manual_edited"])
@@ -490,14 +495,6 @@ def merge_word_rows(
         else:
             exp_winner = meta_newer
         merged_manual = 0
-
-    if loc["meta_updated_at"] is None and rem["meta_updated_at"] is None:
-        merged_meta_ts = None
-    else:
-        merged_meta_ts = _max_ts_str(
-            meta_newer["meta_updated_at"] or meta_newer["updated_at"],
-            meta_older["meta_updated_at"] or meta_older["updated_at"],
-        )
 
     merged: dict[str, Any] = {
         "lemma": loc["lemma"] or rem["lemma"],
