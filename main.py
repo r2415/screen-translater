@@ -166,7 +166,7 @@ def _selftest() -> int:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     QApplication([])
     import manga_ocr  # noqa: F401  (폴백 OCR 번들 검증)
-    import torch  # noqa: F401  (DLL 번들 검증)
+    import torch
 
     from ocr.vision import build_vision_ocr  # 비전 OCR 번들 검증
 
@@ -239,6 +239,7 @@ class CaptureCoordinator:
         self._watch_request_id: int | None = None
         self._watch_retry_at: float | None = None
         self._watch_retried = False
+        self._watch_capture_hidden = False
 
         self.bridge.partial_result.connect(self.on_partial_result)
         self.bridge.result.connect(self.on_result)
@@ -286,7 +287,7 @@ class CaptureCoordinator:
         """전역 ESC 폴백: 게임 창에 포커스가 묶여 있어도 선택기/오버레이를 즉시 닫는다."""
         if self._cancel_selection_fn():
             return
-        if self.overlay.isVisible():
+        if self.overlay.isVisible() or self._watch_capture_hidden:
             if hasattr(self.overlay, "_on_close_clicked"):
                 self.overlay._on_close_clicked()
             else:
@@ -346,13 +347,25 @@ class CaptureCoordinator:
         target = getattr(self.overlay, "_last_anchor_rect", None)
         if target is None:
             return False
-        # 오버레이가 감시 영역을 덮고 있으면 자기 자신을 캡처하는 무한 API 루프를 방지
-        if self._overlay_intersects_rect(target):
-            return False
+        overlapped = self._overlay_intersects_rect(target)
+        generation = self.req_id
         try:
+            if overlapped:
+                self.busy = True
+                self._watch_capture_hidden = True
+                self._hide_overlay_for_capture()
+                if self.req_id != generation or not self.auto_watch_enabled:
+                    return False
             res = self._capture_rect_fn(target)
         except Exception:  # noqa: BLE001
             return False
+        finally:
+            if overlapped:
+                self._watch_capture_hidden = False
+            if overlapped and self.req_id == generation:
+                self.busy = False
+                if self.auto_watch_enabled:
+                    self.overlay.show()
         if res is None:
             return False
         image, rect = res
@@ -598,26 +611,32 @@ def _build_safe_hotkeys(
     """잘못된 .env 핫키 표기나 빈 값으로 앱이 크래시하지 않도록 검증 후 기본값으로 폴백."""
     parse_fn = parser if parser is not None else keyboard.HotKey.parse
     hotkeys: dict[str, object] = {}
-    for label, configured, default_key, callback in entries:
-        key = (configured or "").strip() or default_key
-        try:
-            parse_fn(key)
-        except Exception as e:  # noqa: BLE001
-            print(
-                f"잘못된 핫키 설정({label}={configured!r}: {e}) → 기본값 {default_key!r} 사용",
-                file=sys.stderr,
-            )
-            key = default_key
-        if key in hotkeys:
-            print(
-                f"중복 핫키 감지({label}={key!r}) → 기본값 {default_key!r} 시도",
-                file=sys.stderr,
-            )
-            if default_key not in hotkeys:
-                key = default_key
+    used = set()
+    fallbacks = []
+
+    def bind(key, callback):
+        keys = frozenset(parse_fn(key) or (key,))
+        if keys in used:
+            return False
+        used.add(keys)
         hotkeys[key] = callback
+        return True
+
     if escape_cb is not None:
-        hotkeys.setdefault("<esc>", escape_cb)
+        bind("<esc>", escape_cb)
+    for label, configured, default_key, callback in entries:
+        key = (configured or "").strip()
+        if key:
+            try:
+                if bind(key, callback):
+                    continue
+                print(f"중복 핫키 설정({label}={key!r})", file=sys.stderr)
+            except ValueError:
+                print(f"잘못된 핫키 설정({label}={key!r})", file=sys.stderr)
+        fallbacks.append((label, default_key, callback))
+    for label, key, callback in fallbacks:
+        if not bind(key, callback):
+            print(f"기본 핫키 {key!r}가 이미 사용 중입니다. {label}에 다른 키를 지정하세요.", file=sys.stderr)
     return hotkeys
 
 
@@ -780,7 +799,10 @@ def main() -> int:
                 review_window["w"] = ReviewWindow(vocab, explainer=explainer, sync_manager=sync_manager)
             w = review_window["w"]
             w.reload()
-            w.show()
+            if w.isMinimized():
+                w.showNormal()
+            else:
+                w.show()
             w.raise_()
             w.activateWindow()
 

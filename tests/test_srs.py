@@ -1,6 +1,6 @@
 import unittest
 from datetime import date
-from review import srs
+
 from review.srs import CardState, due_iso, is_due, parse_date, schedule
 
 

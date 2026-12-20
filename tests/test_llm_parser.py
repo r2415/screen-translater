@@ -1,5 +1,6 @@
 import unittest
-from llm.backend import parse_scene_json, _extract_json_dict
+
+from llm.backend import parse_scene_json
 
 
 class TestSceneJsonParser(unittest.TestCase):

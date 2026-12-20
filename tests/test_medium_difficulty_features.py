@@ -5,6 +5,7 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -14,7 +15,7 @@ from tests.test_ui_fixes import _install_qt_stubs_if_needed
 
 _install_qt_stubs_if_needed()
 
-from llm.backend import (  # noqa: E402
+from llm.backend import (
     SHARED_GEMINI_KEY_STATE,
     Explainer,
     GeminiExplainer,
@@ -26,17 +27,17 @@ from llm.backend import (  # noqa: E402
     encode_image_for_vision,
     extract_partial_scene,
 )
-from morph.tokenizer import (  # noqa: E402
+from morph.tokenizer import (
     Morpheme,
     format_inline_furigana,
     merge_morphemes,
 )
-from ocr.segment import segment_lines  # noqa: E402
-from ocr.vision import GeminiVisionFallbackOcr, build_vision_ocr  # noqa: E402
-from review.store import Saved, VocabStore  # noqa: E402
-from review.study import ReviewSession, mask_cloze_context, speak_japanese  # noqa: E402
-from review.view import ReviewWindow  # noqa: E402
-from ui.overlay import Overlay  # noqa: E402
+from ocr.segment import segment_lines
+from ocr.vision import GeminiVisionFallbackOcr, build_vision_ocr
+from review.store import Saved, VocabStore
+from review.study import ReviewSession, mask_cloze_context, speak_japanese
+from review.view import ReviewWindow
+from ui.overlay import Overlay
 
 
 class _KeyEvent:
@@ -122,22 +123,24 @@ class StudyModeAndTtsTests(unittest.TestCase):
         with (
             patch("review.study.sys.platform", "win32"),
             patch("review.study.threading.Thread") as thread,
-            patch("review.study.subprocess.run") as run,
+            patch("review.study.subprocess.Popen") as popen,
         ):
             self.assertTrue(speak_japanese(spoken))
             thread.call_args.kwargs["target"]()
 
-        run.assert_called_once()
-        command = run.call_args.args[0]
+        popen.assert_called_once()
+        command = popen.call_args.args[0]
         self.assertNotIn("こんにちは", command[-1])
         self.assertNotIn("またね", command[-1])
-        self.assertEqual(run.call_args.kwargs.get("input"), spoken.encode("utf-8"))
+        popen.return_value.communicate.assert_called_once_with(spoken.encode("utf-8"), timeout=10)
 
     def test_review_session_modes_and_tts_shortcuts(self) -> None:
         from PySide6.QtCore import Qt
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = VocabStore(Path(tmpdir) / "vocab.json")
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            closing(VocabStore(Path(tmpdir) / "vocab.json")) as store,
+        ):
             store.save(
                 Saved(
                     surface="食べた",
@@ -171,8 +174,10 @@ class StudyModeAndTtsTests(unittest.TestCase):
 
 class ContextAccumulationAndAnkiExportTests(unittest.TestCase):
     def test_save_accumulates_up_to_three_unique_contexts(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = VocabStore(Path(tmpdir) / "vocab.json")
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            closing(VocabStore(Path(tmpdir) / "vocab.json")) as store,
+        ):
             for ctx in ["文1", "文2", "文2", "文3", "文4"]:
                 store.save(
                     Saved(
@@ -189,8 +194,10 @@ class ContextAccumulationAndAnkiExportTests(unittest.TestCase):
             self.assertEqual(rows[0]["context"].splitlines(), ["文1", "文2", "文3"])
 
     def test_export_anki_tsv_writes_tab_separated_cards(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = VocabStore(Path(tmpdir) / "vocab.json")
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            closing(VocabStore(Path(tmpdir) / "vocab.json")) as store,
+        ):
             store.save(
                 Saved(
                     surface="猫",
@@ -407,8 +414,10 @@ class SharedStateAndConsolidationTests(unittest.TestCase):
 
 class InPlaceVocabViewTests(unittest.TestCase):
     def test_toggle_star_and_delete_update_without_recreating_sibling_cards(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = VocabStore(Path(tmpdir) / "vocab.json")
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            closing(VocabStore(Path(tmpdir) / "vocab.json")) as store,
+        ):
             store.save(Saved(surface="猫", lemma="猫", reading="ねこ", pos="名詞", gloss="고양이"))
             store.save(Saved(surface="犬", lemma="犬", reading="いぬ", pos="名詞", gloss="개"))
 

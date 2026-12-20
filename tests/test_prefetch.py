@@ -1,6 +1,6 @@
-import sys
 import unittest
 from unittest.mock import MagicMock, patch
+
 from morph.tokenizer import Morpheme
 
 mock_google = MagicMock()
@@ -47,7 +47,7 @@ class TestBatchPrefetch(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertIn("本", results)
         prompt_called = explainer._gen.call_args[0][0]
-        words_line = [line for line in prompt_called.splitlines() if line.startswith("단어 목록:")][0]
+        words_line = next(line for line in prompt_called.splitlines() if line.startswith("단어 목록:"))
         self.assertEqual(words_line, "단어 목록: 本")
 
 if __name__ == "__main__":

@@ -50,14 +50,27 @@ def mask_cloze_context(context: str, surface: str, lemma: str = "") -> str:
     return f"{first_line}\n( [ ___ ] )"
 
 
+_tts_lock = threading.Lock()
+_tts_generation = 0
+_tts_process = None
+
+
 def speak_japanese(text: str) -> bool:
     """OS 내장 음성 합성(Windows SAPI / macOS say / Linux espeak)으로 일본어 발음 비동기 재생."""
     clean = (text or "").strip()
     if not clean:
         return False
+    global _tts_generation
+    with _tts_lock:
+        _tts_generation += 1
+        generation = _tts_generation
 
     def _run():
+        global _tts_process
+        process = None
         try:
+            payload = None
+            options = {}
             if sys.platform == "win32":
                 ps_cmd = (
                     "Add-Type -AssemblyName System.Speech; "
@@ -68,18 +81,30 @@ def speak_japanese(text: str) -> bool:
                     "[Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8); "
                     "$s.Speak($reader.ReadToEnd())"
                 )
-                subprocess.run(
-                    ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
-                    input=clean.encode("utf-8"),
-                    check=False,
-                    timeout=10,
-                )
+                command = ["powershell", "-NoProfile", "-Command", ps_cmd]
+                options = {"stdin": subprocess.PIPE, "creationflags": subprocess.CREATE_NO_WINDOW}
+                payload = clean.encode("utf-8")
             elif sys.platform == "darwin":
-                subprocess.run(["say", "-v", "Kyoko", clean], check=False, timeout=10)
+                command = ["say", "-v", "Kyoko", clean]
             else:
-                subprocess.run(["espeak-ng", "-v", "ja", clean], check=False, timeout=10)
-        except Exception:  # noqa: BLE001
+                command = ["espeak-ng", "-v", "ja", clean]
+            with _tts_lock:
+                if generation != _tts_generation:
+                    return
+                if _tts_process is not None and _tts_process.poll() is None:
+                    _tts_process.terminate()
+                process = _tts_process = subprocess.Popen(command, **options)
+            try:
+                process.communicate(payload, timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+        except OSError:
             pass
+        finally:
+            with _tts_lock:
+                if _tts_process is process:
+                    _tts_process = None
 
     threading.Thread(target=_run, daemon=True).start()
     return True

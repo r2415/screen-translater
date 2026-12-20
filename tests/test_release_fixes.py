@@ -69,6 +69,7 @@ class P0ReleaseFixesTests(unittest.TestCase):
 
         def _fake_capture(target):
             nonlocal capture_calls
+            self.assertFalse(ov.isVisible() and ov.geometry().intersects(target))
             capture_calls += 1
             return img, target
 
@@ -84,12 +85,13 @@ class P0ReleaseFixesTests(unittest.TestCase):
             self.assertTrue(coord.auto_watch_enabled)
             self.assertFalse(coord.poll_watch_region())
 
-        # 2) 오버레이가 감시 영역과 겹치면 자기 자신 캡처 스킵
+        # 2) 오버레이가 감시 영역과 겹쳐도 잠시 숨겨 자기 자신을 캡처하지 않음
         ov.setGeometry(QRect(90, 90, 300, 120))
         coord._last_watch_dhash = None
         before = capture_calls
-        self.assertFalse(coord.poll_watch_region())
-        self.assertEqual(capture_calls, before)
+        with patch("main.threading.Thread"):
+            self.assertTrue(coord.poll_watch_region())
+        self.assertEqual(capture_calls, before + 1)
 
         # 3) 오버레이 닫기 시 자동 감시 자동 해제
         ov._on_close_clicked()
@@ -391,7 +393,7 @@ class P1ReleaseFixesTests(unittest.TestCase):
 
                 # 이후 show() 재진입 시 이미 실패한 항목만 있으면 자동 재시도하지 않음
                 explainer.refine_words_batch.reset_mock()
-                win._failed_refine_ids = {r["id"] for r in store.all()}
+                win._failed_refine_words = {win._refine_identity(r) for r in store.all()}
                 win.show()
                 self._app.processEvents()
                 self.assertEqual(explainer.refine_words_batch.call_count, 0)
@@ -647,6 +649,11 @@ class P1ReleaseFixesTests(unittest.TestCase):
             conn = sqlite3.connect(str(src_db))
             conn.execute("CREATE TABLE character (literal TEXT)")
             conn.execute("INSERT INTO character VALUES ('裏')")
+            conn.executescript("""
+                CREATE TABLE Entry (id INTEGER); INSERT INTO Entry VALUES (1);
+                CREATE TABLE Kana (reading TEXT); INSERT INTO Kana VALUES ('うら');
+                CREATE TABLE SenseGloss (gloss TEXT); INSERT INTO SenseGloss VALUES ('reverse');
+            """)
             conn.commit()
             conn.close()
 

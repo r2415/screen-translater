@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from llm.backend import _is_auth_error
 from review.card import WordCardWidget
 from review.study import ReviewSession
 from review.supabase_sync import SupabaseSyncManager, SyncResult
@@ -140,6 +141,11 @@ class WordEditDialog(QDialog):
 
         # 버튼 (취소, 저장)
         btn_layout = QHBoxLayout()
+        if _get_row_val(row, "manual_edited") == "1" and hasattr(vocab, "allow_automatic_refine"):
+            self._btn_allow_refine = QPushButton("AI 정제 허용")
+            self._btn_allow_refine.setToolTip("이 단어의 설명을 AI 일괄 정제 대상으로 전환합니다.")
+            self._btn_allow_refine.clicked.connect(self._allow_refine)
+            btn_layout.addWidget(self._btn_allow_refine)
         btn_layout.addStretch(1)
 
         self._btn_cancel = QPushButton("취소")
@@ -154,6 +160,10 @@ class WordEditDialog(QDialog):
         btn_layout.addWidget(self._btn_save)
 
         root.addLayout(btn_layout)
+
+    def _allow_refine(self) -> None:
+        self._vocab.allow_automatic_refine(self.row_id)
+        self.accept()
 
     def _on_save(self) -> None:
         reading = self._reading_edit.text().strip()
@@ -192,7 +202,8 @@ class ReviewWindow(QWidget):
         self._is_refining = False
         self._cancel_refine = False
         self._refine_thread: threading.Thread | None = None
-        self._failed_refine_ids: set[int] = set()
+        self._failed_refine_words: set[tuple[str, str]] = set()
+        self._refine_auth_failed = False
         self._last_refine_error: str = ""
         self._refine_signals = _RefineSignal()
         self._refine_signals.progress.connect(self._on_refine_progress)
@@ -573,9 +584,8 @@ class ReviewWindow(QWidget):
         accepted = getattr(
             getattr(QDialog, "DialogCode", None), "Accepted", getattr(QDialog, "Accepted", 1)
         )
-        if res == accepted or res == 1:
-            if not self._update_card_widget_in_place(row_id):
-                self.reload()
+        if (res == accepted or res == 1) and not self._update_card_widget_in_place(row_id):
+            self.reload()
 
     def _on_study_closed(self) -> None:
         self._session = None
@@ -695,7 +705,7 @@ class ReviewWindow(QWidget):
             status = f"Supabase 받기 {result.pulled} / 보내기 {result.pushed}"
         else:
             status = f"Supabase 동기화 실패: {result.error}"
-        self._supabase_sync_finished.emit(status, result.pulled > 0)
+        self._supabase_sync_finished.emit(status, result.ok or result.pulled > 0)
 
     def _on_supabase_sync_finished(self, status: str, should_reload: bool) -> None:
         if should_reload:
@@ -708,21 +718,17 @@ class ReviewWindow(QWidget):
             self.hide()
 
     # ---------- 비동기 AI 정제 파이프라인 ----------
+    @staticmethod
+    def _refine_identity(row) -> tuple[str, str]:
+        return _get_row_val(row, "lemma"), _get_row_val(row, "reset_at")
+
     def _pending_unrefined_words(self, *, include_failed: bool = True) -> list:
         if not hasattr(self._vocab, "get_unrefined_words"):
             return []
         rows = list(self._vocab.get_unrefined_words(limit=0))
-        if include_failed or not self._failed_refine_ids:
+        if include_failed:
             return rows
-        out = []
-        for r in rows:
-            try:
-                rid = r["id"]
-            except (KeyError, IndexError, TypeError):
-                rid = getattr(r, "id", None)
-            if rid is None or rid not in self._failed_refine_ids:
-                out.append(r)
-        return out
+        return [row for row in rows if self._refine_identity(row) not in self._failed_refine_words]
 
     def has_unrefined_words(self, *, include_failed: bool = True) -> bool:
         """미정제 단어가 존재하는지 확인."""
@@ -776,15 +782,10 @@ class ReviewWindow(QWidget):
                     try:
                         res_dict = self._explainer.refine_words_batch(batch_items)
                     except Exception as ex:  # noqa: BLE001
+                        self._refine_auth_failed = _is_auth_error(ex)
                         print(f"AI 일괄 정제 실패: {ex}")
                         self._last_refine_error = f"AI 정제 중단: {ex}"
-                        for r in chunk:
-                            try:
-                                rid = r["id"]
-                            except (KeyError, IndexError, TypeError):
-                                rid = getattr(r, "id", None)
-                            if rid is not None:
-                                self._failed_refine_ids.add(rid)
+                        self._failed_refine_words.update(map(self._refine_identity, chunk))
                         break
 
                     if not isinstance(res_dict, dict):
@@ -804,9 +805,9 @@ class ReviewWindow(QWidget):
                             jlpt = getattr(entry, "jlpt", "").strip().upper() or "기타"
                             if self._vocab.update_refined_if_unchanged(r, jlpt, exp):
                                 refined_count += 1
-                                self._failed_refine_ids.discard(row_id)
+                                self._failed_refine_words.discard(self._refine_identity(r))
                         elif row_id is not None:
-                            self._failed_refine_ids.add(row_id)
+                            self._failed_refine_words.add(self._refine_identity(r))
                         processed += 1
                         self._refine_signals.progress.emit(processed, tot)
             finally:
@@ -828,7 +829,8 @@ class ReviewWindow(QWidget):
                 self._refine_status.setText("LLM API 키가 설정되지 않았습니다.")
                 self._refine_status.show()
                 return
-            self._failed_refine_ids.clear()
+            self._failed_refine_words.clear()
+            self._refine_auth_failed = False
             if not self.has_unrefined_words(include_failed=True):
                 self._refine_status.setText("모든 단어가 이미 정제되어 있습니다.")
                 self._refine_status.show()
@@ -861,6 +863,9 @@ class ReviewWindow(QWidget):
         )
         self.reload()
         if scroll_bar and hasattr(scroll_bar, "setValue"):
+            activate = getattr(self._cards_layout, "activate", None)
+            if callable(activate):
+                activate()
             scroll_bar.setValue(scroll_pos)
             try:
                 from PySide6.QtCore import QTimer
@@ -878,6 +883,7 @@ class ReviewWindow(QWidget):
             self._sync_supabase()
         if (
             self._explainer is not None
+            and not self._refine_auth_failed
             and self.has_unrefined_words(include_failed=False)
             and not self._is_refining
         ):

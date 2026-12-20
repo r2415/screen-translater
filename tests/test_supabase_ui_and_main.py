@@ -119,6 +119,15 @@ class TestReviewWindowAndMainSupabaseIntegration(unittest.TestCase):
         window._btn_supabase_sync.click()
         self.assertIn(".env", window._count.text())
 
+    def test_successful_manual_sync_shows_rows_from_earlier_background_pull(self):
+        manager = Mock()
+        window = self.make_window(manager)
+        self.store.apply_remote_rows([{"lemma": "鳥"}])
+        window._btn_supabase_sync.click()
+        manager.sync_async.call_args.kwargs["on_done"](SyncResult(True))
+        self.app.processEvents()
+        self.assertEqual([row["lemma"] for row in window._filtered_rows], ["鳥"])
+
     def test_review_window_show_event_triggers_async_sync(self):
         manager = Mock()
         window = self.make_window(manager)

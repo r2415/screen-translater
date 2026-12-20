@@ -23,8 +23,8 @@ def _fallback_load_dotenv(dotenv_path: Path | None = None) -> None:
             v = v.strip().strip("'").strip('"')
             if k and k not in os.environ:
                 os.environ[k] = v
-    except Exception:
-        pass
+    except (OSError, ValueError):
+        return
 
 
 try:

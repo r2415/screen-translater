@@ -246,7 +246,7 @@ def compute_dhash(image, hash_size: int = 8) -> int:
                     bits |= 1 << bit_idx
                 bit_idx += 1
         return bits
-    except Exception:
+    except Exception:  # noqa: BLE001 — invalid images have no usable perceptual hash
         return 0
 
 
@@ -276,8 +276,8 @@ def encode_image_for_vision(
         webp_quality = max(webp_quality, 92)
     if max_dim > 0 and max(w, h) > max_dim:
         scale = max_dim / float(max(w, h))
-        new_w = max(1, int(round(w * scale)))
-        new_h = max(1, int(round(h * scale)))
+        new_w = max(1, round(w * scale))
+        new_h = max(1, round(h * scale))
         resample = getattr(PILImage, "Resampling", PILImage).LANCZOS
         img = img.resize((new_w, new_h), resample)
 
@@ -285,7 +285,7 @@ def encode_image_for_vision(
     try:
         img.save(buf, format="WEBP", quality=webp_quality)
         return buf.getvalue(), "image/webp"
-    except Exception:
+    except (OSError, ValueError):
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue(), "image/png"
@@ -400,11 +400,10 @@ def _extract_json_string_field(raw: str, field: str, allow_partial: bool = False
     val, closed = m.group(1), m.group(2)
     if not closed and not allow_partial:
         return ""
-    if val.endswith("\\"):
-        val = val[:-1]
+    val = val.removesuffix("\\")
     try:
         return json.loads(f'"{val}"').replace("\\n", "\n").strip()
-    except Exception:
+    except (ValueError, RecursionError):
         return val.replace("\\n", "\n").strip()
 
 
@@ -433,8 +432,8 @@ def _extract_json_dict(raw: str) -> dict | None:
         obj = json.loads(text)
         if isinstance(obj, dict):
             return obj
-    except Exception:
-        pass
+    except (ValueError, RecursionError):
+        obj = None
 
     # 주석(//, /* */) 및 trailing comma 제거 방어 처리
     cleaned = re.sub(r"//.*$", "", text, flags=re.MULTILINE)
@@ -444,8 +443,8 @@ def _extract_json_dict(raw: str) -> dict | None:
         obj = json.loads(cleaned)
         if isinstance(obj, dict):
             return obj
-    except Exception:
-        pass
+    except (ValueError, RecursionError):
+        obj = None
 
     for candidate in (text, cleaned):
         start = candidate.find("{")
@@ -455,8 +454,8 @@ def _extract_json_dict(raw: str) -> dict | None:
                 obj = json.loads(candidate[start : end + 1])
                 if isinstance(obj, dict):
                     return obj
-            except Exception:
-                pass
+            except (ValueError, RecursionError):
+                continue
     return None
 
 
@@ -583,9 +582,7 @@ def _is_skip_prefetch_word(w: Morpheme) -> bool:
     surf = (getattr(w, "surface", "") or "").strip()
     if not surf:
         return True
-    if len(surf) == 1 and (pos == "助詞" or pos.startswith("助詞") or surf in _SINGLE_CHAR_PARTICLES):
-        return True
-    return False
+    return bool(len(surf) == 1 and (pos == "助詞" or pos.startswith("助詞") or surf in _SINGLE_CHAR_PARTICLES))
 
 
 def needs_prefetch(words: list[Morpheme]) -> bool:
@@ -915,7 +912,7 @@ class _CachedTextExplainer(Explainer):
         try:
             raw = self._call_text_llm(prompt, json_mode=True)
             data = _extract_json_dict(raw) or {}
-        except Exception:
+        except Exception:  # noqa: BLE001 — prefetch failures do not interrupt the active result
             return {}
         result = {}
         for w in words:
@@ -942,7 +939,7 @@ class _CachedTextExplainer(Explainer):
             raw = self._call_text_llm(prompt, json_mode=True)
             return parse_refine_json(raw)
         except Exception as e:
-            if _is_quota_error(e) or _is_auth_error(e):
+            if _is_quota_error(e) or _is_auth_error(e) or _is_timeout_or_network_error(e):
                 raise
             return {}
 
@@ -1061,6 +1058,8 @@ class GeminiExplainer(_CachedTextExplainer):
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
         img_bytes, mime_type = encode_image_for_vision(image)
+        if not img_bytes:
+            return SceneAnalysis()
         img_hash = hashlib.md5(img_bytes).hexdigest()
         cached = self._lookup_cached_scene(img_hash)
         if cached is not None:
@@ -1089,6 +1088,8 @@ class GeminiExplainer(_CachedTextExplainer):
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
         img_bytes, mime_type = encode_image_for_vision(image)
+        if not img_bytes:
+            return SceneAnalysis()
         img_hash = hashlib.md5(img_bytes).hexdigest()
         cached = self._lookup_cached_scene(img_hash)
         if cached is not None:
@@ -1219,6 +1220,8 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
         img_bytes, mime_type = encode_image_for_vision(image)
+        if not img_bytes:
+            return SceneAnalysis()
         img_hash = hashlib.md5(img_bytes).hexdigest()
         cached = self._lookup_cached_scene(img_hash)
         if cached is not None:
@@ -1253,6 +1256,8 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
         img_bytes, mime_type = encode_image_for_vision(image)
+        if not img_bytes:
+            return SceneAnalysis()
         img_hash = hashlib.md5(img_bytes).hexdigest()
         cached = self._lookup_cached_scene(img_hash)
         if cached is not None:
@@ -1298,7 +1303,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                     try:
                         obj = json.loads(data_str)
                         delta = (obj.get("choices") or [{}])[0].get("delta", {}).get("content") or ""
-                    except Exception:
+                    except (ValueError, AttributeError, IndexError, TypeError, RecursionError):
                         delta = ""
                     if delta:
                         chunks.append(delta)
@@ -1554,6 +1559,8 @@ def _is_auth_error(e: Exception) -> bool:
 
 
 def _is_timeout_or_network_error(e: Exception) -> bool:
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code in (408, 500, 502, 503, 504)
     if isinstance(e, (TimeoutError, ConnectionError, urllib.error.URLError)):
         return True
     code = getattr(e, "code", None)
@@ -1574,7 +1581,7 @@ def build_explainer() -> Explainer | None:
             return None
         try:
             return GeminiExplainer(key.strip())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — missing or unusable SDKs allow backend fallback
             print(f"Gemini 초기화 실패: {e}", file=sys.stderr)
             return None
 
@@ -1583,7 +1590,7 @@ def build_explainer() -> Explainer | None:
             return None
         try:
             return OpenAICompatExplainer(key.strip())
-        except Exception as e:
+        except ValueError as e:
             print(f"OpenAI 호환 백엔드 초기화 실패: {e}", file=sys.stderr)
             return None
 

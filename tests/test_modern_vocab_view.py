@@ -10,9 +10,9 @@ from tests.test_ui_fixes import _install_qt_stubs_if_needed
 
 _install_qt_stubs_if_needed()
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication
 
-from review.view import ReviewWindow, WordEditDialog  # noqa: E402
+from review.view import ReviewWindow, WordEditDialog
 
 
 class TestModernVocabView(unittest.TestCase):
@@ -84,6 +84,8 @@ class TestModernVocabView(unittest.TestCase):
                 store.close()
 
     def test_search_and_star_filter(self):
+        from PySide6.QtTest import QTest
+
         with tempfile.TemporaryDirectory() as tmpdir:
             store = VocabStore(Path(tmpdir) / "test_view.db")
             try:
@@ -98,10 +100,12 @@ class TestModernVocabView(unittest.TestCase):
 
                 # Search
                 win._search.setText("약속")
+                QTest.qWait(250)
                 self.assertEqual(len(win._card_widgets), 1)
                 self.assertEqual(win._card_widgets[0]._row["lemma"], "約束")
 
                 win._search.setText("")
+                QTest.qWait(250)
                 self.assertEqual(len(win._card_widgets), 2)
 
                 # Star filter

@@ -62,7 +62,11 @@
 
 ## P2 — 중위험 / 릴리즈 품질 결함 (Medium, P1 완료 후 선택 작업)
 
-- [ ] **P2-1** `review/study.py` — Windows TTS(`speak_japanese`) `CREATE_NO_WINDOW` 플래그 적용 및 연타 시 이전 프로세스 정리
-- [ ] **P2-2** `llm/backend.py`, `ui/overlay.py` — 빈 이미지(`b""`) 비전 전송 차단, OpenAI 스트리밍 `strip_english_glosses` 통일, 상세 풀이/자동 정제 병렬 중복 호출 방지
-- [ ] **P2-3** `ui/overlay.py`, `main.py` — 칩 드래그 범위 선택 마우스 이벤트 연결, 오버레이 인메모리 캐시 상한 적용, 최소화 `ReviewWindow` `showNormal()` 복원
-- [ ] **P2-4** `requirements.txt`, `tests/`, `ruff` — 미사용 `mss` 제거·`numpy` 명시, 테스트 `[WinError 32]`/Qt 이벤트 루프 안정화, ruff 경고 정리
+- [x] **P2-1** `review/study.py` — Windows TTS(`speak_japanese`) `CREATE_NO_WINDOW` 플래그 적용 및 연타 시 이전 프로세스 정리
+  - Windows 입력 전달과 재생 교체 테스트 통과.
+- [x] **P2-2** `llm/backend.py`, `ui/overlay.py` — 빈 이미지(`b""`) 비전 전송 차단, OpenAI 스트리밍 `strip_english_glosses` 통일, 상세 풀이/자동 정제 병렬 중복 호출 방지
+  - 빈 이미지 요청 차단, 영문 주석 제거, 상세 풀이 진행 중 중복 정제 차단 테스트 통과.
+- [x] **P2-3** `ui/overlay.py`, `main.py` — 칩 드래그 범위 선택 마우스 이벤트 연결, 오버레이 인메모리 캐시 상한 적용, 최소화 `ReviewWindow` `showNormal()` 복원
+  - Qt 마우스 드래그가 칩 범위를 한 번만 확정하는 테스트와 캐시 용량 초과 시 기존 항목을 제거하는 테스트 통과.
+- [x] **P2-4** `requirements.txt`, `tests/`, `ruff` — 미사용 `mss` 제거·`numpy` 명시, 테스트 `[WinError 32]`/Qt 이벤트 루프 안정화, ruff 경고 정리
+  - SQLite 연결과 Qt 위젯의 종료 정리를 보완했습니다. Windows에서 pytest 220개 및 서브테스트 43개 통과, 종료 코드 0 확인. Ruff 전체 검사 통과.

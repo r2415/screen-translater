@@ -14,18 +14,16 @@ from tests.test_ui_fixes import _install_qt_stubs_if_needed
 
 _install_qt_stubs_if_needed()
 
-from llm.backend import (  # noqa: E402
+from llm.backend import (
     GeminiExplainer,
-    PersistentLLMCache,
-    SceneAnalysis,
     compute_dhash,
     hamming_distance,
 )
-from morph.tokenizer import Morpheme  # noqa: E402
-from review.store import LEECH_LAPSE_THRESHOLD, Saved, VocabStore  # noqa: E402
-from review.study import ReviewSession  # noqa: E402
-from review.view import PAGE_SIZE, ReviewWindow  # noqa: E402
-from ui.overlay import Overlay  # noqa: E402
+from morph.tokenizer import Morpheme
+from review.store import LEECH_LAPSE_THRESHOLD, Saved, VocabStore
+from review.study import ReviewSession
+from review.view import PAGE_SIZE, ReviewWindow
+from ui.overlay import Overlay
 
 
 class _KeyEvent:
@@ -216,6 +214,7 @@ class AnkiConnectAndLeechTests(unittest.TestCase):
 class AutoWatchAndDragSelectionTests(unittest.TestCase):
     def test_auto_watch_retries_unchanged_frame_once_after_failure(self) -> None:
         from PySide6.QtCore import QRect
+
         from main import AUTO_WATCH_INTERVAL_MS, Bridge, CaptureCoordinator
 
         image = _make_sample_text_box_image()
@@ -275,6 +274,7 @@ class AutoWatchAndDragSelectionTests(unittest.TestCase):
     @patch.dict("sys.modules", {"pynput": MagicMock(), "pynput.keyboard": MagicMock()})
     def test_capture_coordinator_poll_watch_skips_similar_and_triggers_on_change(self) -> None:
         from PySide6.QtCore import QRect
+
         from main import Bridge, CaptureCoordinator
 
         img_a1 = _make_sample_text_box_image(cursor_color=10)
@@ -327,37 +327,40 @@ class PerceptualDHashAndPersistentCacheTests(unittest.TestCase):
         self.assertLessEqual(hamming_distance(compute_dhash(img1), compute_dhash(img2)), 4)
 
         for persistent in (False, True):
-            with self.subTest(persistent=persistent), tempfile.TemporaryDirectory() as tmpdir:
-                with patch.dict(sys.modules, _fake_google_modules()):
-                    db_path = Path(tmpdir) / "llm_cache.db"
-                    explainer = GeminiExplainer(api_key="k", model="m")
+            with (
+                self.subTest(persistent=persistent),
+                tempfile.TemporaryDirectory() as tmpdir,
+                patch.dict(sys.modules, _fake_google_modules()),
+            ):
+                db_path = Path(tmpdir) / "llm_cache.db"
+                explainer = GeminiExplainer(api_key="k", model="m")
+                if persistent:
+                    cache = explainer.enable_persistent_cache(db_path)
+                explainer._gen = MagicMock(return_value=json.dumps({
+                    "sentence": "大丈夫だ",
+                    "translation": "괜찮아",
+                    "words": [{"s": "大丈夫", "l": "大丈夫", "m": "괜찮음"}],
+                }))
+                try:
+                    self.assertEqual(explainer.analyze_image(img1).translation, "괜찮아")
+                finally:
                     if persistent:
-                        cache = explainer.enable_persistent_cache(db_path)
-                    explainer._gen = MagicMock(return_value=json.dumps({
-                        "sentence": "大丈夫だ",
-                        "translation": "괜찮아",
-                        "words": [{"s": "大丈夫", "l": "大丈夫", "m": "괜찮음"}],
-                    }))
-                    try:
-                        self.assertEqual(explainer.analyze_image(img1).translation, "괜찮아")
-                    finally:
-                        if persistent:
-                            cache.close()
+                        cache.close()
 
+                if persistent:
+                    explainer = GeminiExplainer(api_key="k", model="m")
+                    cache = explainer.enable_persistent_cache(db_path)
+                explainer._gen = MagicMock(return_value='{"sentence":"大変だ","translation":"큰일이야"}')
+                try:
+                    self.assertEqual(explainer.analyze_image(img1.copy()).translation, "괜찮아")
                     if persistent:
-                        explainer = GeminiExplainer(api_key="k", model="m")
-                        cache = explainer.enable_persistent_cache(db_path)
-                    explainer._gen = MagicMock(return_value='{"sentence":"大変だ","translation":"큰일이야"}')
-                    try:
-                        self.assertEqual(explainer.analyze_image(img1.copy()).translation, "괜찮아")
-                        if persistent:
-                            self.assertEqual(explainer.explain("大丈夫", "大丈夫だ"), "괜찮음")
-                        self.assertEqual(explainer.analyze_image(img2).translation, "큰일이야")
-                        self.assertEqual(explainer.analyze_image(img2.copy()).translation, "큰일이야")
-                        self.assertEqual(explainer._gen.call_count, 1)
-                    finally:
-                        if persistent:
-                            cache.close()
+                        self.assertEqual(explainer.explain("大丈夫", "大丈夫だ"), "괜찮음")
+                    self.assertEqual(explainer.analyze_image(img2).translation, "큰일이야")
+                    self.assertEqual(explainer.analyze_image(img2.copy()).translation, "큰일이야")
+                    self.assertEqual(explainer._gen.call_count, 1)
+                finally:
+                    if persistent:
+                        cache.close()
 
 
 class PaginationAndInPlaceEditTests(unittest.TestCase):
@@ -378,6 +381,7 @@ class PaginationAndInPlaceEditTests(unittest.TestCase):
                     )
 
                 win = ReviewWindow(store)
+                win.show()
                 win.reload()
                 self.assertEqual(len(win._card_widgets), PAGE_SIZE)
                 self.assertTrue(win._btn_load_more.isVisible())

@@ -66,9 +66,9 @@ class OcrWithFallback(OcrEngine):
         if is_cancelled is not None and is_cancelled():
             return ""
         # 2) 폴백(manga-ocr). 최초 1회만 모델 로드.
-        return self._fallback_ocr(image)
+        return self._fallback_ocr(image, is_cancelled=is_cancelled)
 
-    def _fallback_ocr(self, image) -> str:
+    def _fallback_ocr(self, image, *, is_cancelled=None) -> str:
         if self._fallback_dead:
             return ""
         if self._fallback is None:
@@ -88,8 +88,10 @@ class OcrWithFallback(OcrEngine):
                 )
                 self._fallback_blocked_until = self._clock() + self._fallback_retry_sec
                 return ""
+        if is_cancelled is not None and is_cancelled():
+            return ""
         try:
-            return self._fallback.ocr(image)
+            return call_ocr(self._fallback, image, is_cancelled=is_cancelled)
         except Exception as e:  # noqa: BLE001
             print(f"manga-ocr 폴백 실패: {e}", file=sys.stderr)
             return ""

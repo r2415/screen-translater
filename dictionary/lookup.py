@@ -92,6 +92,11 @@ class Dictionary:
                 return self._jam_available
             self._jam_available = bool(self._jam.is_available())
             return self._jam_available
+        except sqlite3.OperationalError as exc:
+            error_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if error_code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                self._jam_available = False
+            return False
         except Exception:  # noqa: BLE001
             self._jam_available = False
             return False
@@ -116,7 +121,8 @@ class Dictionary:
         kr_huneum = lookup_kanji_kr(ch)
         if not self.available():
             info = self._kr_only_info(ch, kr_huneum)
-            self._kanji_cache[ch] = info
+            if self._jam_available is False:
+                self._kanji_cache[ch] = info
             return info
         try:
             if hasattr(self._jam, "get_char") and callable(self._jam.get_char):

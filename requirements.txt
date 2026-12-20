@@ -3,7 +3,7 @@ manga-ocr
 fugashi[unidic-lite]
 PySide6
 pynput
-mss
+numpy
 Pillow
 python-dotenv
 google-genai

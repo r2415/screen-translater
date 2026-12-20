@@ -938,9 +938,10 @@ def _install_qt_stubs_if_needed():
 
 _install_qt_stubs_if_needed()
 
-from PySide6.QtCore import QRect, Qt  # noqa: E402
-from review.view import ReviewWindow  # noqa: E402
-from ui.overlay import Overlay  # noqa: E402
+from PySide6.QtCore import QRect, Qt
+
+from review.view import ReviewWindow
+from ui.overlay import Overlay
 
 
 class TestUiFixes(unittest.TestCase):
@@ -1078,7 +1079,7 @@ class TestUiFixes(unittest.TestCase):
         explainer.analyze_image.side_effect = RuntimeError("Vision API 500 error")
         explainer.analyze_text.return_value = None
 
-        text, morphs, trans = _analyze_capture("fake_img", ocr, explainer, one_shot=True)
+        text, _morphs, _trans = _analyze_capture("fake_img", ocr, explainer, one_shot=True)
         self.assertEqual(text, "フォールバックテキスト")
         ocr.ocr.assert_called_once_with("fake_img")
 

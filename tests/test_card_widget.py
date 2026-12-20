@@ -1,13 +1,11 @@
 import unittest
-from datetime import date
 from unittest.mock import MagicMock
 
 from tests.test_ui_fixes import _install_qt_stubs_if_needed
 
 _install_qt_stubs_if_needed()
 
-from review.card import (  # noqa: E402
-    JLPT_COLORS,
+from review.card import (
     WordCardWidget,
     get_jlpt_color,
     parse_card_explanation,

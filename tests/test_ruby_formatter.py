@@ -1,5 +1,7 @@
 import unittest
+
 from morph.tokenizer import Morpheme, format_ruby_text
+
 
 class TestRubyFormatter(unittest.TestCase):
     def test_adds_ruby_to_kanji_words_only(self):

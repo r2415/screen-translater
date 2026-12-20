@@ -1,4 +1,3 @@
-import sys
 import tempfile
 import threading
 import time
@@ -12,8 +11,10 @@ from tests.test_ui_fixes import _install_qt_stubs_if_needed
 
 _install_qt_stubs_if_needed()
 
-from PySide6.QtCore import QRect, Qt  # noqa: E402
-from llm.backend import (  # noqa: E402
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtWidgets import QApplication
+
+from llm.backend import (
     ONE_SHOT_TEXT_PROMPT,
     ONE_SHOT_VISION_PROMPT,
     GeminiExplainer,
@@ -21,9 +22,9 @@ from llm.backend import (  # noqa: E402
     needs_prefetch,
     parse_scene_json,
 )
-from morph.tokenizer import Morpheme  # noqa: E402
-from review.store import Saved, VocabStore  # noqa: E402
-from ui.overlay import Overlay  # noqa: E402
+from morph.tokenizer import Morpheme
+from review.store import VocabStore
+from ui.overlay import Overlay
 
 
 class TestLowDifficultyFeatures(unittest.TestCase):
@@ -78,6 +79,7 @@ class TestLowDifficultyFeatures(unittest.TestCase):
             try:
                 explainer = MagicMock()
                 explainer.get_cached_explanation.return_value = None
+                explainer.explain_detail.return_value = "배신"
                 done_evt = threading.Event()
 
                 def _refine(items):
@@ -107,7 +109,11 @@ class TestLowDifficultyFeatures(unittest.TestCase):
                 self.assertEqual(overlay._current_saved.jlpt, "N1")
 
                 overlay._on_add_clicked()
-                self.assertTrue(done_evt.wait(timeout=2.0))
+                deadline = time.monotonic() + 2.0
+                while not done_evt.is_set() and time.monotonic() < deadline:
+                    QApplication.processEvents()
+                    done_evt.wait(timeout=0.01)
+                self.assertTrue(done_evt.is_set())
                 # 백그라운드 DB 업데이트 완료 대기
                 deadline = time.monotonic() + 2.0
                 row = store.all()[0]

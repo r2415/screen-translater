@@ -2,6 +2,15 @@
 
 Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개발·리뷰 지침은 [AGENTS.md](AGENTS.md)에, 릴리즈 점검은 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)에 있습니다.
 
+## P2 일괄 수정 리뷰 — `2843e4e` 이후
+
+`2843e4e` 이후 P2 일괄 수정분(`pytest` 220/220 통과, `ruff check .` 0건, `main.py --selftest` 통과, 실제 `jamdict.db` 검증 통과)을 검토했습니다.
+
+- [ ] **P2 · 칩 드래그 중 `show_result()`가 칩을 교체하면 릴리스 시 `IndexError` 발생** ([ui/overlay.py](ui/overlay.py#L660), [ui/overlay.py](ui/overlay.py#L833))
+  `Overlay.show_result()`가 `self._chips.clear()`로 기존 칩을 교체할 때 `self.end_chip_drag()`를 호출하지 않습니다. 헤드리스 Qt 실제 `Overlay`에서 2개 칩 중 2번 칩(`index=1`)을 누른 상태로 `show_result()`가 1개 칩으로 교체된 뒤 마우스를 떼면 `_finish_chip_drag()`가 이전 `_drag_anchor_idx`로 `self._chips[start]`에 접근해 `IndexError: list index out of range`가 발생함을 확인했습니다.
+- [ ] **P2 · `_on_auto_refine_done()` 실패 분기의 `context` 비교 누락** ([ui/overlay.py](ui/overlay.py#L1222))
+  성공 분기([ui/overlay.py](ui/overlay.py#L1230))와 달리 실패 분기(`not formatted`)가 `self._current_saved.context == context`를 검사하지 않아, 이전 문장에서 실패한 정제가 새 문장의 동일 표제어 상세 패널 표시를 덮어쓸 수 있습니다.
+
 ## Supabase 동기화 리뷰 — `6c36211..34bbc01`
 
 기준 커밋 `6c36211`부터 대상 커밋 `34bbc01`까지(`feat/supabase-sync`)를 검토했습니다. 자동 검증(`main.py --selftest`, 신규 Supabase 테스트 40/40, 기존 회귀 테스트 합계 116/116)은 모두 통과했으며, 실제 Supabase 원격 프로젝트 E2E 검증은 남아 있습니다.
@@ -22,20 +31,24 @@ Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개�
   업서트가 서버에서 부여된 `server_revision`을 기록하지 않고 `last_pulled_revision`도 갱신하지 않아, 다음 동기화 시 `pull_revisions()`가 PC 자신이 직전에 업로드한 구버전 행을 원격 변경으로 다시 내려받습니다. 이때 사용자가 방금 수정한 로컬 행(`dirty = 1`)과 자기 자신의 구버전 행이 `merge_word_rows()`로 병합되면서 교체·삭제한 예문이 `_merge_contexts()`로 다시 붙고, 의도적으로 비운 `reading`·`jlpt` 등 메타 필드가 이전 값으로 복원된 뒤 서버에도 재업로드됩니다.
   - `34bbc01`+워킹 트리 검증: 단일 PC에서 `食べる`(`reading='たべる'`, `jlpt='N5'`, `context='古い例文'`)를 저장·동기화한 뒤 `update_word(..., reading='', context='新しい例文', jlpt='')`로 수정하고 다시 `sync_now()`를 실행했을 때 `reading='たべる'`, `jlpt='N5'`, `context='新しい例文\n古い例文'`(`pulled=1, pushed=1`)으로 되돌아감을 확인했습니다.
   - 수정 및 검증: 업로드에 성공한 단어별 서버 변경 번호를 SQLite에 즉시 기록하고, Pull에서 같은 번호를 다시 받으면 병합을 건너뜁니다. Pull 커서는 조회한 페이지의 범위로만 전진합니다. `test_local_edit_does_not_merge_its_own_previous_push_after_reopen`에서 재시작 후 예문 교체·읽기/JLPT 삭제와 다른 기기 변경 반영을 확인했고, `test_confirmed_first_batch_survives_failed_second_batch`에서 다음 배치 실패 시 먼저 확인된 업로드를 보존했습니다.
-- [ ] **P2 · 백그라운드 동기화가 원격 단어를 먼저 반영하면 단어장 창이 수동 동기화 후에도 갱신되지 않음** ([review/view.py](review/view.py#L692), [main.py](main.py#L733), [main.py](main.py#L827))
+- [x] **P2 · 백그라운드 동기화가 원격 단어를 먼저 반영하면 단어장 창이 수동 동기화 후에도 갱신되지 않음** ([review/view.py](review/view.py#L692), [main.py](main.py#L733), [main.py](main.py#L827))
   앱 시작 동기화나 디바운스 동기화가 UI 콜백 없이 SQLite에 원격 단어를 반영하고 커서를 전진시키면, 이후 `ReviewWindow`에서 수동 **Supabase 동기화** 버튼을 눌러도 해당 행이 `unchanged`로 판정되어 `pulled=0`이 되고 `should_reload=False`로 `reload()`가 생략됩니다.
   - `34bbc01` 검증: 헤드리스 Qt 실제 `ReviewWindow`에서 백그라운드 `sync_now()`가 1건을 추가(`db_count=2`, `bg_pulled=1`)한 뒤 `_btn_supabase_sync.click()` 실행 시 상태가 `Supabase 받기 0 / 보내기 0`으로 표시되고 UI 목록은 `1`건에 머무름을 확인했습니다.
+  - 수정 및 검증: 성공한 동기화는 수신 0건이어도 화면을 다시 읽습니다. 이전 백그라운드 수신을 검증하는 UI 회귀 테스트 통과.
 
 ## 최신 리뷰 — `2f2d10c..e64119a`
 
 원격 추적 브랜치와 직전 리뷰의 공통 기준 `2f2d10c`부터 `e64119a`까지의 커밋을 검토했습니다.
 
-- [ ] **P2 · 인증 오류 뒤 단어장을 다시 열면 미시도 청크가 자동 요청됨** ([review/view.py](review/view.py#L750))
+- [x] **P2 · 인증 오류 뒤 단어장을 다시 열면 미시도 청크가 자동 요청됨** ([review/view.py](review/view.py#L750))
   전체 요청에 해당하는 401 오류가 나도 실패한 청크의 ID만 기록됩니다. 미정제 단어 25개와 모의 401 응답으로 단어장 최초 열기에서 1회, 닫았다 다시 열기에서 추가 1회 호출되는 것을 확인했습니다.
-- [ ] **P2 · 삭제한 단어의 ID를 재사용하면 새 단어가 자동 정제에서 누락됨** ([review/view.py](review/view.py#L692), [review/store.py](review/store.py#L32))
+  - 수정 및 검증: 인증 실패 후 자동 정제를 중지하고 사용자가 정제 버튼을 눌러 다시 시도할 수 있도록 했습니다. 재열기와 수동 재시도 회귀 테스트 통과.
+- [x] **P2 · 삭제한 단어의 ID를 재사용하면 새 단어가 자동 정제에서 누락됨** ([review/view.py](review/view.py#L692), [review/store.py](review/store.py#L32))
   자동 정제 응답에 빠진 마지막 단어를 삭제하고 새 단어를 저장하면 SQLite가 같은 ID를 할당할 수 있습니다. 임시 DB와 실제 `ReviewWindow`로 두 단어의 ID가 `1`이고 새 단어가 수동 일괄 정제 후보에만 남는 것을 확인했습니다.
-- [ ] **P2 · 시작 시 사전 DB가 잠겨 있으면 잠금 해제 뒤에도 조회가 복구되지 않음** ([dictionary/lookup.py](dictionary/lookup.py#L96))
+  - 수정 및 검증: 정제 실패를 표제어와 부활 세대로 구분합니다. 같은 ID로 다시 저장한 단어가 자동 정제 대상에 포함되는 테스트 통과.
+- [x] **P2 · 시작 시 사전 DB가 잠겨 있으면 잠금 해제 뒤에도 조회가 복구되지 않음** ([dictionary/lookup.py](dictionary/lookup.py#L96))
   최초 SQLite 검증의 일시 오류를 인스턴스에 `False`로 저장합니다. 임시 DB의 배타 잠금을 해제한 뒤 새 인스턴스는 같은 DB를 정상으로 판정했지만 기존 인스턴스는 계속 한자 음독·훈독과 단어 뜻 조회를 생략했습니다.
+  - 수정 및 검증: SQLite 잠금 실패와 한국어 훈음 임시 결과를 영구 캐시하지 않습니다. 배타 잠금 해제 후 같은 인스턴스의 음독 조회가 복구되는 테스트 통과.
 
 기존 미해결 항목 7건을 `e64119a`에서 재현해 아래에 결과를 갱신했습니다.
 
@@ -47,12 +60,14 @@ Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개�
 - [x] **P1 · OCR 이후 텍스트 분석 중 취소해도 유료 키 호출** ([main.py](main.py), [llm/backend.py](llm/backend.py))
   OCR 결과를 텍스트 원샷으로 정제하는 경로에서 취소 콜백을 전달하지 않습니다. 무료 텍스트 요청 도중 취소한 뒤 타임아웃을 반환하도록 모의 호출을 구성했을 때 유료 텍스트 요청이 한 번 실행됐습니다.
   - 수정 및 검증: `Explainer.analyze_text()`, `_CachedTextExplainer.analyze_text()`/`_call_text_llm()`, `GeminiExplainer._call_text_llm()`, `OpenAICompatExplainer._call_text_llm()`, `GeminiFallbackExplainer.analyze_text()`에 `is_cancelled` 전달·가드를 추가하고 `main._analyze_capture()`의 OCR 후 텍스트 원샷 경로에서도 시그니처 호환 헬퍼(`_accepts_is_cancelled`)로 `is_cancelled`를 전파하도록 수정(동시에 `ONE_SHOT_TEXT_PROMPT`의 미이스케이프 중괄호로 인한 `KeyError`도 수정). `test_p1_review_8_cancelled_post_ocr_text_analysis_does_not_call_paid_key` 및 관련 38개 테스트 전체 통과 확인.
-- [ ] **P2 · 로컬 OCR 초기화 중 취소해도 기존 이미지 추론 시작** ([ocr/fallback.py](ocr/fallback.py))
+- [x] **P2 · 로컬 OCR 초기화 중 취소해도 기존 이미지 추론 시작** ([ocr/fallback.py](ocr/fallback.py))
   로컬 모델 초기화가 끝난 뒤 취소를 다시 확인하지 않아, 다음 캡처 처리에 앞서 취소된 캡처의 추론이 실행됩니다. 모의 초기화 중 취소를 전환해 확인했습니다.
   - `e64119a` 재검증: 초기화 중 취소해도 추론 1회.
-- [ ] **P2 · 설치 도구가 JMdict 단어 데이터가 없는 SQLite 파일을 정상 설치로 판정** ([tools/setup_jamdict_db.py](tools/setup_jamdict_db.py))
+  - 수정 및 검증: 모델 초기화가 끝난 시점에 취소를 재확인합니다. 초기화 중 취소한 이미지의 추론이 호출되지 않는 테스트 통과.
+- [x] **P2 · 설치 도구가 JMdict 단어 데이터가 없는 SQLite 파일을 정상 설치로 판정** ([tools/setup_jamdict_db.py](tools/setup_jamdict_db.py))
   `character` 테이블만 있는 임시 DB가 검증을 통과해 다운로드를 건너뛰는 것을 확인했습니다.
   - `e64119a` 재검증: `character` 테이블에 한 행만 넣은 임시 DB에서 재설치 다운로드 0회.
+  - 수정 및 검증: 한자와 함께 JMdict 표제어·읽기·뜻 테이블에 데이터가 있는지 검사합니다. 한자 전용 DB 거절과 정상 설치 테스트 통과.
 
 이 범위에서 아래 미완료 5건도 재현했습니다. 마이그레이션은 JLPT가 비어 있는 기존 원샷 요약까지 수동 편집으로 표시해 정제 후보에서 제외합니다. OpenAI 스트리밍은 HTTP 400에서 폴백을 호출하지 않았고, 겹친 자동 감시 영역은 캡처가 0회였습니다. 일괄 정제는 타임아웃에도 청크를 3회 호출했으며, 기본 핫키 충돌은 기존 콜백을 덮어썼습니다.
 
@@ -64,12 +79,14 @@ Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개�
 - [x] **P1 · Esc 취소 뒤 Gemini OCR이 유료 키를 호출함** ([main.py](main.py), [ocr/vision.py](ocr/vision.py), [llm/backend.py](llm/backend.py))
   무료 Gemini 비전 OCR 요청 중 취소한 뒤 429가 오면 OCR 경로가 취소 콜백 없이 유료 키로 재호출합니다. 모의 무료·유료 OCR로 결과가 폐기되기 전에 유료 키가 한 번 호출되는 것을 확인했습니다.
   - 수정 및 검증: `ocr/base.py`에 `is_cancelled` 지원 시그니처 호환 호출 헬퍼(`call_ocr`)를 추가하고 `main._analyze_capture()`, `OcrWithFallback.ocr()`, `GeminiVisionFallbackOcr.ocr()`, `GeminiVisionOcr.ocr()`, `OpenAIVisionOcr.ocr()`까지 `is_cancelled`를 전파해 `GeminiKeyFallback.run()`의 취소 가드가 OCR 경로에도 적용되도록 수정(취소 후 유료 키 호출·쿨다운 오염·로컬 `manga-ocr` 폴백 진입 모두 차단). `test_p1_review_6_cancelled_gemini_vision_ocr_does_not_call_paid_key_or_local_fallback` 및 관련 38개 테스트 전체 통과 확인.
-- [ ] **P2 · OpenAI 스트리밍 HTTP 400에서 비스트리밍 전환이 생략됨** ([llm/backend.py](llm/backend.py))
+- [x] **P2 · OpenAI 스트리밍 HTTP 400에서 비스트리밍 전환이 생략됨** ([llm/backend.py](llm/backend.py))
   `HTTPError`도 `URLError`이므로 일반 HTTP 400이 네트워크 장애로 처리됩니다. 같은 모의 응답에서 기준 커밋은 비스트리밍 원샷을 한 번 호출해 성공했고, HEAD는 HTTP 400을 그대로 전달했습니다.
   - `e64119a` 재검증: 같은 모의 HTTP 400에서 `2f2d10c` 비스트리밍 호출 1회, `e64119a` 0회.
-- [ ] **P2 · 기존 원샷 단어가 수동 편집으로 분류되어 일괄 정제에서 누락됨** ([review/store.py](review/store.py))
+  - 수정 및 검증: HTTP 응답 오류를 연결 장애와 구분하여 400 응답 시 비스트리밍 호출로 전환합니다. 모의 HTTP 400 회귀 테스트 통과.
+- [x] **P2 · 기존 원샷 단어가 수동 편집으로 분류되어 일괄 정제에서 누락됨** ([review/store.py](review/store.py))
   `2f2d10c`에서 원샷 요약과 JLPT만 저장한 단어에도 `manual_edited = 1`이 적용됩니다. 같은 구버전 DB를 열었을 때 `2d2143d`에서는 목록에 들어가던 단어가 HEAD에서 빠지는 것을 확인했습니다.
   - `e64119a` 재검증: `0c1403e`에서 마이그레이션 후 새로 저장한 원샷 단어도 `manual_edited`가 `0`에서 `1`로 바뀌고 정제 후보가 1개에서 0개로 줄었습니다.
+  - 수정 및 검증: 구버전은 수동 설명과 원샷 요약의 출처를 구분할 수 없어 보호는 유지하고, 단어 수정 창에서 선택한 단어만 AI 정제를 허용하도록 했습니다. 구버전 DB와 수동 설명 보호 테스트 통과.
 
 아래 기존 목록의 미완료 3건도 HEAD에서 재현했습니다. 자동 감시 영역이 겹치면 캡처가 0회였고, 25개 단어의 일괄 정제에서 네트워크 타임아웃이 발생해도 3개 청크를 모두 호출했습니다. 중복 기본 핫키는 기존 콜백을 덮어썼습니다.
 
@@ -89,15 +106,18 @@ Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개�
 - [x] **P1 · Esc 취소 후 OpenAI 비전 재전송 차단** ([llm/backend.py](llm/backend.py))
   비스트리밍 요청 중 취소하고 첫 응답으로 HTTP 400을 받으면 JSON 옵션을 제거해 같은 이미지를 재전송합니다. 모의 HTTP 응답으로 두 번째 호출을 확인했습니다.
   - 수정 및 검증: `OpenAICompatExplainer._chat()`에 `is_cancelled`를 전달해 첫 요청 전 및 HTTP 400 예외 직후 취소 상태를 확인하고 재전송을 중단하도록 수정(스트리밍 폴백 호출에도 `is_cancelled` 전파). `test_p1_review_4_openai_non_streaming_vision_does_not_retry_http_400_after_cancel` 통과 확인.
-- [ ] **P2 · 오버레이와 감시 영역이 겹칠 때 자동 감시 중단** ([main.py](main.py), [ui/overlay.py](ui/overlay.py))
+- [x] **P2 · 오버레이와 감시 영역이 겹칠 때 자동 감시 중단** ([main.py](main.py), [ui/overlay.py](ui/overlay.py))
   캡처 영역과 오버레이가 계속 겹치면 감시 표시가 켜진 상태로 캡처가 생략됩니다. 헤드리스 Qt에서 실제 위젯과 캡처 호출 횟수로 확인했습니다.
   - `e64119a` 재검증: 실제 Qt 오버레이를 감시 영역에 겹친 상태로 세 번 폴링하는 동안 감시는 켜져 있었고 캡처 호출은 0회.
-- [ ] **P2 · 일괄 정제 네트워크 오류 전달** ([llm/backend.py](llm/backend.py), [review/view.py](review/view.py))
+  - 수정 및 검증: 겹친 오버레이를 캡처 직전에 잠시 숨기고 복원합니다. 오버레이 이미지가 캡처되지 않으면서 감시가 계속되는 테스트 두 건 통과.
+- [x] **P2 · 일괄 정제 네트워크 오류 전달** ([llm/backend.py](llm/backend.py), [review/view.py](review/view.py))
   백엔드가 타임아웃을 빈 응답으로 바꾸면 작업 루프가 남은 청크를 호출하고 오류 안내가 나오지 않습니다. 실제 백엔드에 모의 타임아웃을 주입해 빈 응답을 확인했습니다.
   - `e64119a` 재검증: 25개 단어의 모의 타임아웃에서 3개 청크를 모두 호출했고 오류 안내가 표시되지 않았습니다.
-- [ ] **P2 · 잘못된 핫키의 기본값 충돌 처리** ([main.py](main.py))
+  - 수정 및 검증: 백엔드가 네트워크 장애를 호출자에게 전달해 다음 청크 요청을 멈추고 상태에 오류를 표시합니다. 실제 백엔드 모의 타임아웃 테스트 통과.
+- [x] **P2 · 잘못된 핫키의 기본값 충돌 처리** ([main.py](main.py))
   캡처에 `<alt>+x`를 지정하고 종료 설정에 오타를 넣으면 종료 콜백이 캡처 콜백을 덮어씁니다. 핫키 구성 함수에서 재현했습니다.
   - `e64119a` 재검증: `<alt>+x`에 종료 콜백만 남았습니다.
+  - 수정 및 검증: 유효한 사용자 키를 먼저 등록하고 동등한 키 조합을 비교합니다. 이미 사용 중인 기본값은 건너뛰고 안내합니다. 기존 핫키 및 충돌 회귀 테스트 통과.
 
 ## 이전 리뷰 기록
 
@@ -129,7 +149,9 @@ Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개�
   - 발생 시나리오: 기존 CSV를 덮어쓰는 도중 디스크 공간 부족 또는 쓰기 오류 발생.
   - 실제 영향: 기존 파일이 이미 잘린 상태에서 불완전한 CSV만 남습니다.
   - 최소 수정안: 동일 디렉터리의 임시 파일에 저장한 뒤 원자적으로 교체하고 UI에 실패를 전달합니다.
+  - 기존 수정 재검증: `test_p1_5_csv_formula_protection_atomic_export_and_single_study_session`에서 디스크 쓰기 실패 시 CSV 보존과 UI 오류 안내를 확인했습니다.
 - [P2] tools/setup_jamdict_db.py:26,30 — 다운로드 제한 시간 및 배포 파일 해시 검증 누락 (근거: 확정)
   - 발생 시나리오: 다운로드 서버가 응답을 지연하거나 배포 파일이 손상된 경우.
   - 실제 영향: 설치가 장시간 정지하거나 손상된 파일이 압축 해제 단계까지 전달됩니다.
   - 최소 수정안: 명시적 타임아웃과 PyPI 메타데이터의 SHA-256 검증을 적용합니다.
+  - 기존 수정 재검증: `test_p1_9_setup_jamdict_db_verifies_integrity_sha256_timeout_and_atomic_replace`에서 제한 시간 전달과 SHA-256 불일치 거절을 확인했습니다.

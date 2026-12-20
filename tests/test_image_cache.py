@@ -1,7 +1,5 @@
-import sys
 import unittest
 from unittest.mock import MagicMock, patch
-from PIL import Image
 
 # Mock google.genai if not installed in this environment
 mock_google = MagicMock()

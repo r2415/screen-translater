@@ -65,7 +65,7 @@ class GeminiVisionOcr(OcrEngine):
         if is_cancelled is not None and is_cancelled():
             return ""
         img_bytes, mime_type = encode_image_for_vision(image)
-        if is_cancelled is not None and is_cancelled():
+        if not img_bytes or (is_cancelled is not None and is_cancelled()):
             return ""
         part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
         r = self._client.models.generate_content(
@@ -102,7 +102,7 @@ class OpenAIVisionOcr(OcrEngine):
         if is_cancelled is not None and is_cancelled():
             return ""
         img_bytes, mime_type = encode_image_for_vision(image)
-        if is_cancelled is not None and is_cancelled():
+        if not img_bytes or (is_cancelled is not None and is_cancelled()):
             return ""
         b64 = base64.b64encode(img_bytes).decode("ascii")
         payload = {

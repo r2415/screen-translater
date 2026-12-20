@@ -175,10 +175,10 @@ class RegionSelector(QWidget):
                 # 선택 영역 내부는 어두운 딤을 걷어내고 원본 밝기로 그리기
                 dpr = self._dpr
                 src_rect = QRect(
-                    int(round(r.x() * dpr)),
-                    int(round(r.y() * dpr)),
-                    int(round(r.width() * dpr)),
-                    int(round(r.height() * dpr)),
+                    round(r.x() * dpr),
+                    round(r.y() * dpr),
+                    round(r.width() * dpr),
+                    round(r.height() * dpr),
                 )
                 p.drawPixmap(r, self._full, src_rect)
                 pen = QPen(QColor(110, 175, 255, 240), 2)
@@ -228,10 +228,10 @@ class RegionSelector(QWidget):
         dpr = self._dpr
         full_img = self._full.toImage()
         phys = QRect(
-            int(round(r.x() * dpr)),
-            int(round(r.y() * dpr)),
-            int(round(r.width() * dpr)),
-            int(round(r.height() * dpr)),
+            round(r.x() * dpr),
+            round(r.y() * dpr),
+            round(r.width() * dpr),
+            round(r.height() * dpr),
         ).intersected(full_img.rect())
         if phys.width() < 2 or phys.height() < 2:
             self._finish(None, None)
@@ -292,10 +292,10 @@ def capture_rect(rect: QRect) -> tuple[Image.Image, QRect] | None:
     local_x = rect.x() - screen_geo.x()
     local_y = rect.y() - screen_geo.y()
     phys = QRect(
-        int(round(local_x * dpr)),
-        int(round(local_y * dpr)),
-        int(round(rect.width() * dpr)),
-        int(round(rect.height() * dpr)),
+        round(local_x * dpr),
+        round(local_y * dpr),
+        round(rect.width() * dpr),
+        round(rect.height() * dpr),
     ).intersected(full_img.rect())
     if phys.width() < 2 or phys.height() < 2:
         return None

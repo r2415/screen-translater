@@ -46,8 +46,8 @@ class TestAutoRefinePipeline(unittest.TestCase):
             app.processEvents()
             self.assertEqual(overlay._current_saved.explanation, other)
             self.assertEqual(overlay._d_llm.text(), other)
-            self.assertEqual(overlay._llm_cache["猫|猫を見た。"], other)
-            self.assertEqual(overlay._llm_cache["猫|猫がいる。"], refined)
+            self.assertEqual(overlay._llm_cache.get("猫|猫を見た。"), other)
+            self.assertEqual(overlay._llm_cache.get("猫|猫がいる。"), refined)
             self.assertEqual(store.get_by_lemma("猫")["explanation"], refined)
         finally:
             store.close()
@@ -63,7 +63,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
                     row_id = store.all()[0]["id"]
                     explainer = MagicMock()
 
-                    def refine(_items):
+                    def refine(_items, store=store, row_id=row_id):
                         store.update_word(row_id, explanation="직접 쓴 설명", context="猫を見た。")
                         return {"猫": MagicMock(jlpt="N5", formatted_explanation="[핵심] 이전 설명")}
 
@@ -103,6 +103,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 self.assertTrue(win.is_refining())
                 if win._refine_thread:
                     win._refine_thread.join(timeout=2.0)
+                QApplication.processEvents()
                 self.assertFalse(win.is_refining())
 
                 # Check store updated
@@ -140,6 +141,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 self.assertTrue(win._cancel_refine)
                 if win._refine_thread:
                     win._refine_thread.join(timeout=2.0)
+                QApplication.processEvents()
                 self.assertFalse(win.is_refining())
             finally:
                 store.close()
@@ -152,6 +154,8 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 store.save(Saved(lemma="未知語", surface="未知語", reading="みちご", explanation="알 수 없음"))
 
                 session = ReviewSession(store)
+                session.show()
+                QApplication.processEvents()
                 self.assertEqual(len(session._queue), 2)
 
                 # Card 1: 食べる has jlpt=N5
@@ -188,6 +192,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 self.assertTrue(win.is_refining())
                 if win._refine_thread:
                     win._refine_thread.join(timeout=2.0)
+                QApplication.processEvents()
                 self.assertFalse(win.is_refining())
                 row = store.all()[0]
                 self.assertEqual(row["jlpt"], "N5")
@@ -308,10 +313,18 @@ class TestAutoRefinePipeline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = VocabStore(Path(tmpdir) / "test_scroll.db")
             try:
+                for i in range(20):
+                    store.save(Saved(lemma=str(i), surface=str(i)))
                 win = ReviewWindow(store, explainer=None)
+                win.resize(500, 360)
+                win.reload()
+                win.show()
+                QApplication.processEvents()
                 scroll_bar = win._scroll_area.verticalScrollBar()
                 scroll_bar.setValue(150)
+                self.assertEqual(scroll_bar.value(), 150)
                 win._on_refine_finished(0)
+                QApplication.processEvents()
                 self.assertEqual(scroll_bar.value(), 150)
             finally:
                 store.close()

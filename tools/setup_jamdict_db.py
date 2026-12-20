@@ -37,8 +37,10 @@ def verify_jamdict_db(path: Path) -> bool:
         row = conn.execute("PRAGMA quick_check(1)").fetchone()
         if not row or str(row[0]).lower() != "ok":
             return False
-        char_row = conn.execute("SELECT 1 FROM character LIMIT 1").fetchone()
-        return char_row is not None
+        return all(
+            conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
+            for table in ("character", "Entry", "Kana", "SenseGloss")
+        )
     except (sqlite3.Error, OSError):
         return False
     finally:

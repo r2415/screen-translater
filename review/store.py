@@ -675,9 +675,7 @@ class VocabStore:
                 is_manual = bool(row["manual_edited"])
                 if overwrite_explanation:
                     final_exp = new_exp or old_exp
-                elif is_manual:
-                    final_exp = old_exp
-                elif _is_structured_explanation(old_exp) and not _is_structured_explanation(
+                elif is_manual or _is_structured_explanation(old_exp) and not _is_structured_explanation(
                     new_exp
                 ):
                     final_exp = old_exp
@@ -825,6 +823,18 @@ class VocabStore:
             self.conn.commit()
             changed = cur.rowcount > 0
         if changed:
+            self._notify_change()
+
+    def allow_automatic_refine(self, row_id: int) -> None:
+        """사용자가 선택한 단어의 설명을 자동 정제 대상으로 다시 허용한다."""
+        stamp = _now_utc()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "UPDATE saved_words SET manual_edited = 0, updated_at = ?, meta_updated_at = ?, dirty = 1 "
+                "WHERE id = ? AND deleted_at IS NULL AND manual_edited = 1",
+                (stamp, stamp, row_id),
+            )
+        if cur.rowcount:
             self._notify_change()
 
     def update_refined(self, row_id: int, jlpt: str, explanation: str) -> None:
@@ -1392,7 +1402,7 @@ class VocabStore:
                     timeout_sec=timeout_sec,
                 )
                 updated += 1
-            except Exception:
+            except Exception:  # noqa: BLE001 — a failed Anki note must not stop the remaining notes
                 failed += 1
 
         return {"added": added, "updated": updated, "failed": failed}

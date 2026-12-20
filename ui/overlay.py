@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from llm.backend import _LRUCache
 from morph.tokenizer import format_inline_furigana, merge_morphemes
 from review.card import parse_card_explanation
 from review.store import Saved
@@ -175,9 +176,11 @@ class _FlowLayout(QLayout):
 
 
 class _ClickableChip(QFrame):
-    clicked = Signal(object)        # Morpheme 전달
+    clicked = Signal(object)
     shift_clicked = Signal(object)  # Shift+클릭 (인접 구절 병합)
-    drag_entered = Signal(object)   # 드래그 중 진입 (구절 범위 선택)
+    pressed = Signal(object)
+    dragged = Signal(object)
+    released = Signal(object)
 
     def __init__(self, morph):
         super().__init__()
@@ -190,14 +193,18 @@ class _ClickableChip(QFrame):
             if shift_mod is not None and bool(mods & shift_mod):
                 self.shift_clicked.emit(self._m)
             else:
-                self.clicked.emit(self._m)
+                self.pressed.emit(self._m)
             e.accept()
 
-    def enterEvent(self, e):
-        self.drag_entered.emit(self._m)
-        handler = getattr(super(), "enterEvent", None)
-        if callable(handler) and e is not None:
-            handler(e)
+    def mouseMoveEvent(self, e):
+        if e.buttons() & Qt.MouseButton.LeftButton:
+            self.dragged.emit(Overlay._event_global_pos(e))
+            e.accept()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.released.emit(Overlay._event_global_pos(e))
+            e.accept()
 
 
 class _DragBar(QFrame):
@@ -291,8 +298,8 @@ class Overlay(QWidget):
         self._vocab = vocab
         self._sentence = ""
         self._last_anchor_rect: QRect | None = None
-        self._llm_cache: dict[str, str] = {}
-        self._brief_cache: dict[str, str] = {}
+        self._llm_cache = _LRUCache(maxsize=256)
+        self._brief_cache = _LRUCache(maxsize=512)
         self._active_kanji_fallback: str = ""
         self._trans_cache: dict[str, str] = {}      # 문장 전체 번역 (문장 → 한국어)
         self._active_key = ""
@@ -540,6 +547,7 @@ class Overlay(QWidget):
         self._cancelled: bool = False
         self._inflight_keys: set[str] = set()
         self._refining_lemmas: set[str] = set()
+        self._refine_after_detail: dict[str, Saved] = {}
         self.setStyleSheet(_STYLE)
 
     # ---------- 로딩 및 결과 표시 ----------
@@ -661,7 +669,7 @@ class Overlay(QWidget):
         if self._vocab is not None and hasattr(self._vocab, "get_saved_lemmas"):
             try:
                 saved_lemmas = self._vocab.get_saved_lemmas()
-            except Exception:
+            except Exception:  # noqa: BLE001 — unavailable vocabulary does not block displaying the result
                 saved_lemmas = set()
 
         # 구두점 및 1글자 단순 조사는 단어 칩에서 제외(상단 원문에서 이미 보임).
@@ -682,9 +690,9 @@ class Overlay(QWidget):
             if pre_meaning:
                 m_key = f"{m.lemma}|{text}"
                 if self._is_detailed_explanation(pre_meaning):
-                    self._llm_cache[m_key] = pre_meaning
+                    self._llm_cache.put(m_key, pre_meaning)
                 else:
-                    self._brief_cache[m_key] = pre_meaning
+                    self._brief_cache.put(m_key, pre_meaning)
             is_saved = bool(m.lemma and m.lemma in saved_lemmas)
             chip = self._make_chip(m, is_saved=is_saved)
             self._chips.append(chip)
@@ -731,8 +739,10 @@ class Overlay(QWidget):
             tip_parts.append(m.meaning)
         chip.setToolTip(" · ".join(tip_parts))
         chip.clicked.connect(self._on_chip_clicked)
+        chip.pressed.connect(self._on_chip_pressed)
         chip.shift_clicked.connect(self._on_chip_shift_clicked)
-        chip.drag_entered.connect(self._on_chip_drag_entered)
+        chip.dragged.connect(self._preview_chip_drag)
+        chip.released.connect(self._finish_chip_drag)
         return chip
 
     def _render_sentence_text(self) -> None:
@@ -805,12 +815,29 @@ class Overlay(QWidget):
         self._drag_selecting = False
         self._drag_anchor_idx = -1
 
-    def _on_chip_drag_entered(self, m) -> None:
-        if not self._drag_selecting:
-            return
-        target_idx = next((i for i, c in enumerate(self._chips) if c._m is m), -1)
-        if target_idx >= 0:
-            self.drag_chip_to(target_idx)
+    def _on_chip_pressed(self, morph) -> None:
+        index = next((i for i, chip in enumerate(self._chips) if chip._m is morph), -1)
+        self.begin_chip_drag(index)
+
+    def _chip_index_at(self, global_pos) -> int:
+        return next(
+            (i for i, chip in enumerate(self._chips) if chip.rect().contains(chip.mapFromGlobal(global_pos))),
+            self._drag_anchor_idx,
+        )
+
+    def _preview_chip_drag(self, global_pos) -> None:
+        if self._drag_selecting:
+            lo, hi = sorted((self._drag_anchor_idx, self._chip_index_at(global_pos)))
+            self._highlight_chip_range(lo, hi)
+
+    def _finish_chip_drag(self, global_pos) -> None:
+        if self._drag_selecting:
+            start, end = self._drag_anchor_idx, self._chip_index_at(global_pos)
+            self.end_chip_drag()
+            if start == end:
+                self._chips[start].clicked.emit(self._chips[start]._m)
+            else:
+                self.select_chip_range(start, end)
 
     def toggle_auto_watch(self, enabled: bool | None = None) -> bool:
         """고정 대사창 자동 감시 모드(W) 온/오프."""
@@ -887,9 +914,9 @@ class Overlay(QWidget):
                         elif not brief:
                             brief = cand
         if detailed:
-            self._llm_cache[key] = detailed
+            self._llm_cache.put(key, detailed)
         if brief:
-            self._brief_cache[key] = brief
+            self._brief_cache.put(key, brief)
 
         self._current_saved = Saved(
             lemma=m.lemma,
@@ -906,7 +933,7 @@ class Overlay(QWidget):
         if has_vocab and hasattr(self._vocab, "has_lemma"):
             try:
                 already_saved = self._vocab.has_lemma(m.lemma)
-            except Exception:
+            except Exception:  # noqa: BLE001 — unavailable vocabulary does not block previewing the word
                 already_saved = False
 
         self._add_btn.setEnabled(has_vocab)
@@ -918,6 +945,8 @@ class Overlay(QWidget):
         # 한국어 설명 표시: 상세 풀이 캐시가 있으면 즉시 표시, 없으면 요약 먼저 보여주고 백그라운드 상세 풀이 요청
         if detailed:
             self._render_detail_text(detailed, kanji_text)
+        elif m.lemma in self._refining_lemmas:
+            self._render_detail_text(brief or "AI 정제 진행 중…", kanji_text)
         elif self._explainer is None:
             if brief:
                 self._render_detail_text(brief, kanji_text)
@@ -984,8 +1013,9 @@ class Overlay(QWidget):
 
     def _on_llm_done(self, key: str, text: str, ok: bool):
         self._inflight_keys.discard(key)
+        deferred_refine = self._refine_after_detail.pop(key, None)
         if ok:
-            self._llm_cache[key] = text
+            self._llm_cache.put(key, text)
         pending = self._pending.pop(key, None)
         if pending is not None and self._vocab is not None:
             if ok:
@@ -1001,12 +1031,15 @@ class Overlay(QWidget):
                 if self._current_saved is not None:
                     self._current_saved.explanation = text
             else:
-                brief = self._brief_cache.get(key, "")
+                brief = self._brief_cache.get(key) or ""
                 if brief:
                     self._render_detail_text(brief, self._active_kanji_fallback)
                 else:
                     self._d_llm.setText(text)
             self._relayout()
+
+        if deferred_refine is not None:
+            self._maybe_auto_refine_saved(deferred_refine)
 
     def update_prefetched_explanations(self, sentence: str, explanations: dict[str, str]) -> None:
         """백그라운드 프리페치가 완료되었을 때 캐시 적재 및 현재 열려있는 칩의 설명 실시간 갱신."""
@@ -1016,9 +1049,9 @@ class Overlay(QWidget):
             if exp:
                 key = f"{word}|{sentence}"
                 if self._is_detailed_explanation(exp):
-                    self._llm_cache[key] = exp
+                    self._llm_cache.put(key, exp)
                 else:
-                    self._brief_cache[key] = exp
+                    self._brief_cache.put(key, exp)
                 pending = self._pending.pop(key, None)
                 if pending is not None and self._vocab is not None:
                     pending.explanation = exp
@@ -1132,7 +1165,12 @@ class Overlay(QWidget):
         if self._explainer is None or not hasattr(self._explainer, "refine_words_batch"):
             return
         lemma = (getattr(saved, "lemma", "") or "").strip()
+        context = getattr(saved, "context", "") or ""
         if not lemma or lemma in self._refining_lemmas:
+            return
+        key = f"{lemma}|{context}"
+        if key in self._inflight_keys:
+            self._refine_after_detail[key] = saved
             return
         original = self._vocab.get_by_lemma(lemma)
         if original is None:
@@ -1153,7 +1191,6 @@ class Overlay(QWidget):
         if self._is_detailed_explanation(orig_exp) and orig_jlpt:
             return
         self._refining_lemmas.add(lemma)
-        context = getattr(saved, "context", "") or ""
         threading.Thread(
             target=self._auto_refine_worker,
             args=(lemma, context, original),
@@ -1161,6 +1198,7 @@ class Overlay(QWidget):
         ).start()
 
     def _auto_refine_worker(self, lemma: str, context: str, original) -> None:
+        result_jlpt, result_text = "", ""
         try:
             res_dict = self._explainer.refine_words_batch([(lemma, context)])
             if not isinstance(res_dict, dict):
@@ -1173,15 +1211,22 @@ class Overlay(QWidget):
                 return
             jlpt = str(getattr(entry, "jlpt", "") or "").strip().upper() or "기타"
             if self._vocab.update_refined_if_unchanged(original, jlpt, formatted):
-                self._refine_sig.done.emit(lemma, context, jlpt, formatted.strip())
-        except Exception:  # noqa: BLE001
+                result_jlpt, result_text = jlpt, formatted.strip()
+        except Exception:  # noqa: BLE001,S110 — background refinement is optional
             pass
         finally:
-            self._refining_lemmas.discard(lemma)
+            self._refine_sig.done.emit(lemma, context, result_jlpt, result_text)
 
     def _on_auto_refine_done(self, lemma: str, context: str, jlpt: str, formatted: str) -> None:
+        self._refining_lemmas.discard(lemma)
+        if not formatted:
+            if self._current_saved is not None and self._current_saved.lemma == lemma and self._panel.isVisible():
+                self._render_detail_text(
+                    self._current_saved.explanation or "AI 정제 결과 없음", self._active_kanji_fallback,
+                )
+            return
         if context:
-            self._llm_cache[f"{lemma}|{context}"] = formatted
+            self._llm_cache.put(f"{lemma}|{context}", formatted)
         if (
             self._current_saved is not None
             and self._current_saved.lemma == lemma

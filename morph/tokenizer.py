@@ -95,7 +95,7 @@ def _get_tagger():
             import fugashi
 
             _tagger = fugashi.Tagger()  # unidic-lite 자동 사용
-        except (ImportError, Exception):
+        except (ImportError, OSError, RuntimeError):
             _tagger = None
     return _tagger
 
@@ -131,12 +131,7 @@ def _should_merge_with_prev(prev: Morpheme, curr: Morpheme, curr_pos2: str) -> b
                 return True
 
     # 2) 명사(서변명사) + する 활용 (예: 勉強 + する -> 勉強する)
-    if prev.pos == "名詞" and curr.lemma in ("為る", "する") and curr.surface in (
-        "する", "し", "さ", "せ", "すれ", "しろ", "せよ"
-    ):
-        return True
-
-    return False
+    return bool(prev.pos == "名詞" and curr.lemma in ("為る", "する") and curr.surface in ("する", "し", "さ", "せ", "すれ", "しろ", "せよ"))
 
 
 def tokenize(
