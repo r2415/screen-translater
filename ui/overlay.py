@@ -276,7 +276,7 @@ class _LlmSignal(QObject):
 
 
 class _RefineDoneSignal(QObject):
-    done = Signal(str, str, str)  # (lemma, jlpt, formatted_explanation)
+    done = Signal(str, str, str, str)  # (lemma, context, jlpt, formatted_explanation)
 
 
 class Overlay(QWidget):
@@ -1139,15 +1139,18 @@ class Overlay(QWidget):
         is_structured = any(tag in exp for tag in ("[핵심]", "[문맥]", "[한자]"))
         if is_structured and jlpt:
             return
+        original = self._vocab.get_by_lemma(lemma)
+        if original is None:
+            return
         self._refining_lemmas.add(lemma)
         context = getattr(saved, "context", "") or ""
         threading.Thread(
             target=self._auto_refine_worker,
-            args=(lemma, context),
+            args=(lemma, context, original),
             daemon=True,
         ).start()
 
-    def _auto_refine_worker(self, lemma: str, context: str) -> None:
+    def _auto_refine_worker(self, lemma: str, context: str, original) -> None:
         try:
             res_dict = self._explainer.refine_words_batch([(lemma, context)])
             if not isinstance(res_dict, dict):
@@ -1159,20 +1162,20 @@ class Overlay(QWidget):
             if not isinstance(formatted, str) or not formatted.strip():
                 return
             jlpt = str(getattr(entry, "jlpt", "") or "").strip().upper() or "기타"
-            if self._vocab is not None and hasattr(self._vocab, "update_refined_by_lemma"):
-                self._vocab.update_refined_by_lemma(lemma, jlpt, formatted)
-            self._refine_sig.done.emit(lemma, jlpt, formatted.strip())
+            if self._vocab.update_refined_if_unchanged(original, jlpt, formatted):
+                self._refine_sig.done.emit(lemma, context, jlpt, formatted.strip())
         except Exception:  # noqa: BLE001
             pass
         finally:
             self._refining_lemmas.discard(lemma)
 
-    def _on_auto_refine_done(self, lemma: str, jlpt: str, formatted: str) -> None:
-        if self._sentence:
-            self._llm_cache[f"{lemma}|{self._sentence}"] = formatted
+    def _on_auto_refine_done(self, lemma: str, context: str, jlpt: str, formatted: str) -> None:
+        if context:
+            self._llm_cache[f"{lemma}|{context}"] = formatted
         if (
             self._current_saved is not None
             and self._current_saved.lemma == lemma
+            and self._current_saved.context == context
         ):
             self._current_saved.explanation = formatted
             self._current_saved.jlpt = jlpt

@@ -1,4 +1,6 @@
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -8,10 +10,51 @@ from tests.test_ui_fixes import _install_qt_stubs_if_needed
 
 _install_qt_stubs_if_needed()
 
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
 from review.view import ReviewWindow, WordEditDialog  # noqa: E402
 
 
 class TestModernVocabView(unittest.TestCase):
+    def test_anki_sync_runs_in_background_and_blocks_duplicate_requests(self):
+        with patch.dict("os.environ", {"QT_QPA_PLATFORM": "offscreen"}):
+            app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        store = VocabStore(":memory:")
+        started = threading.Event()
+        release = threading.Event()
+        gui_thread = threading.get_ident()
+        worker_ids = []
+
+        def sync():
+            worker_ids.append(threading.get_ident())
+            started.set()
+            release.wait(timeout=2.0)
+            return {"added": 1, "updated": 0, "failed": 0}
+
+        try:
+            window = ReviewWindow(store)
+            with patch.object(store, "sync_ankiconnect", side_effect=sync) as sync_call:
+                try:
+                    window._sync_ankiconnect()
+                    self.assertTrue(started.wait(timeout=2.0))
+                    self.assertNotEqual(worker_ids[0], gui_thread)
+                    self.assertFalse(window._btn_ankiconnect.isEnabled())
+                    self.assertIn("동기화 중", window._count.text())
+                    window._sync_ankiconnect()
+                    sync_call.assert_called_once_with()
+                finally:
+                    release.set()
+                    deadline = time.monotonic() + 2.0
+                    while "추가 1" not in window._count.text() and time.monotonic() < deadline:
+                        app.processEvents()
+                        time.sleep(0.01)
+
+                self.assertTrue(window._btn_ankiconnect.isEnabled())
+                self.assertIn("추가 1", window._count.text())
+                sync_call.assert_called_once_with()
+        finally:
+            store.close()
+
     def test_filter_by_jlpt_tab(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = VocabStore(Path(tmpdir) / "test_view.db")

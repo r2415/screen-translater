@@ -6,6 +6,10 @@
 .claude/
 .superpowers/
 
+# --- Antigravity / MCP 로컬 환경 파일 ---
+.agents/mcp_config.json
+.serena/
+
 # --- python ---
 .venv/
 venv/

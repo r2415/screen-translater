@@ -178,10 +178,13 @@ class _RefineSignal(QObject):
 class ReviewWindow(QWidget):
     """모던 카드 리스트 뷰 및 JLPT 필터를 갖춘 단어장 창."""
 
+    _anki_sync_finished = Signal(str)
+
     def __init__(self, vocab, explainer=None):
         super().__init__()
         self._vocab = vocab
         self._explainer = explainer
+        self._anki_sync_finished.connect(self._on_anki_sync_finished)
         self._is_refining = False
         self._cancel_refine = False
         self._refine_thread: threading.Thread | None = None
@@ -298,8 +301,8 @@ class ReviewWindow(QWidget):
         btn_csv.clicked.connect(self._export_csv)
         btn_anki = QPushButton("Anki 내보내기")
         btn_anki.clicked.connect(self._export_anki)
-        btn_ankiconnect = QPushButton("AnkiConnect 동기화")
-        btn_ankiconnect.clicked.connect(self._sync_ankiconnect)
+        self._btn_ankiconnect = QPushButton("AnkiConnect 동기화")
+        self._btn_ankiconnect.clicked.connect(self._sync_ankiconnect)
 
         top1.addWidget(self._btn_study)
         top1.addWidget(self._search, 1)
@@ -309,7 +312,7 @@ class ReviewWindow(QWidget):
         top1.addWidget(btn_refresh)
         top1.addWidget(btn_csv)
         top1.addWidget(btn_anki)
-        top1.addWidget(btn_ankiconnect)
+        top1.addWidget(self._btn_ankiconnect)
         root.addLayout(top1)
 
         # 정제 진행률 바 영역 (진행 시에만 표시)
@@ -599,18 +602,29 @@ class ReviewWindow(QWidget):
             n = self._vocab.export_anki_tsv(path)
             self._count.setText(f"총 {self._vocab.count()}개 · Anki {n}개 내보냄 → {path}")
 
-    def _sync_ankiconnect(self) -> dict[str, int] | None:
-        if not hasattr(self._vocab, "sync_ankiconnect"):
-            return None
+    def _sync_ankiconnect(self) -> None:
+        if not self._btn_ankiconnect.isEnabled() or not hasattr(self._vocab, "sync_ankiconnect"):
+            return
+        self._btn_ankiconnect.setEnabled(False)
+        self._count.setText("AnkiConnect 동기화 중…")
+        try:
+            threading.Thread(target=self._run_anki_sync, daemon=True).start()
+        except RuntimeError as e:
+            self._on_anki_sync_finished(f"AnkiConnect 동기화 실패: {e}")
+
+    def _run_anki_sync(self) -> None:
         try:
             res = self._vocab.sync_ankiconnect()
-            self._count.setText(
+            status = (
                 f"총 {self._vocab.count()}개 · AnkiConnect 추가 {res['added']} / 갱신 {res['updated']}"
             )
-            return res
         except Exception as e:  # noqa: BLE001
-            self._count.setText(f"AnkiConnect 연결 실패: {e}")
-            return None
+            status = f"AnkiConnect 연결 실패: {e}"
+        self._anki_sync_finished.emit(status)
+
+    def _on_anki_sync_finished(self, status: str) -> None:
+        self._count.setText(status)
+        self._btn_ankiconnect.setEnabled(True)
 
     def keyPressEvent(self, e) -> None:
         if e is not None and hasattr(e, "key") and e.key() == Qt.Key.Key_Escape:
@@ -687,11 +701,10 @@ class ReviewWindow(QWidget):
                             row_id = getattr(r, "id", None)
                         lemma = _get_row_val(r, "lemma")
                         entry = res_dict.get(lemma)
-                        if entry is not None and row_id is not None:
+                        exp = getattr(entry, "formatted_explanation", "")
+                        if row_id is not None and isinstance(exp, str) and exp.strip():
                             jlpt = getattr(entry, "jlpt", "").strip().upper() or "기타"
-                            exp = getattr(entry, "formatted_explanation", "") or ""
-                            if hasattr(self._vocab, "update_refined"):
-                                self._vocab.update_refined(row_id, jlpt, exp)
+                            if self._vocab.update_refined_if_unchanged(r, jlpt, exp):
                                 refined_count += 1
                         processed += 1
                         self._refine_signals.progress.emit(processed, tot)

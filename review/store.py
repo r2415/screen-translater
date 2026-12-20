@@ -264,6 +264,29 @@ class VocabStore:
             self.conn.commit()
             return cur.rowcount > 0
 
+    def update_refined_if_unchanged(self, original: sqlite3.Row, jlpt: str, explanation: str) -> bool:
+        norm_jlpt = (jlpt or "").strip().upper() or "기타"
+        with self._lock:
+            cur = self.conn.execute(
+                """
+                UPDATE saved_words SET jlpt = ?, explanation = ?
+                WHERE id = ? AND lemma = ? AND first_seen IS ?
+                      AND context IS ? AND explanation IS ? AND jlpt IS ?
+                """,
+                (
+                    norm_jlpt,
+                    explanation.strip(),
+                    original["id"],
+                    original["lemma"],
+                    original["first_seen"],
+                    original["context"],
+                    original["explanation"],
+                    original["jlpt"],
+                ),
+            )
+            self.conn.commit()
+            return cur.rowcount > 0
+
     def get_unrefined_words(self, limit: int = 20) -> list[sqlite3.Row]:
         """미정제(JLPT 정보가 없는) 단어 목록을 반환."""
         with self._lock:
@@ -438,6 +461,12 @@ class VocabStore:
                 "SELECT * FROM saved_words WHERE id=?", (row_id,)
             ).fetchone()
 
+    def get_by_lemma(self, lemma: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM saved_words WHERE lemma = ?", (lemma,)
+            ).fetchone()
+
     def get_study_stats(self, now: str | None = None) -> dict[str, int]:
         """단어장 학습 현황 요약(총 단어, 오늘 복습 대상, 중요, 취약 Leech, 장기 기억 완료)."""
         now = now or date.today().isoformat()
@@ -480,6 +509,7 @@ class VocabStore:
 
         notes = []
         fronts = []
+        source_tag = "screen-translater"
         for r in rows:
             lemma = (r["lemma"] or "").strip()
             surface = (r["surface"] or lemma).strip()
@@ -504,7 +534,7 @@ class VocabStore:
                 )
             back_html = "".join(back_parts) or "-"
 
-            tags = ["screen-translater"]
+            tags = [source_tag]
             if jlpt:
                 tags.append(f"JLPT::{jlpt}")
             if pos:
@@ -542,21 +572,32 @@ class VocabStore:
                     {"query": f'deck:"{deck_name}" "{query_front}"'},
                     timeout_sec=timeout_sec,
                 )
-                if existing_ids:
-                    _ankiconnect_invoke(
-                        url,
-                        "updateNoteFields",
-                        {
-                            "note": {
-                                "id": existing_ids[0],
-                                "fields": notes[idx]["fields"],
-                            }
-                        },
-                        timeout_sec=timeout_sec,
-                    )
-                    updated += 1
-                else:
+                if not existing_ids:
                     failed += 1
+                    continue
+                existing_notes = _ankiconnect_invoke(
+                    url, "notesInfo", {"notes": existing_ids}, timeout_sec=timeout_sec
+                )
+                fields = notes[idx]["fields"]
+                candidate_ids = set(existing_ids)
+                matching_ids = [
+                    note["noteId"]
+                    for note in existing_notes
+                    if note.get("noteId") in candidate_ids
+                    and note.get("modelName") == model_name
+                    and source_tag in note.get("tags", [])
+                    and note.get("fields", {}).get("Front", {}).get("value") == fields["Front"]
+                ]
+                if len(matching_ids) != 1:
+                    failed += 1
+                    continue
+                _ankiconnect_invoke(
+                    url,
+                    "updateNoteFields",
+                    {"note": {"id": matching_ids[0], "fields": fields}},
+                    timeout_sec=timeout_sec,
+                )
+                updated += 1
             except Exception:
                 failed += 1
 

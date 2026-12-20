@@ -59,16 +59,18 @@ def speak_japanese(text: str) -> bool:
     def _run():
         try:
             if sys.platform == "win32":
-                escaped = clean.replace("'", "''")
                 ps_cmd = (
                     "Add-Type -AssemblyName System.Speech; "
                     "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
                     "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'ja*' } | Select-Object -First 1; "
                     "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
-                    f"$s.Speak('{escaped}')"
+                    "$reader = [System.IO.StreamReader]::new("
+                    "[Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8); "
+                    "$s.Speak($reader.ReadToEnd())"
                 )
                 subprocess.run(
                     ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                    input=clean.encode("utf-8"),
                     check=False,
                     timeout=10,
                 )

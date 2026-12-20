@@ -380,18 +380,25 @@ def _extract_json_dict(raw: str) -> dict | None:
     return None
 
 
-def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
+def parse_scene_json(raw: str, fallback_sentence: str = "", *, require_sentence: bool = False) -> SceneAnalysis:
     """원샷 JSON 문자열을 SceneAnalysis 로 파싱. 깨진 응답이어도 안전하게 복구."""
     data = _extract_json_dict(raw)
     if data is None:
+        if require_sentence:
+            return SceneAnalysis()
         cleaned = (raw or "").strip()
         if fallback_sentence:
             return SceneAnalysis(sentence=fallback_sentence, translation=cleaned, morphs=[])
         return SceneAnalysis(sentence=cleaned, translation="", morphs=[])
 
-    raw_sentence = str(data.get("sentence") or fallback_sentence or "").replace("\\n", "\n").strip()
+    sentence_value = data.get("sentence")
+    if require_sentence and not isinstance(sentence_value, str):
+        return SceneAnalysis()
+    raw_sentence = str(sentence_value or fallback_sentence or "").replace("\\n", "\n").strip()
     lines = [ln.strip() for ln in raw_sentence.splitlines() if ln.strip()]
     sentence = "\n".join(lines)
+    if require_sentence and not sentence:
+        return SceneAnalysis()
     translation = strip_english_glosses(
         str(data.get("translation") or "").replace("\\n", "\n")
     ).strip()
@@ -645,55 +652,40 @@ class PersistentLLMCache:
             self._conn.close()
 
 
+# Legacy image entries may have serialized invalid API responses as valid scenes.
+_VALIDATED_SCENE_PREFIX = "validated-scene:"
+
+
 class _CachedTextExplainer(Explainer):
     """Gemini / OpenAI 호환 백엔드 공통 캐시·프롬프트·분석 로직."""
 
     def __init__(self):
         self._text_cache = _LRUCache(256)
         self._image_cache = _LRUCache(64)
-        self._image_dhashes: OrderedDict[str, tuple[int, SceneAnalysis]] = OrderedDict()
-        self._dhash_lock = threading.Lock()
         self._persistent_cache: PersistentLLMCache | None = None
 
     def enable_persistent_cache(self, db_path: Path | str) -> PersistentLLMCache:
         self._persistent_cache = PersistentLLMCache(db_path)
         return self._persistent_cache
 
-    def _lookup_cached_scene(self, image, img_hash: str) -> tuple[SceneAnalysis | None, int]:
-        dhash = compute_dhash(image)
+    def _lookup_cached_scene(self, img_hash: str) -> SceneAnalysis | None:
         cached = self._image_cache.get(img_hash)
         if isinstance(cached, SceneAnalysis):
-            return cached, dhash
-        if dhash != 0:
-            with self._dhash_lock:
-                for prev_key, (prev_dh, prev_scene) in reversed(list(self._image_dhashes.items())):
-                    if prev_dh != 0 and hamming_distance(dhash, prev_dh) <= DHASH_MAX_DISTANCE:
-                        self._image_dhashes.move_to_end(prev_key)
-                        self._image_cache.put(img_hash, prev_scene)
-                        return prev_scene, dhash
+            return cached
         if self._persistent_cache is not None:
-            persisted = self._persistent_cache.get_scene(img_hash, dhash=dhash)
+            persisted = self._persistent_cache.get_scene(_VALIDATED_SCENE_PREFIX + img_hash)
             if persisted is not None and (persisted.sentence or persisted.translation):
                 self._image_cache.put(img_hash, persisted)
-                if dhash != 0:
-                    with self._dhash_lock:
-                        self._image_dhashes[img_hash] = (dhash, persisted)
                 self._warm_cache(persisted)
-                return persisted, dhash
-        return None, dhash
+                return persisted
+        return None
 
-    def _store_cached_scene(self, img_hash: str, dhash: int, scene: SceneAnalysis) -> None:
+    def _store_cached_scene(self, image, img_hash: str, scene: SceneAnalysis) -> None:
         if not (scene.sentence or scene.translation):
             return
         self._image_cache.put(img_hash, scene)
-        if dhash != 0:
-            with self._dhash_lock:
-                self._image_dhashes[img_hash] = (dhash, scene)
-                self._image_dhashes.move_to_end(img_hash)
-                while len(self._image_dhashes) > 128:
-                    self._image_dhashes.popitem(last=False)
         if self._persistent_cache is not None:
-            self._persistent_cache.put_scene(img_hash, dhash, scene)
+            self._persistent_cache.put_scene(_VALIDATED_SCENE_PREFIX + img_hash, compute_dhash(image), scene)
 
     @abstractmethod
     def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str: ...
@@ -911,14 +903,14 @@ class GeminiExplainer(_CachedTextExplainer):
 
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
-        cached, dhash = self._lookup_cached_scene(image, img_hash)
+        cached = self._lookup_cached_scene(img_hash)
         if cached is not None:
             return cached
 
         part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
         raw = self._gen([part, ONE_SHOT_VISION_PROMPT], model=self._vision_model, json_mode=True)
-        scene = parse_scene_json(raw)
-        self._store_cached_scene(img_hash, dhash, scene)
+        scene = parse_scene_json(raw, require_sentence=True)
+        self._store_cached_scene(image, img_hash, scene)
         self._warm_cache(scene)
         return scene
 
@@ -927,7 +919,7 @@ class GeminiExplainer(_CachedTextExplainer):
 
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
-        cached, dhash = self._lookup_cached_scene(image, img_hash)
+        cached = self._lookup_cached_scene(img_hash)
         if cached is not None:
             return cached
 
@@ -968,8 +960,8 @@ class GeminiExplainer(_CachedTextExplainer):
         raw = "".join(chunks).strip()
         if not raw:
             return self.analyze_image(image)
-        scene = parse_scene_json(raw)
-        self._store_cached_scene(img_hash, dhash, scene)
+        scene = parse_scene_json(raw, require_sentence=True)
+        self._store_cached_scene(image, img_hash, scene)
         self._warm_cache(scene)
         return scene
 
@@ -1026,7 +1018,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
     def analyze_image(self, image) -> SceneAnalysis:
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
-        cached, dhash = self._lookup_cached_scene(image, img_hash)
+        cached = self._lookup_cached_scene(img_hash)
         if cached is not None:
             return cached
 
@@ -1045,15 +1037,15 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             },
         ]
         raw = self._chat(messages, json_mode=True)
-        scene = parse_scene_json(raw)
-        self._store_cached_scene(img_hash, dhash, scene)
+        scene = parse_scene_json(raw, require_sentence=True)
+        self._store_cached_scene(image, img_hash, scene)
         self._warm_cache(scene)
         return scene
 
     def analyze_image_stream(self, image, on_partial=None) -> SceneAnalysis:
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
-        cached, dhash = self._lookup_cached_scene(image, img_hash)
+        cached = self._lookup_cached_scene(img_hash)
         if cached is not None:
             return cached
         if "_chat" in self.__dict__ or on_partial is None:
@@ -1118,8 +1110,8 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         raw = "".join(chunks).strip()
         if not raw:
             return self.analyze_image(image)
-        scene = parse_scene_json(raw)
-        self._store_cached_scene(img_hash, dhash, scene)
+        scene = parse_scene_json(raw, require_sentence=True)
+        self._store_cached_scene(image, img_hash, scene)
         self._warm_cache(scene)
         return scene
 

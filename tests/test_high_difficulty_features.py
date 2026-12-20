@@ -116,7 +116,36 @@ class AnkiConnectAndLeechTests(unittest.TestCase):
                     elif action == "addNotes":
                         resp = {"result": [101, None], "error": None}
                     elif action == "findNotes":
-                        resp = {"result": [202], "error": None}
+                        resp = {"result": [201, 202, 203], "error": None}
+                    elif action == "notesInfo":
+                        self.assertEqual(params["notes"], [201, 202, 203])
+                        front = calls[1][1]["notes"][1]["fields"]["Front"]
+                        resp = {
+                            "result": [
+                                {
+                                    "noteId": 201,
+                                    "modelName": "Basic",
+                                    "tags": [],
+                                    "fields": {"Front": {"value": front}},
+                                },
+                                {
+                                    "noteId": 202,
+                                    "modelName": "Basic",
+                                    "tags": ["screen-translater"],
+                                    "fields": {"Front": {"value": front}},
+                                },
+                                {
+                                    "noteId": 203,
+                                    "modelName": "Basic",
+                                    "tags": ["screen-translater"],
+                                    "fields": {
+                                        "Front": {"value": front if ambiguous else "散歩"},
+                                        "Back": {"value": front},
+                                    },
+                                },
+                            ],
+                            "error": None,
+                        }
                     elif action == "updateNoteFields":
                         resp = {"result": None, "error": None}
                     else:
@@ -134,12 +163,21 @@ class AnkiConnectAndLeechTests(unittest.TestCase):
 
                     return _Resp()
 
-                with patch("review.store.urllib.request.urlopen", side_effect=_fake_urlopen):
-                    summary = store.sync_ankiconnect(deck_name="JPDeck")
+                for ambiguous in (False, True):
+                    with self.subTest(ambiguous=ambiguous):
+                        calls.clear()
+                        with patch("review.store.urllib.request.urlopen", side_effect=_fake_urlopen):
+                            summary = store.sync_ankiconnect(deck_name="JPDeck")
 
-                self.assertEqual(summary, {"added": 1, "updated": 1, "failed": 0})
-                actions = [a for a, _ in calls]
-                self.assertEqual(actions, ["createDeck", "addNotes", "findNotes", "updateNoteFields"])
+                        self.assertEqual(
+                            summary, {"added": 1, "updated": int(not ambiguous), "failed": int(ambiguous)}
+                        )
+                        actions = [action for action, _ in calls]
+                        expected = ["createDeck", "addNotes", "findNotes", "notesInfo"]
+                        if not ambiguous:
+                            expected.append("updateNoteFields")
+                            self.assertEqual(calls[-1][1]["note"]["id"], 202)
+                        self.assertEqual(actions, expected)
             finally:
                 store.close()
 
@@ -176,6 +214,41 @@ class AnkiConnectAndLeechTests(unittest.TestCase):
 
 
 class AutoWatchAndDragSelectionTests(unittest.TestCase):
+    def test_auto_watch_retries_unchanged_frame_once_after_failure(self) -> None:
+        from PySide6.QtCore import QRect
+        from main import AUTO_WATCH_INTERVAL_MS, Bridge, CaptureCoordinator
+
+        image = _make_sample_text_box_image()
+        rect = QRect(0, 0, 240, 80)
+        overlay = MagicMock()
+        overlay._last_anchor_rect = rect
+        now = [0.0]
+        coord = CaptureCoordinator(
+            overlay,
+            MagicMock(),
+            None,
+            Bridge(),
+            capture_rect_fn=lambda target: (image, target),
+            clock=lambda: now[0],
+        )
+        coord.set_auto_watch(True)
+
+        with patch("main.threading.Thread"), patch("main.QApplication.processEvents"):
+            self.assertTrue(coord.poll_watch_region())
+            first_request = coord.req_id
+            coord.on_capture_failed(first_request, "")
+            self.assertFalse(coord.poll_watch_region())
+
+            now[0] += AUTO_WATCH_INTERVAL_MS / 1000
+            self.assertTrue(coord.poll_watch_region())
+            self.assertGreater(coord.req_id, first_request)
+            coord.on_capture_failed(first_request, "")
+            self.assertTrue(coord.busy)
+            coord.on_capture_failed(coord.req_id, "")
+
+            now[0] += 10
+            self.assertFalse(coord.poll_watch_region())
+
     def test_overlay_auto_watch_toggle_and_drag_range_selection(self) -> None:
         from PySide6.QtCore import QRect, Qt
 
@@ -246,36 +319,45 @@ class PerceptualDHashAndPersistentCacheTests(unittest.TestCase):
         self.assertNotEqual(dh1, 0)
         self.assertLessEqual(hamming_distance(dh1, dh2), 4)
 
-    def test_explainer_dhash_near_duplicate_hit_and_persistent_sqlite_cache(self) -> None:
+    def test_similar_dialogue_images_are_analyzed_separately(self) -> None:
         img1 = _make_sample_text_box_image(cursor_color=10)
-        img2 = _make_sample_text_box_image(cursor_color=250)
+        img2 = img1.copy()
+        ImageDraw.Draw(img2).line((38, 19, 38, 32), fill=(20, 24, 38), width=3)
+        self.assertNotEqual(compute_dhash(img1), 0)
+        self.assertLessEqual(hamming_distance(compute_dhash(img1), compute_dhash(img2)), 4)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            db_path = Path(tmpdir) / "llm_cache.db"
-            with patch.dict(sys.modules, _fake_google_modules()):
-                expl1 = GeminiExplainer(api_key="k", model="m")
-                p1 = expl1.enable_persistent_cache(db_path)
-                expl1._gen = MagicMock(
-                    return_value='{"sentence":"大丈夫だ","translation":"괜찮아","words":[{"s":"大丈夫","l":"大丈夫","r":"だいじょうぶ","p":"形状詞","m":"괜찮음","j":"N4"}]}'
-                )
-                s1 = expl1.analyze_image(img1)
-                self.assertEqual(s1.sentence, "大丈夫だ")
-                self.assertEqual(expl1._gen.call_count, 1)
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent), tempfile.TemporaryDirectory() as tmpdir:
+                with patch.dict(sys.modules, _fake_google_modules()):
+                    db_path = Path(tmpdir) / "llm_cache.db"
+                    explainer = GeminiExplainer(api_key="k", model="m")
+                    if persistent:
+                        cache = explainer.enable_persistent_cache(db_path)
+                    explainer._gen = MagicMock(return_value=json.dumps({
+                        "sentence": "大丈夫だ",
+                        "translation": "괜찮아",
+                        "words": [{"s": "大丈夫", "l": "大丈夫", "m": "괜찮음"}],
+                    }))
+                    try:
+                        self.assertEqual(explainer.analyze_image(img1).translation, "괜찮아")
+                    finally:
+                        if persistent:
+                            cache.close()
 
-                # Near-duplicate in-memory dHash hit (no second API call)
-                s2 = expl1.analyze_image(img2)
-                self.assertEqual(s2.translation, "괜찮아")
-                self.assertEqual(expl1._gen.call_count, 1)
-                p1.close()
-
-                # New instance reading same SQLite persistent cache hits 0 API calls
-                expl2 = GeminiExplainer(api_key="k", model="m")
-                p2 = expl2.enable_persistent_cache(db_path)
-                expl2._gen = MagicMock(side_effect=AssertionError("should load from PersistentLLMCache"))
-                s3 = expl2.analyze_image(img2)
-                self.assertEqual(s3.sentence, "大丈夫だ")
-                self.assertEqual(expl2.explain("大丈夫", "大丈夫だ"), "괜찮음")
-                p2.close()
+                    if persistent:
+                        explainer = GeminiExplainer(api_key="k", model="m")
+                        cache = explainer.enable_persistent_cache(db_path)
+                    explainer._gen = MagicMock(return_value='{"sentence":"大変だ","translation":"큰일이야"}')
+                    try:
+                        self.assertEqual(explainer.analyze_image(img1.copy()).translation, "괜찮아")
+                        if persistent:
+                            self.assertEqual(explainer.explain("大丈夫", "大丈夫だ"), "괜찮음")
+                        self.assertEqual(explainer.analyze_image(img2).translation, "큰일이야")
+                        self.assertEqual(explainer.analyze_image(img2.copy()).translation, "큰일이야")
+                        self.assertEqual(explainer._gen.call_count, 1)
+                    finally:
+                        if persistent:
+                            cache.close()
 
 
 class PaginationAndInPlaceEditTests(unittest.TestCase):

@@ -213,8 +213,14 @@ class CaptureCoordinator:
         self._last_capture_cancel_ts: float | None = None
         self.busy = False
         self.req_id = 0
+        self._analysis_lock = threading.Lock()
+        self._analysis_running = False
+        self._pending_analysis = None
         self.auto_watch_enabled = False
         self._last_watch_dhash: int | None = None
+        self._watch_request_id: int | None = None
+        self._watch_retry_at: float | None = None
+        self._watch_retried = False
 
         self.bridge.partial_result.connect(self.on_partial_result)
         self.bridge.result.connect(self.on_result)
@@ -295,9 +301,12 @@ class CaptureCoordinator:
         self.auto_watch_enabled = bool(enabled)
         if not self.auto_watch_enabled:
             self._last_watch_dhash = None
+            self._watch_request_id = None
+            self._watch_retry_at = None
+            self._watch_retried = False
 
     def poll_watch_region(self) -> bool:
-        """고정 대사창 영역을 주기 폴링해 화면 변화(dHash 차이)가 있을 때만 자동 재번역."""
+        """화면이 바뀌거나 직전 화면의 재시도 시간이 되면 자동으로 분석한다."""
         if not self.auto_watch_enabled or self.busy:
             return False
         target = getattr(self.overlay, "_last_anchor_rect", None)
@@ -311,37 +320,64 @@ class CaptureCoordinator:
             return False
         image, rect = res
         cur_dhash = compute_dhash(image)
-        if (
+        same_frame = (
             self._last_watch_dhash is not None
             and hamming_distance(cur_dhash, self._last_watch_dhash) < AUTO_WATCH_DIFF_THRESHOLD
+        )
+        if same_frame and (
+            self._watch_retry_at is None or self._clock() < self._watch_retry_at
         ):
             return False
         self._last_watch_dhash = cur_dhash
+        self._watch_retried = same_frame
+        self._watch_retry_at = None
         self.busy = True
-        self._start_analysis(image, rect)
+        self._start_analysis(image, rect, auto_watch=True)
         return True
 
-    def _start_analysis(self, image, rect) -> None:
+    def _start_analysis(self, image, rect, *, auto_watch: bool = False) -> None:
         self.req_id += 1
         current_id = self.req_id
+        self._watch_request_id = current_id if auto_watch else None
         self.overlay.show_loading(rect)
         QApplication.processEvents()
-        threading.Thread(
-            target=self._ocr_worker,
-            args=(current_id, image, rect),
-            daemon=True,
-        ).start()
+        try:
+            with self._analysis_lock:
+                if current_id != self.req_id:
+                    return
+                self._pending_analysis = (current_id, image, rect)
+                if not self._analysis_running:
+                    threading.Thread(target=self._drain_analysis, daemon=True).start()
+                    self._analysis_running = True
+        except RuntimeError as e:
+            with self._analysis_lock:
+                self._pending_analysis = None
+            self.on_capture_failed(current_id, str(e))
+
+    def _drain_analysis(self) -> None:
+        while True:
+            with self._analysis_lock:
+                request = self._pending_analysis
+                self._pending_analysis = None
+                if request is None:
+                    self._analysis_running = False
+                    return
+            self._ocr_worker(*request)
 
     def _ocr_worker(self, req_id: int, image, rect) -> None:
+        def _is_cancelled() -> bool:
+            return req_id != self.req_id
+
         def _on_partial(sent: str, trans: str) -> None:
-            if req_id == self.req_id and (sent or trans):
+            if not _is_cancelled() and (sent or trans):
                 self.bridge.partial_result.emit(req_id, sent, trans, rect)
 
         try:
             text, morphs, translation = _analyze_capture(
-                image, self.ocr, self.explainer, self._one_shot, on_partial=_on_partial
+                image, self.ocr, self.explainer, self._one_shot,
+                on_partial=_on_partial, is_cancelled=_is_cancelled,
             )
-            if req_id != self.req_id:
+            if _is_cancelled():
                 return
             if not text.strip():
                 self.bridge.capture_failed.emit(req_id, "")
@@ -368,12 +404,16 @@ class CaptureCoordinator:
                     daemon=True,
                 ).start()
         except Exception as e:  # noqa: BLE001
-            traceback.print_exc()
-            self.bridge.capture_failed.emit(req_id, str(e))
+            if not _is_cancelled():
+                traceback.print_exc()
+                self.bridge.capture_failed.emit(req_id, str(e))
 
     def on_cancelled(self) -> None:
         """로딩 중 사용자가 Esc로 취소한 즉시 busy 잠금을 풀고 진행 중 요청 무효화."""
-        self.req_id += 1
+        with self._analysis_lock:
+            self.req_id += 1
+            self._pending_analysis = None
+        self._watch_request_id = None
         self.busy = False
 
     def on_partial_result(self, req_id: int, sentence: str, translation: str, rect) -> None:
@@ -385,6 +425,7 @@ class CaptureCoordinator:
     def on_result(self, req_id: int, text: str, morphs, rect, translation: str) -> None:
         if req_id != self.req_id:
             return
+        self._watch_request_id = None
         try:
             self.overlay.show_result(text, morphs, rect, translation=translation)
         finally:
@@ -393,6 +434,10 @@ class CaptureCoordinator:
     def on_capture_failed(self, req_id: int, msg: str) -> None:
         if req_id != self.req_id:
             return
+        if req_id == self._watch_request_id:
+            self._watch_request_id = None
+            if not self._watch_retried:
+                self._watch_retry_at = self._clock() + AUTO_WATCH_INTERVAL_MS / 1000
         if msg:
             print(f"캡처/인식 실패: {msg}", file=sys.stderr)
         self.overlay.hide()
@@ -433,7 +478,7 @@ def _setup_tray(app: QApplication, overlay: Overlay, bridge: Bridge, open_review
         return None
 
 
-def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None):
+def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, is_cancelled=lambda: False):
     """워커 스레드용 분석 파이프라인: (text, morphs, translation) 반환.
 
     1순위: one_shot=True 이고 explainer 가 있으면 analyze_image_stream(또는 analyze_image)
@@ -441,25 +486,34 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None):
     2순위: 비전 원샷이 실패하거나 텍스트 전용 백엔드면 ocr.ocr(image) 로 원문을 읽은 뒤,
           one_shot 텍스트 분석(analyze_text) 또는 로컬 fugashi tokenize(text) 로 폴백한다.
     """
+    if is_cancelled():
+        return "", [], ""
+
     if one_shot and explainer is not None:
         try:
             if on_partial is not None and isinstance(explainer, Explainer):
                 scene = explainer.analyze_image_stream(image, on_partial=on_partial)
             else:
                 scene = explainer.analyze_image(image)
+            if is_cancelled():
+                return "", [], ""
             if scene and scene.sentence.strip():
                 morphs = scene.morphs if scene.morphs else tokenize(scene.sentence)
                 return scene.sentence, morphs, scene.translation
         except Exception as e:  # noqa: BLE001
             print(f"원샷 비전 분석 실패 → OCR 폴백 전환: {e}", file=sys.stderr)
 
+    if is_cancelled():
+        return "", [], ""
     text = (ocr.ocr(image) or "").strip()
-    if not text:
+    if not text or is_cancelled():
         return "", [], ""
 
     if one_shot and explainer is not None:
         try:
             scene = explainer.analyze_text(text)
+            if is_cancelled():
+                return "", [], ""
             if scene:
                 final_text = scene.sentence.strip() or text
                 morphs = scene.morphs if scene.morphs else tokenize(final_text)
@@ -467,6 +521,8 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None):
         except Exception as e:  # noqa: BLE001
             print(f"원샷 텍스트 분석 실패 → 로컬 형태소 분석 폴백: {e}", file=sys.stderr)
 
+    if is_cancelled():
+        return "", [], ""
     return text, tokenize(text), ""
 
 

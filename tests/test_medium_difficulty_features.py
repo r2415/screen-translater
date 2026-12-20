@@ -19,6 +19,7 @@ from llm.backend import (  # noqa: E402
     Explainer,
     GeminiExplainer,
     GeminiFallbackExplainer,
+    SceneAnalysis,
     _CachedTextExplainer,
     _SharedKeyState,
     build_explainer,
@@ -115,6 +116,22 @@ class StudyModeAndTtsTests(unittest.TestCase):
 
     def test_speak_japanese_returns_false_when_empty(self) -> None:
         self.assertFalse(speak_japanese("   "))
+
+    def test_speak_japanese_passes_windows_text_through_stdin(self) -> None:
+        spoken = "‘こんにちは’\n'またね'"
+        with (
+            patch("review.study.sys.platform", "win32"),
+            patch("review.study.threading.Thread") as thread,
+            patch("review.study.subprocess.run") as run,
+        ):
+            self.assertTrue(speak_japanese(spoken))
+            thread.call_args.kwargs["target"]()
+
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        self.assertNotIn("こんにちは", command[-1])
+        self.assertNotIn("またね", command[-1])
+        self.assertEqual(run.call_args.kwargs.get("input"), spoken.encode("utf-8"))
 
     def test_review_session_modes_and_tts_shortcuts(self) -> None:
         from PySide6.QtCore import Qt
@@ -267,6 +284,24 @@ class StreamingTranslationTests(unittest.TestCase):
         self.assertEqual(scene.sentence, "猫")
         self.assertEqual(scene.translation, "고양이")
         self.assertTrue(any(tr == "고양이" for _, tr in seen))
+
+    def test_truncated_vision_stream_uses_ocr_and_is_not_cached(self) -> None:
+        from main import _analyze_capture
+
+        image = Image.new("RGB", (50, 50), "white")
+        chunks = ['{"sentence": "不完全", "translation": "중간']
+        ocr = MagicMock()
+        ocr.ocr.return_value = "猫"
+
+        with patch.dict(sys.modules, _fake_google_modules(chunks)), patch("main.tokenize", return_value=[]):
+            explainer = GeminiExplainer(api_key="k", model="m")
+            with patch.object(explainer, "analyze_text", return_value=SceneAnalysis(sentence="猫")):
+                sentence, _, _ = _analyze_capture(image, ocr, explainer, True, on_partial=MagicMock())
+
+            self.assertEqual(sentence, "猫")
+            ocr.ocr.assert_called_once_with(image)
+            chunks[:] = ['{"sentence":"犬","translation":"개"}']
+            self.assertEqual(explainer.analyze_image_stream(image).sentence, "犬")
 
     @patch.dict("sys.modules", {"pynput": MagicMock(), "pynput.keyboard": MagicMock()})
     def test_capture_coordinator_forwards_partial_result(self) -> None:

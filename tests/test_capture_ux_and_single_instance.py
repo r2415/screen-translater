@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 import types
 import unittest
@@ -127,6 +128,62 @@ class CaptureUxAndSingleInstanceTests(unittest.TestCase):
         coord.on_escape()
         self.assertFalse(ov.isVisible())
         ov.close()
+
+    def test_cancelled_capture_skips_fallback_and_keeps_only_latest_recapture(self) -> None:
+        initial_started = threading.Event()
+        release_initial = threading.Event()
+        latest_started = threading.Event()
+        overlay = MagicMock()
+        bridge = Bridge()
+        ocr = MagicMock()
+        explainer = MagicMock()
+        rect = QRect(0, 0, 200, 60)
+        images = iter(("initial", "cancelled", "latest"))
+
+        def analyze_image(image):
+            if image == "initial":
+                initial_started.set()
+                release_initial.wait(3.0)
+                return None
+            if image == "latest":
+                latest_started.set()
+            return types.SimpleNamespace(sentence=image, morphs=[], translation="번역")
+
+        explainer.analyze_image.side_effect = analyze_image
+        coord = CaptureCoordinator(
+            overlay,
+            ocr,
+            explainer,
+            bridge,
+            capture_rect_fn=lambda target: (next(images), target),
+            one_shot=True,
+        )
+
+        with patch("main.tokenize", return_value=[]):
+            try:
+                coord.do_recapture(rect)
+                self.assertTrue(initial_started.wait(2.0))
+                for _ in range(2):
+                    coord.on_cancelled()
+                    self.assertFalse(coord.busy)
+                    coord.do_recapture(rect)
+                self.assertFalse(latest_started.wait(0.1))
+            finally:
+                release_initial.set()
+
+            self.assertTrue(latest_started.wait(2.0))
+            deadline = time.monotonic() + 2.0
+            while not overlay.show_result.called and time.monotonic() < deadline:
+                self._app.processEvents()
+                time.sleep(0.01)
+
+        self.assertEqual(
+            [call.args[0] for call in explainer.analyze_image.call_args_list],
+            ["initial", "latest"],
+        )
+        ocr.ocr.assert_not_called()
+        overlay.show_result.assert_called_once_with("latest", [], rect, translation="번역")
+        self.assertFalse(coord.busy)
 
     def test_region_selector_focus_policy_esc_cancel_and_reentrancy_guard(self) -> None:
         dummy_screen = _DummyScreen()

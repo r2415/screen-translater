@@ -251,7 +251,7 @@ class KoreanOnlyOutputTests(unittest.TestCase):
         ov._current_saved.gloss = "betrayal"
         ov.update_prefetched_explanations("裏", {"裏": "안쪽"})
         self.assertEqual(ov._d_llm.text(), "안쪽")
-        ov._on_auto_refine_done("裏", "N3", RefinedEntry(jlpt="N3", meaning="안쪽").formatted_explanation)
+        ov._on_auto_refine_done("裏", "裏", "N3", RefinedEntry(jlpt="N3", meaning="안쪽").formatted_explanation)
         self.assertEqual(ov._d_llm.text(), "[핵심] 안쪽")
         ov.close()
 

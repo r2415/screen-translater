@@ -2,18 +2,89 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from tests.test_ui_fixes import _install_qt_stubs_if_needed
 
 _install_qt_stubs_if_needed()
 
+from PySide6.QtWidgets import QApplication
+
+from morph.tokenizer import Morpheme
 from review.store import Saved, VocabStore
 from review.study import ReviewSession
 from review.view import ReviewWindow
+from ui.overlay import Overlay
 
 
 class TestAutoRefinePipeline(unittest.TestCase):
+    def test_auto_refine_keeps_explanation_in_original_sentence(self):
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        store = VocabStore(":memory:")
+        try:
+            explainer = MagicMock()
+            refined = "[핵심] 첫 문장의 설명"
+            other = "[핵심] 둘째 문장의 설명"
+            explainer.refine_words_batch.return_value = {
+                "猫": MagicMock(jlpt="N5", formatted_explanation=refined),
+            }
+            overlay = Overlay(explainer=explainer, vocab=store)
+            first = Morpheme(surface="猫", lemma="猫", reading="ねこ", pos="名詞", meaning="[핵심] 고양이")
+            second = Morpheme(surface="猫", lemma="猫", reading="ねこ", pos="名詞", meaning=other)
+
+            with patch("ui.overlay.threading.Thread") as thread:
+                overlay.show_result("猫がいる。", [first], None, translation="고양이가 있다.")
+                overlay._on_chip_clicked(first)
+                overlay._on_add_clicked()
+                thread.assert_called_once()
+                worker = thread.call_args.kwargs
+
+                overlay.show_result("猫を見た。", [second], None, translation="고양이를 봤다.")
+                overlay._on_chip_clicked(second)
+                worker["target"](*worker["args"])
+
+            app.processEvents()
+            self.assertEqual(overlay._current_saved.explanation, other)
+            self.assertEqual(overlay._d_llm.text(), other)
+            self.assertEqual(overlay._llm_cache["猫|猫を見た。"], other)
+            self.assertEqual(overlay._llm_cache["猫|猫がいる。"], refined)
+            self.assertEqual(store.get_by_lemma("猫")["explanation"], refined)
+        finally:
+            store.close()
+
+    def test_pending_refinement_preserves_manual_edit(self):
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        for refine_on_save in (False, True):
+            with self.subTest(refine_on_save=refine_on_save):
+                store = VocabStore(":memory:")
+                try:
+                    saved = Saved(lemma="猫", surface="猫", explanation="고양이", context="猫がいる。")
+                    store.save(saved)
+                    row_id = store.all()[0]["id"]
+                    explainer = MagicMock()
+
+                    def refine(_items):
+                        store.update_word(row_id, explanation="직접 쓴 설명", context="猫を見た。")
+                        return {"猫": MagicMock(jlpt="N5", formatted_explanation="[핵심] 이전 설명")}
+
+                    explainer.refine_words_batch.side_effect = refine
+                    with patch("review.view.threading.Thread") as thread:
+                        if refine_on_save:
+                            widget = Overlay(explainer=explainer, vocab=store)
+                            widget._maybe_auto_refine_saved(saved)
+                        else:
+                            widget = ReviewWindow(store, explainer=explainer)
+                            widget.start_auto_refine()
+                        thread.call_args.kwargs["target"](*thread.call_args.kwargs.get("args", ()))
+
+                    app.processEvents()
+                    row = store.get_by_id(row_id)
+                    self.assertEqual(row["explanation"], "직접 쓴 설명")
+                    self.assertEqual(row["context"], "猫を見た。")
+                    self.assertEqual(row["jlpt"], "")
+                finally:
+                    store.close()
+
     def test_window_show_triggers_background_refine_when_unrefined_exists(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = VocabStore(Path(tmpdir) / "test_auto.db")
@@ -173,6 +244,32 @@ class TestAutoRefinePipeline(unittest.TestCase):
                     self.assertTrue(rows[w]["explanation"].startswith("원래설명"))
             finally:
                 store.close()
+
+    def test_batch_refinement_preserves_explanations_when_response_is_blank(self):
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        store = VocabStore(":memory:")
+        try:
+            store.save(Saved(lemma="猫", surface="猫", explanation="고양이"))
+            store.save(Saved(lemma="犬", surface="犬", explanation="개"))
+            explainer = MagicMock()
+            explainer.refine_words_batch.return_value = {
+                "猫": MagicMock(jlpt="N5", formatted_explanation=""),
+                "犬": MagicMock(jlpt="N5", formatted_explanation=" \t\n"),
+            }
+
+            win = ReviewWindow(store, explainer=explainer)
+            win.start_auto_refine()
+            win._refine_thread.join(timeout=2.0)
+            self.assertFalse(win._refine_thread.is_alive())
+            app.processEvents()
+
+            rows = {row["lemma"]: row for row in store.get_unrefined_words()}
+            self.assertEqual(
+                {lemma: row["explanation"] for lemma, row in rows.items()},
+                {"猫": "고양이", "犬": "개"},
+            )
+        finally:
+            store.close()
 
     def test_empty_jlpt_refined_defaults_to_other(self):
         with tempfile.TemporaryDirectory() as tmpdir:
