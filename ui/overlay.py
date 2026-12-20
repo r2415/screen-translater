@@ -1134,11 +1134,6 @@ class Overlay(QWidget):
         lemma = (getattr(saved, "lemma", "") or "").strip()
         if not lemma or lemma in self._refining_lemmas:
             return
-        exp = getattr(saved, "explanation", "") or ""
-        jlpt = (getattr(saved, "jlpt", "") or "").strip()
-        is_structured = any(tag in exp for tag in ("[핵심]", "[문맥]", "[한자]"))
-        if is_structured and jlpt:
-            return
         original = self._vocab.get_by_lemma(lemma)
         if original is None:
             return
@@ -1147,6 +1142,16 @@ class Overlay(QWidget):
                 return
         except (KeyError, IndexError, TypeError):
             pass
+        try:
+            orig_exp = str(original["explanation"] or "")
+        except (KeyError, IndexError, TypeError):
+            orig_exp = getattr(saved, "explanation", "") or ""
+        try:
+            orig_jlpt = str(original["jlpt"] or "").strip()
+        except (KeyError, IndexError, TypeError):
+            orig_jlpt = (getattr(saved, "jlpt", "") or "").strip()
+        if self._is_detailed_explanation(orig_exp) and orig_jlpt:
+            return
         self._refining_lemmas.add(lemma)
         context = getattr(saved, "context", "") or ""
         threading.Thread(

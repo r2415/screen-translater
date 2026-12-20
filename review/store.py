@@ -188,9 +188,25 @@ class VocabStore:
     def _migrate(self) -> None:
         """기존 DB에 SRS 컬럼이 없으면 추가(멱등). 기존 행·데이터 보존."""
         have = {r["name"] for r in self.conn.execute("PRAGMA table_info(saved_words)")}
+        added_manual_edited = False
         for name, decl in _SRS_COLUMNS:
             if name not in have:
                 self.conn.execute(f"ALTER TABLE saved_words ADD COLUMN {name} {decl}")
+                if name == "manual_edited":
+                    added_manual_edited = True
+        if added_manual_edited:
+            # 이전 버전 DB에서 이미 JLPT가 지정된 비구조화 설명은 사용자가 직접 편집했거나
+            # 기존 기준으로 정제 완료된 항목이므로 마이그레이션 직후 자동 정제가 덮어쓰지 않도록 보호한다.
+            self.conn.execute(
+                """
+                UPDATE saved_words
+                SET manual_edited = 1
+                WHERE COALESCE(TRIM(jlpt), '') != ''
+                  AND COALESCE(explanation, '') NOT LIKE '%[핵심]%'
+                  AND COALESCE(explanation, '') NOT LIKE '%[문맥]%'
+                  AND COALESCE(explanation, '') NOT LIKE '%[한자]%'
+                """
+            )
         self.conn.commit()
 
     def save(self, e: Saved, *, overwrite_explanation: bool = False) -> None:
@@ -212,7 +228,7 @@ class VocabStore:
                 is_manual = bool(row["manual_edited"])
                 if overwrite_explanation:
                     final_exp = new_exp or old_exp
-                elif is_manual and old_exp:
+                elif is_manual:
                     final_exp = old_exp
                 elif _is_structured_explanation(old_exp) and not _is_structured_explanation(new_exp):
                     final_exp = old_exp
@@ -337,6 +353,7 @@ class VocabStore:
                 UPDATE saved_words SET jlpt = ?, explanation = ?
                 WHERE id = ? AND lemma = ? AND first_seen IS ?
                       AND context IS ? AND explanation IS ? AND jlpt IS ?
+                      AND COALESCE(manual_edited, 0) = 0
                 """,
                 (
                     norm_jlpt,

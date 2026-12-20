@@ -787,7 +787,11 @@ class _CachedTextExplainer(Explainer):
         if isinstance(cached, SceneAnalysis):
             return cached
         if self._persistent_cache is not None:
-            persisted = self._persistent_cache.get_scene(_VALIDATED_SCENE_PREFIX + img_hash)
+            try:
+                persisted = self._persistent_cache.get_scene(_VALIDATED_SCENE_PREFIX + img_hash)
+            except Exception as e:  # noqa: BLE001
+                print(f"영속 이미지 캐시 조회 실패(무시): {e}", file=sys.stderr)
+                persisted = None
             if persisted is not None and (persisted.sentence or persisted.translation):
                 self._image_cache.put(img_hash, persisted)
                 self._warm_cache(persisted)
@@ -799,7 +803,12 @@ class _CachedTextExplainer(Explainer):
             return
         self._image_cache.put(img_hash, scene)
         if self._persistent_cache is not None:
-            self._persistent_cache.put_scene(_VALIDATED_SCENE_PREFIX + img_hash, compute_dhash(image), scene)
+            try:
+                self._persistent_cache.put_scene(
+                    _VALIDATED_SCENE_PREFIX + img_hash, compute_dhash(image), scene
+                )
+            except Exception as e:  # noqa: BLE001
+                print(f"영속 이미지 캐시 저장 실패(무시): {e}", file=sys.stderr)
 
     @abstractmethod
     def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str: ...
@@ -809,7 +818,11 @@ class _CachedTextExplainer(Explainer):
         if isinstance(cached, str) and cached:
             return cached
         if self._persistent_cache is not None:
-            persisted = self._persistent_cache.get_text(key)
+            try:
+                persisted = self._persistent_cache.get_text(key)
+            except Exception as e:  # noqa: BLE001
+                print(f"영속 텍스트 캐시 조회 실패(무시): {e}", file=sys.stderr)
+                persisted = None
             if persisted:
                 self._text_cache.put(key, persisted)
                 return persisted
@@ -820,7 +833,10 @@ class _CachedTextExplainer(Explainer):
             return
         self._text_cache.put(key, value)
         if self._persistent_cache is not None:
-            self._persistent_cache.put_text(key, value)
+            try:
+                self._persistent_cache.put_text(key, value)
+            except Exception as e:  # noqa: BLE001
+                print(f"영속 텍스트 캐시 저장 실패(무시): {e}", file=sys.stderr)
 
     def explain(self, word: str, sentence: str) -> str:
         cache_key = f"exp:{word}|{sentence}"
@@ -940,19 +956,11 @@ class _CachedTextExplainer(Explainer):
         if not scene.sentence:
             return
         if scene.translation:
-            tr_key = f"tr:{scene.sentence}"
-            self._text_cache.put(tr_key, scene.translation)
-            if self._persistent_cache is not None:
-                self._persistent_cache.put_text(tr_key, scene.translation)
+            self._put_cached_text(f"tr:{scene.sentence}", scene.translation)
         for m in scene.morphs:
             if m.meaning:
-                k1 = f"exp:{m.lemma}|{scene.sentence}"
-                k2 = f"exp:{m.surface}|{scene.sentence}"
-                self._text_cache.put(k1, m.meaning)
-                self._text_cache.put(k2, m.meaning)
-                if self._persistent_cache is not None:
-                    self._persistent_cache.put_text(k1, m.meaning)
-                    self._persistent_cache.put_text(k2, m.meaning)
+                self._put_cached_text(f"exp:{m.lemma}|{scene.sentence}", m.meaning)
+                self._put_cached_text(f"exp:{m.surface}|{scene.sentence}", m.meaning)
 
 
 class GeminiExplainer(_CachedTextExplainer):
@@ -1161,7 +1169,15 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             json_mode=json_mode,
         )
 
-    def _chat(self, messages: list[dict], json_mode: bool = False) -> str:
+    def _chat(
+        self,
+        messages: list[dict],
+        json_mode: bool = False,
+        *,
+        is_cancelled=None,
+    ) -> str:
+        if is_cancelled is not None and is_cancelled():
+            return ""
         payload: dict = {
             "model": self._model,
             "messages": messages,
@@ -1173,6 +1189,8 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         try:
             return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
         except urllib.error.HTTPError as e:
+            if is_cancelled is not None and is_cancelled():
+                return ""
             if json_mode and e.code == 400:
                 payload.pop("response_format", None)
                 return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
@@ -1201,7 +1219,12 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                 ],
             },
         ]
-        raw = self._chat(messages, json_mode=True)
+        if "_chat" in self.__dict__:
+            raw = self._chat(messages, json_mode=True)
+        else:
+            raw = self._chat(messages, json_mode=True, is_cancelled=is_cancelled)
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         scene = parse_scene_json(raw, require_sentence=True)
         self._store_cached_scene(image, img_hash, scene)
         self._warm_cache(scene)
@@ -1216,7 +1239,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         if cached is not None:
             return cached
         if "_chat" in self.__dict__ or on_partial is None:
-            return self.analyze_image(image)
+            return self.analyze_image(image, is_cancelled=is_cancelled)
 
         b64 = base64.b64encode(img_bytes).decode("ascii")
         payload = {
@@ -1276,13 +1299,13 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                 or _is_timeout_or_network_error(e)
             ):
                 raise
-            return self.analyze_image(image)
+            return self.analyze_image(image, is_cancelled=is_cancelled)
 
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
         raw = "".join(chunks).strip()
         if not raw:
-            return self.analyze_image(image)
+            return self.analyze_image(image, is_cancelled=is_cancelled)
         scene = parse_scene_json(raw, require_sentence=True)
         self._store_cached_scene(image, img_hash, scene)
         self._warm_cache(scene)

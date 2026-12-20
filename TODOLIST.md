@@ -1,3 +1,32 @@
+# 공유 작업 목록
+
+Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개발·리뷰 지침은 [AGENTS.md](AGENTS.md)에, 릴리즈 점검은 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)에 있습니다.
+
+## 미해결 리뷰 항목
+
+리뷰 범위는 `2f2d10c..2d2143d`입니다. 이 범위의 릴리즈 회귀 테스트 14개가 통과했으며, 아래 사례는 해당 테스트에서 다루지 않았습니다.
+
+- [x] **P1 · 기존 단어장의 수동 편집 이력 보호** ([review/store.py](review/store.py))
+  이전 버전에서 직접 작성한 비구조화 설명에 JLPT가 있어도 마이그레이션 후 자동 정제 대상으로 선택됩니다. 기존 설명과 등급이 교체되는 것을 임시 단어장 DB로 확인했습니다.
+  - 수정 및 검증: `_migrate()`가 `manual_edited` 컬럼을 최초 추가할 때 기존에 JLPT가 지정된 비구조화 행에 `manual_edited = 1`을 백필하도록 수정. `test_p1_review_1_legacy_db_manual_unstructured_with_jlpt_is_protected_after_migration`으로 마이그레이션 후 자동 정제 제외·재저장 보존·신규 원샷 항목 정제 포함 모두 통과 확인.
+- [x] **P1 · 재저장 시 설명 보호를 후속 정제까지 적용** ([review/store.py](review/store.py), [ui/overlay.py](ui/overlay.py))
+  새 한 줄 요약으로 동일 단어를 재저장하면 후속 자동 정제가 기존 구조화 설명과 등급을 교체합니다. 사용자가 비운 설명도 재저장으로 채워집니다. 두 경우를 각각 재현했습니다.
+  - 수정 및 검증: `Overlay._maybe_auto_refine_saved()`가 입력 `saved`가 아닌 DB 행(`original`)의 구조화 여부·JLPT·`manual_edited`를 검사하도록 수정하고, `VocabStore.save()`가 `is_manual=True`일 때 빈 설명(`""`)도 보존하며 `update_refined_if_unchanged()`에 `COALESCE(manual_edited, 0) = 0` 가드를 추가. `test_p1_review_2_resave_protects_followup_auto_refine_and_cleared_manual_explanation` 통과 확인.
+- [x] **P1 · 영속 캐시 쓰기 오류가 유료 키 전환을 유발하는 문제** ([llm/backend.py](llm/backend.py))
+  무료 백엔드의 정상 응답을 저장할 때 SQLite 쓰기가 실패하면 유료 백엔드를 다시 호출합니다. 읽기 전용 SQLite 연결로 재현했습니다.
+  - 수정 및 검증: `_CachedTextExplainer`의 모든 영속 캐시 조회/쓰기(`_lookup_cached_scene`, `_store_cached_scene`, `_get_cached_text`, `_put_cached_text`, `_warm_cache`)에서 예외를 격리·로깅하도록 수정. 읽기 전용 SQLite 연결을 주입한 `test_p1_review_3_readonly_persistent_cache_write_error_does_not_trigger_paid_fallback`으로 무료 응답 정상 반환 및 유료 백엔드 미호출 확인.
+- [x] **P1 · Esc 취소 후 OpenAI 비전 재전송 차단** ([llm/backend.py](llm/backend.py))
+  비스트리밍 요청 중 취소하고 첫 응답으로 HTTP 400을 받으면 JSON 옵션을 제거해 같은 이미지를 재전송합니다. 모의 HTTP 응답으로 두 번째 호출을 확인했습니다.
+  - 수정 및 검증: `OpenAICompatExplainer._chat()`에 `is_cancelled`를 전달해 첫 요청 전 및 HTTP 400 예외 직후 취소 상태를 확인하고 재전송을 중단하도록 수정(스트리밍 폴백 호출에도 `is_cancelled` 전파). `test_p1_review_4_openai_non_streaming_vision_does_not_retry_http_400_after_cancel` 통과 확인.
+- [ ] **P2 · 오버레이와 감시 영역이 겹칠 때 자동 감시 중단** ([main.py](main.py), [ui/overlay.py](ui/overlay.py))
+  캡처 영역과 오버레이가 계속 겹치면 감시 표시가 켜진 상태로 캡처가 생략됩니다. 헤드리스 Qt에서 실제 위젯과 캡처 호출 횟수로 확인했습니다.
+- [ ] **P2 · 일괄 정제 네트워크 오류 전달** ([llm/backend.py](llm/backend.py), [review/view.py](review/view.py))
+  백엔드가 타임아웃을 빈 응답으로 바꾸면 작업 루프가 남은 청크를 호출하고 오류 안내가 나오지 않습니다. 실제 백엔드에 모의 타임아웃을 주입해 빈 응답을 확인했습니다.
+- [ ] **P2 · 잘못된 핫키의 기본값 충돌 처리** ([main.py](main.py))
+  캡처에 `<alt>+x`를 지정하고 종료 설정에 오타를 넣으면 종료 콜백이 캡처 콜백을 덮어씁니다. 핫키 구성 함수에서 재현했습니다.
+
+## 이전 리뷰 기록
+
 - [P0] review/store.py:170 — 동일 단어 재저장 시 사용자가 편집한 설명 덮어쓰기 (근거: 확정)
   - 발생 시나리오: 단어장에서 설명을 직접 수정한 뒤 동일 표제어를 새 LLM 설명과 함께 재저장.
   - 실제 영향: UPSERT가 기존 설명을 교체해 수동 편집 내용이 유실됩니다.

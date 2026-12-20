@@ -697,6 +697,200 @@ class P1ReleaseFixesTests(unittest.TestCase):
             leftovers = list(tmp.glob(".jamdict.db.*.tmp"))
             self.assertEqual(leftovers, [])
 
+    def test_p1_review_1_legacy_db_manual_unstructured_with_jlpt_is_protected_after_migration(
+        self,
+    ) -> None:
+        import sqlite3
+
+        from review.store import Saved, VocabStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy_with_jlpt.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE saved_words (
+                  id INTEGER PRIMARY KEY,
+                  lemma TEXT UNIQUE,
+                  surface TEXT,
+                  reading TEXT,
+                  pos TEXT,
+                  gloss TEXT,
+                  explanation TEXT,
+                  context TEXT,
+                  seen_count INTEGER DEFAULT 1,
+                  first_seen TEXT,
+                  last_seen TEXT,
+                  starred INTEGER DEFAULT 0,
+                  srs_due TEXT,
+                  srs_interval INTEGER DEFAULT 0,
+                  srs_ease REAL DEFAULT 2.5,
+                  srs_reps INTEGER DEFAULT 0,
+                  srs_lapses INTEGER DEFAULT 0,
+                  jlpt TEXT DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt) "
+                "VALUES ('約束', '約束', '내가 직접 쓴 약속 메모', 'N3')"
+            )
+            conn.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt) "
+                "VALUES ('猫', '猫', '고양이', '')"
+            )
+            conn.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt) "
+                "VALUES ('裏切り', '裏切り', '[핵심] 배신', 'N1')"
+            )
+            conn.commit()
+            conn.close()
+
+            store = VocabStore(db_path)
+            try:
+                # 1) 마이그레이션 후 기존 비구조화+JLPT 항목('約束')은 자동 정제 대상에서 제외
+                unrefined_lemmas = [r["lemma"] for r in store.get_unrefined_words()]
+                self.assertEqual(unrefined_lemmas, ["猫"])
+
+                # 2) 동일 단어 재저장 시에도 기존 설명과 JLPT 보존
+                store.save(
+                    Saved(
+                        lemma="約束",
+                        surface="約束",
+                        explanation="[핵심] 덮어쓰기 시도",
+                        jlpt="N1",
+                    )
+                )
+                row = store.get_by_lemma("約束")
+                self.assertEqual(row["explanation"], "내가 직접 쓴 약속 메모")
+                self.assertEqual(row["jlpt"], "N3")
+
+                # 3) 마이그레이션 이후 새로 저장된 원샷 비구조화+JLPT 단어는 정상적으로 정제 대상에 포함
+                store.save(Saved(lemma="犬", surface="犬", explanation="개", jlpt="N5"))
+                self.assertEqual(
+                    {r["lemma"] for r in store.get_unrefined_words()},
+                    {"猫", "犬"},
+                )
+            finally:
+                store.close()
+
+    def test_p1_review_2_resave_protects_followup_auto_refine_and_cleared_manual_explanation(
+        self,
+    ) -> None:
+        from review.store import Saved, VocabStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "vocab.db")
+            try:
+                # 1) 이미 구조화 + JLPT가 있는 단어를 한 줄 요약으로 재저장해도 후속 자동 정제가 덮어쓰지 않음
+                store.save(
+                    Saved(
+                        lemma="裏切り",
+                        surface="裏切り",
+                        reading="うらぎり",
+                        explanation="[핵심] 배신\n[문맥] 동료를 버림",
+                        jlpt="N1",
+                        context="裏切りは許さない。",
+                    )
+                )
+                explainer = MagicMock()
+                explainer.refine_words_batch.return_value = {
+                    "裏切り": MagicMock(jlpt="N2", formatted_explanation="[핵심] 교체됨")
+                }
+                ov = Overlay(dictionary=None, explainer=explainer, vocab=store)
+                ov._commit_save(
+                    Saved(
+                        lemma="裏切り",
+                        surface="裏切り",
+                        reading="うらぎり",
+                        explanation="배신",
+                        jlpt="",
+                        context="新しい文脈。",
+                    ),
+                    announce=False,
+                )
+                explainer.refine_words_batch.assert_not_called()
+                row = store.get_by_lemma("裏切り")
+                self.assertEqual(row["explanation"], "[핵심] 배신\n[문맥] 동료를 버림")
+                self.assertEqual(row["jlpt"], "N1")
+                ov.close()
+
+                # 2) 사용자가 직접 비운 설명("")은 재저장으로 다시 채워지지 않음
+                store.save(Saved(lemma="約束", surface="約束", explanation="초기 설명"))
+                row_id = store.get_by_lemma("約束")["id"]
+                store.update_word(row_id, explanation="")
+                store.save(Saved(lemma="約束", surface="約束", explanation="새 한 줄 요약"))
+                after = store.get_by_lemma("約束")
+                self.assertEqual(after["explanation"], "")
+            finally:
+                store.close()
+
+    def test_p1_review_3_readonly_persistent_cache_write_error_does_not_trigger_paid_fallback(
+        self,
+    ) -> None:
+        import sqlite3
+        from unittest.mock import patch
+
+        from llm.backend import GeminiFallbackExplainer, OpenAICompatExplainer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "ro_cache.db"
+            free = OpenAICompatExplainer(api_key="free-key", model="m-free")
+            paid = MagicMock()
+            fb = GeminiFallbackExplainer(free, paid)
+            cache = fb.enable_persistent_cache(db_path)
+            try:
+                # 캐시 SQLite 연결을 읽기 전용으로 교체해 쓰기 오류(OperationalError) 재현
+                cache._conn.close()
+                ro_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+                cache._conn = sqlite3.connect(ro_uri, uri=True, check_same_thread=False)
+                cache._conn.row_factory = sqlite3.Row
+
+                with patch("llm.backend.post_openai_chat", return_value="고양이"):
+                    tr = fb.translate("猫")
+                self.assertEqual(tr, "고양이")
+                paid.translate.assert_not_called()
+
+                img = Image.new("RGB", (32, 32), "white")
+                scene_json = '{"sentence":"猫だ","translation":"고양이다","words":[]}'
+                with patch("llm.backend.post_openai_chat", return_value=scene_json):
+                    scene = fb.analyze_image(img)
+                self.assertEqual(scene.sentence, "猫だ")
+                self.assertEqual(scene.translation, "고양이다")
+                paid.analyze_image.assert_not_called()
+            finally:
+                fb.close()
+
+    def test_p1_review_4_openai_non_streaming_vision_does_not_retry_http_400_after_cancel(
+        self,
+    ) -> None:
+        import urllib.error
+        from unittest.mock import patch
+
+        from llm.backend import OpenAICompatExplainer
+
+        expl = OpenAICompatExplainer(api_key="test-key", model="m")
+        img = Image.new("RGB", (32, 32), "white")
+        cancelled = {"v": False}
+        calls = {"n": 0}
+
+        def _fake_post(_url, _key, _payload, _timeout):
+            calls["n"] += 1
+            cancelled["v"] = True
+            raise urllib.error.HTTPError(
+                "https://api.openai.com/v1/chat/completions",
+                400,
+                "Bad Request",
+                hdrs=None,
+                fp=None,
+            )
+
+        with patch("llm.backend.post_openai_chat", side_effect=_fake_post):
+            scene = expl.analyze_image(img, is_cancelled=lambda: cancelled["v"])
+
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(scene.sentence, "")
+
 
 if __name__ == "__main__":
     unittest.main()
