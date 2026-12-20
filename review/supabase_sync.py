@@ -1,0 +1,315 @@
+"""Supabase Auth and PostgREST clients for vocabulary synchronization."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from config import APP_DIR, is_supabase_configured
+from review.store import _SYNC_COLUMNS, _atomic_write_text, local_iso_to_utc
+
+
+class SupabaseSyncError(RuntimeError):
+    pass
+
+
+class SupabaseAuthError(SupabaseSyncError):
+    pass
+
+
+class SupabaseUserMismatchError(SupabaseSyncError):
+    def __init__(self):
+        super().__init__("이 단어장은 다른 Supabase 계정에 연결되어 있습니다.")
+
+
+def validate_supabase_url(raw_url: str) -> str:
+    cleaned = raw_url.strip().rstrip("/")
+    error = "SUPABASE_URL에 유효한 HTTPS 주소 또는 루프백 HTTP 주소를 입력하세요."
+    if re.search(r"[\s\x00-\x1f\x7f\\?#]", cleaned):
+        raise ValueError(error)
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        raise ValueError(error) from None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or not re.fullmatch(r"(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:.]+\])(?::[0-9]+)?", parsed.netloc)
+        or port == 0
+        or (parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"})
+    ):
+        raise ValueError(error)
+    return parsed._replace(scheme=parsed.scheme.lower(), netloc=parsed.netloc.lower()).geturl()
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(req.full_url, code, "Supabase redirects are disabled", headers, fp)
+
+
+def _make_opener(url):
+    # A loopback HTTP URL must connect directly to the local development server.
+    if url.startswith("http://"):
+        return build_opener(ProxyHandler({}), _NoRedirectHandler)
+    return build_opener(_NoRedirectHandler)
+
+
+def _env_seconds(source, key, default, *, allow_zero=False):
+    try:
+        value = float(source.get(key, ""))
+    except (ValueError, TypeError):
+        return default
+    return value if math.isfinite(value) and (value > 0 or (allow_zero and value == 0)) else default
+
+
+@dataclass(frozen=True)
+class SupabaseConfig:
+    url: str
+    anon_key: str = field(repr=False)
+    email: str = field(repr=False)
+    password: str = field(repr=False)
+    debounce_sec: float = 2.0
+    timeout_sec: float = 15.0
+    session_path: Path = APP_DIR / "supabase_session.json"
+
+    def __post_init__(self):
+        object.__setattr__(self, "url", validate_supabase_url(self.url))
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> SupabaseConfig | None:
+        source = os.environ if env is None else env
+        if not is_supabase_configured(source):
+            return None
+        return cls(
+            source["SUPABASE_URL"].strip(),
+            source["SUPABASE_ANON_KEY"].strip(),
+            source["SUPABASE_EMAIL"].strip(),
+            source["SUPABASE_PASSWORD"].strip(),
+            debounce_sec=_env_seconds(source, "SUPABASE_SYNC_DEBOUNCE_SEC", 2.0, allow_zero=True),
+            timeout_sec=_env_seconds(source, "SUPABASE_TIMEOUT_SEC", 15.0),
+        )
+
+
+class _HTTPStatus(SupabaseSyncError):
+    def __init__(self, code: int):
+        self.code = code
+        super().__init__(f"Supabase 요청 실패 (HTTP {code}).")
+
+
+def _request_json(config, opener, path, *, payload=None, headers=None):
+    request_headers = {"apikey": config.anon_key, "Accept": "application/json", **(headers or {})}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request_headers["Content-Type"] = "application/json"
+    try:
+        request = Request(config.url + path, data=data, headers=request_headers)
+        with opener.open(request, timeout=config.timeout_sec) as response:
+            body = response.read()
+    except HTTPError as exc:
+        exc.close()
+        raise _HTTPStatus(exc.code) from None
+    except (OSError, ValueError):
+        raise SupabaseSyncError("Supabase 서버에 연결할 수 없습니다.") from None
+    try:
+        return json.loads(body) if body else None
+    except (ValueError, UnicodeError):
+        raise SupabaseSyncError("Supabase 응답 형식이 올바르지 않습니다.") from None
+
+
+def _valid_session(session):
+    return (
+        isinstance(session, dict)
+        and all(isinstance(session.get(key), str) and session[key].strip()
+                for key in ("user_id", "access_token", "refresh_token"))
+        and isinstance(session.get("expires_at"), (int, float))
+        and math.isfinite(session["expires_at"])
+    )
+
+
+class SupabaseAuthClient:
+    def __init__(self, config: SupabaseConfig, opener=None, clock=time.time):
+        self._config = config
+        self._opener = opener if opener is not None else _make_opener(config.url)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._session = self._load_session()
+
+    def _load_session(self):
+        try:
+            session = json.loads(self._config.session_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if (
+            _valid_session(session)
+            and session.get("supabase_url") == self._config.url
+            and session.get("email") == self._config.email
+        ):
+            return session
+        return None
+
+    def _grant(self, grant_type, payload):
+        try:
+            response = _request_json(
+                self._config, self._opener, f"/auth/v1/token?grant_type={grant_type}",
+                payload=payload,
+            )
+        except _HTTPStatus as exc:
+            if exc.code in {400, 401, 403}:
+                raise SupabaseAuthError("Supabase 인증에 실패했습니다.") from None
+            raise
+        if not isinstance(response, dict) or not isinstance(response.get("user"), dict):
+            raise SupabaseAuthError("Supabase 인증 응답이 올바르지 않습니다.")
+        expires_at = response.get("expires_at")
+        if expires_at is None and isinstance(response.get("expires_in"), (int, float)):
+            expires_at = self._clock() + response["expires_in"]
+        session = {
+            "supabase_url": self._config.url,
+            "email": self._config.email,
+            "user_id": response["user"].get("id"),
+            "access_token": response.get("access_token"),
+            "refresh_token": response.get("refresh_token"),
+            "expires_at": expires_at,
+        }
+        if not _valid_session(session) or expires_at <= self._clock():
+            raise SupabaseAuthError("Supabase 인증 응답이 올바르지 않습니다.")
+        return session
+
+    def ensure_session(self, force_refresh: bool = False) -> dict[str, Any]:
+        with self._lock:
+            session = self._session
+            if session and not force_refresh and session["expires_at"] >= self._clock() + 60:
+                return session.copy()
+            if session:
+                try:
+                    session = self._grant("refresh_token", {"refresh_token": session["refresh_token"]})
+                except SupabaseAuthError:
+                    session = None
+            if session is None:
+                session = self._grant(
+                    "password", {"email": self._config.email, "password": self._config.password},
+                )
+            try:
+                _atomic_write_text(
+                    self._config.session_path, lambda f: json.dump(session, f),
+                    encoding="utf-8", newline="",
+                )
+            except OSError:
+                # The in-memory token is usable even when the cache cannot be written.
+                pass
+            self._session = session
+            return session.copy()
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._session = None
+            try:
+                self._config.session_path.unlink(missing_ok=True)
+            except OSError:
+                raise SupabaseAuthError("Supabase 세션 캐시를 삭제할 수 없습니다.") from None
+
+
+def _page_key(row):
+    try:
+        stamp, row_id = row["server_updated_at"], row["id"]
+        timestamp = datetime.fromisoformat(stamp)
+        if timestamp.tzinfo is not None and re.fullmatch(r"[a-zA-Z0-9-]+", row_id):
+            return timestamp, row_id
+    except (KeyError, TypeError, ValueError):
+        pass
+    raise SupabaseSyncError("Supabase 페이지 응답이 올바르지 않습니다.")
+
+
+class SupabaseRestClient:
+    def __init__(self, config: SupabaseConfig, auth: SupabaseAuthClient, opener=None):
+        self._config = config
+        self._auth = auth
+        self._opener = opener if opener is not None else _make_opener(config.url)
+
+    def _request(self, params, session, user_id, **kwargs):
+        path = "/rest/v1/saved_words?" + urlencode(params)
+        extra_headers = kwargs.pop("headers", {})
+        for attempt in range(2):
+            if session["user_id"] != user_id:
+                raise SupabaseUserMismatchError()
+            try:
+                data = _request_json(
+                    self._config, self._opener, path,
+                    headers={**extra_headers, "Authorization": f"Bearer {session['access_token']}"},
+                    **kwargs,
+                )
+            except _HTTPStatus as exc:
+                if exc.code != 401:
+                    raise
+                if attempt:
+                    raise SupabaseAuthError("Supabase 인증에 실패했습니다 (HTTP 401).") from None
+                session = self._auth.ensure_session(force_refresh=True)
+            else:
+                return data, session
+
+    def pull_since(
+        self, cursor: str | None, page_size: int = 500, *, user_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        if page_size < 1:
+            raise ValueError("page_size must be positive")
+        session = self._auth.ensure_session()
+        user_id = user_id if user_id is not None else session["user_id"]
+        params = {"order": "server_updated_at.asc,id.asc", "limit": str(page_size)}
+        if cursor is not None:
+            params["server_updated_at"] = f"gte.{cursor}"
+        rows = []
+        previous_key = None
+        while True:
+            page, session = self._request(params, session, user_id)
+            if not isinstance(page, list):
+                raise SupabaseSyncError("Supabase 페이지 응답이 올바르지 않습니다.")
+            if not page:
+                return rows, rows[-1]["server_updated_at"] if rows else cursor
+            for row in page:
+                key = _page_key(row)
+                if previous_key is not None and key <= previous_key:
+                    raise SupabaseSyncError("Supabase 페이지 정렬 순서가 올바르지 않습니다.")
+                previous_key = key
+                rows.append(row)
+            stamp, row_id = page[-1]["server_updated_at"], page[-1]["id"]
+            params["or"] = f"(server_updated_at.gt.{stamp},and(server_updated_at.eq.{stamp},id.gt.{row_id}))"
+
+    def upsert_words(self, rows: Sequence[Mapping[str, Any]], user_id: str, batch_size: int = 100) -> int:
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        if not rows:
+            return 0
+        session = self._auth.ensure_session()
+        for start in range(0, len(rows), batch_size):
+            payload = []
+            for row in rows[start:start + batch_size]:
+                source = dict(row)
+                word = {col: source[col] for col in _SYNC_COLUMNS if col in source}
+                word["user_id"] = user_id
+                for col in ("starred", "manual_edited"):
+                    if col in word:
+                        word[col] = bool(word[col])
+                for col in ("first_seen", "last_seen"):
+                    if col in word:
+                        word[col] = local_iso_to_utc(word[col])
+                if "srs_due" in word:
+                    word["srs_due"] = word["srs_due"] or None
+                payload.append(word)
+            _, session = self._request(
+                {"on_conflict": "user_id,lemma"}, session, user_id, payload=payload,
+                headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
+            )
+        return len(rows)
