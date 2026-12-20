@@ -18,7 +18,14 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from config import APP_DIR, is_supabase_configured
-from review.store import _SYNC_COLUMNS, VocabStore, _atomic_write_text, local_iso_to_utc
+from review.store import (
+    VocabStore,
+    _atomic_write_text,
+    _normalize_word_row,
+    _now_utc,
+    _parse_utc_ts,
+    local_iso_to_utc,
+)
 
 
 class SupabaseSyncError(RuntimeError):
@@ -233,6 +240,20 @@ def _page_key(row):
     raise SupabaseSyncError("Supabase 페이지 응답이 올바르지 않습니다.")
 
 
+def _word_payload(row, user_id):
+    source = dict(row)
+    word = _normalize_word_row(source)
+    first_seen = local_iso_to_utc(source.get("first_seen"))
+    last_seen = local_iso_to_utc(source.get("last_seen"))
+    if _parse_utc_ts(word["updated_at"]) is None:
+        word["updated_at"] = last_seen or first_seen or _now_utc()
+    word["first_seen"] = first_seen or last_seen or word["updated_at"]
+    word["last_seen"] = last_seen or first_seen or word["updated_at"]
+    word["starred"] = bool(word["starred"])
+    word["manual_edited"] = bool(word["manual_edited"])
+    return {**{col: value for col, value in word.items() if col in source}, "user_id": user_id}
+
+
 class SupabaseRestClient:
     def __init__(self, config: SupabaseConfig, auth: SupabaseAuthClient, opener=None):
         self._config = config
@@ -287,31 +308,80 @@ class SupabaseRestClient:
             stamp, row_id = page[-1]["server_updated_at"], page[-1]["id"]
             params["or"] = f"(server_updated_at.gt.{stamp},and(server_updated_at.eq.{stamp},id.gt.{row_id}))"
 
-    def upsert_words(self, rows: Sequence[Mapping[str, Any]], user_id: str, batch_size: int = 100) -> int:
+    def pull_revisions(
+        self, cursor: int, page_size: int = 500, *, user_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if page_size < 1 or cursor < 0:
+            raise ValueError("page_size must be positive and cursor must be nonnegative")
+        session = self._auth.ensure_session()
+        user_id = user_id if user_id is not None else session["user_id"]
+        params = {"order": "server_revision.asc", "limit": str(page_size)}
+        rows = []
+        while True:
+            params["server_revision"] = f"gt.{cursor}"
+            try:
+                page, session = self._request(params, session, user_id)
+            except _HTTPStatus as exc:
+                if exc.code == 400:
+                    raise SupabaseSyncError(
+                        "Supabase 서버 스키마를 확인하세요. SQL Editor에서 최신 supabase/schema.sql을 실행하세요."
+                    ) from None
+                raise
+            if not isinstance(page, list):
+                raise SupabaseSyncError("Supabase 페이지 응답이 올바르지 않습니다.")
+            if not page:
+                return rows, cursor
+            for row in page:
+                revision = row.get("server_revision") if isinstance(row, dict) else None
+                if type(revision) is not int or revision <= cursor:
+                    raise SupabaseSyncError("Supabase 변경 번호가 올바르지 않습니다.")
+                cursor = revision
+                rows.append(row)
+
+    def upsert_words(
+        self, rows: Sequence[Mapping[str, Any]], user_id: str, batch_size: int = 100,
+        *, pull_cutoff: int | None = None,
+        on_batch: Callable[[Sequence[Mapping[str, Any]], dict[str, int]], None] | None = None,
+    ) -> int:
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
         if not rows:
             return 0
         session = self._auth.ensure_session()
+        headers = {"Prefer": "resolution=merge-duplicates,return=minimal"}
+        params = {"on_conflict": "user_id,lemma"}
+        if on_batch is not None:
+            headers["Prefer"] = "resolution=merge-duplicates,return=representation"
+            params["select"] = "lemma,server_revision"
+        if pull_cutoff is not None:
+            headers["X-Screen-Translater-Pull-Cutoff"] = str(pull_cutoff)
         for start in range(0, len(rows), batch_size):
-            payload = []
-            for row in rows[start:start + batch_size]:
-                source = dict(row)
-                word = {col: source[col] for col in _SYNC_COLUMNS if col in source}
-                word["user_id"] = user_id
-                for col in ("starred", "manual_edited"):
-                    if col in word:
-                        word[col] = bool(word[col])
-                for col in ("first_seen", "last_seen"):
-                    if col in word:
-                        word[col] = local_iso_to_utc(word[col])
-                if "srs_due" in word:
-                    word["srs_due"] = word["srs_due"] or None
-                payload.append(word)
-            _, session = self._request(
-                {"on_conflict": "user_id,lemma"}, session, user_id, payload=payload,
-                headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
-            )
+            batch = rows[start:start + batch_size]
+            payload = [_word_payload(row, user_id) for row in batch]
+            try:
+                response, session = self._request(params, session, user_id, payload=payload, headers=headers)
+            except _HTTPStatus as exc:
+                if exc.code == 409 and pull_cutoff is not None:
+                    raise SupabaseSyncError(
+                        "다른 기기에서 단어를 변경했습니다. 다시 동기화하면 변경 사항을 병합합니다."
+                    ) from None
+                raise
+            if on_batch is not None:
+                expected = {row["lemma"] for row in payload}
+                revisions = {}
+                error = "Supabase 업로드 변경 번호를 확인할 수 없습니다."
+                if not isinstance(response, list) or len(response) != len(expected):
+                    raise SupabaseSyncError(error)
+                for row in response:
+                    item = row if isinstance(row, dict) else {}
+                    lemma, revision = item.get("lemma"), item.get("server_revision")
+                    if (
+                        not isinstance(lemma, str) or lemma not in expected or lemma in revisions
+                        or type(revision) is not int or revision <= (pull_cutoff or 0)
+                    ):
+                        raise SupabaseSyncError(error)
+                    revisions[lemma] = revision
+                on_batch(batch, revisions)
         return len(rows)
 
 
@@ -370,9 +440,9 @@ class SupabaseSyncManager:
                         linked_url and linked_url != self._config.url
                     ):
                         raise SupabaseUserMismatchError()
-                    cursor = self._vocab.get_sync_meta("last_pulled_at")
+                    cursor = int(self._vocab.get_sync_meta("last_pulled_revision") or "0")
 
-                remote_rows, next_cursor = self._rest.pull_since(cursor, user_id=user_id)
+                remote_rows, next_cursor = self._rest.pull_revisions(cursor, user_id=user_id)
                 with self._state:
                     self._check_open()
                     # Persist the binding before applying or uploading rows so a failed push
@@ -383,17 +453,21 @@ class SupabaseSyncManager:
                         self._vocab.set_sync_meta("last_synced_url", self._config.url)
                     stats = self._vocab.apply_remote_rows(remote_rows)
                     pulled = stats["inserted"] + stats["updated"] + stats["merged"]
-                    if next_cursor and next_cursor != cursor:
-                        self._vocab.set_sync_meta("last_pulled_at", next_cursor)
+                    if next_cursor != cursor:
+                        self._vocab.set_sync_meta("last_pulled_revision", str(next_cursor))
                     dirty = self._vocab.get_dirty_rows()
 
                 if dirty:
-                    pushed = self._rest.upsert_words(dirty, user_id)
-                    with self._state:
-                        self._check_open()
-                        if pushed != len(dirty):
-                            raise SupabaseSyncError("일부 단어를 Supabase에 전송하지 못했습니다.")
-                        self._vocab.mark_rows_synced(dirty)
+                    def acknowledge(batch, revisions):
+                        nonlocal pushed
+                        with self._state:
+                            self._check_open()
+                            self._vocab.mark_rows_synced(batch, pushed_revisions=revisions)
+                            pushed += len(batch)
+
+                    self._rest.upsert_words(dirty, user_id, pull_cutoff=next_cursor, on_batch=acknowledge)
+                    if pushed != len(dirty):
+                        raise SupabaseSyncError("일부 단어를 Supabase에 전송하지 못했습니다.")
                 return SyncResult(True, pulled, pushed)
         except SupabaseSyncError as exc:
             return SyncResult(False, pulled, pushed, str(exc))

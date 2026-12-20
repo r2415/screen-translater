@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS saved_words (
   meta_updated_at    TEXT,
   deleted_at         TEXT,
   reset_at           TEXT,
+  last_pushed_revision INTEGER,
   dirty              INTEGER DEFAULT 1
 );
 
@@ -82,6 +83,7 @@ _SRS_COLUMNS = [
     ("meta_updated_at", "TEXT"),
     ("deleted_at", "TEXT"),
     ("reset_at", "TEXT"),
+    ("last_pushed_revision", "INTEGER"),
     ("dirty", "INTEGER DEFAULT 1"),
 ]
 
@@ -1070,12 +1072,20 @@ class VocabStore:
         snapshots: Sequence[
             sqlite3.Row | tuple[str, str | None, str | None, str | None, str | None, str | None]
         ],
+        *,
+        pushed_revisions: Mapping[str, int] | None = None,
     ) -> int:
-        """전송한 스냅샷과 동일한 행의 dirty 플래그를 지운다."""
+        """업로드한 변경 번호를 기록하고 전송한 스냅샷과 동일한 행만 정리한다."""
         if not snapshots:
             return 0
         updated = 0
-        with self._lock:
+        with self._lock, self.conn:
+            if pushed_revisions:
+                # Keep the revision even if a newer edit prevents clearing dirty below.
+                self.conn.executemany(
+                    "UPDATE saved_words SET last_pushed_revision = ? WHERE lemma = ?",
+                    ((revision, lemma) for lemma, revision in pushed_revisions.items()),
+                )
             for snapshot in snapshots:
                 if isinstance(snapshot, sqlite3.Row):
                     columns = _SYNC_COLUMNS
@@ -1092,7 +1102,6 @@ class VocabStore:
                     values,
                 )
                 updated += cur.rowcount
-            self.conn.commit()
         return updated
 
     def apply_remote_rows(self, remote_rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
@@ -1124,6 +1133,10 @@ class VocabStore:
                     existing = self.conn.execute(
                         "SELECT * FROM saved_words WHERE lemma = ?", (lemma,)
                     ).fetchone()
+                    pushed_revision = existing["last_pushed_revision"] if existing is not None else None
+                    if pushed_revision is not None and raw_remote.get("server_revision") == pushed_revision:
+                        stats["unchanged"] += 1
+                        continue
                     if existing is None:
                         self.conn.execute(
                             insert_sql, tuple(rem[c] for c in _SYNC_COLUMNS) + (0,)

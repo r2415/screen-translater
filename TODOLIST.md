@@ -2,12 +2,29 @@
 
 Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개발·리뷰 지침은 [AGENTS.md](AGENTS.md)에, 릴리즈 점검은 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)에 있습니다.
 
-## Supabase 동기화 리뷰 — `6c36211..ba86d86`
+## Supabase 동기화 리뷰 — `6c36211..34bbc01`
 
-- [ ] **P1 · Pull과 Push 사이의 원격 편집이 업서트에 덮어써짐** ([review/supabase_sync.py](review/supabase_sync.py#L312))
+기준 커밋 `6c36211`부터 대상 커밋 `34bbc01`까지(`feat/supabase-sync`)를 검토했습니다. 자동 검증(`main.py --selftest`, 신규 Supabase 테스트 40/40, 기존 회귀 테스트 합계 116/116)은 모두 통과했으며, 실제 Supabase 원격 프로젝트 E2E 검증은 남아 있습니다.
+
+- [x] **P1 · 구버전/NULL 컬럼이 있는 로컬 행 업서트 시 PostgreSQL `NOT NULL` 제약 위반으로 배치 동기화 실패** ([review/supabase_sync.py](review/supabase_sync.py#L280), [supabase/schema.sql](supabase/schema.sql#L6), [review/store.py](review/store.py#L569))
+  `supabase/schema.sql`의 텍스트·숫자·`first_seen`·`last_seen`·`updated_at` 컬럼은 `NOT NULL`이지만, SQLite `saved_words`는 nullable이고 v3 마이그레이션도 `updated_at`만 백필합니다. `upsert_words()`가 `None` 값 및 `local_iso_to_utc(None|"")` 결과(`None`)를 정규화하지 않고 JSON `null`로 전송해 PostgREST에서 `DEFAULT`가 무시되고 HTTP 400(`23502`)으로 해당 100건 배치 전체가 실패합니다.
+  - `34bbc01` 검증: `lemma`만 있는 구버전 DB를 v3 마이그레이션 후 `upsert_words()`에 전달했을 때 `surface`, `reading`, `pos`, `gloss`, `explanation`, `context`, `first_seen`, `last_seen` 8개 `NOT NULL` 컬럼이 `null`로 전송됨을 확인했습니다.
+  - 수정 및 검증: 기존 저장소의 필드 기본값을 업서트에 재사용하고 누락된 방문 시각을 유효한 로컬 기록 시각으로 보완했습니다. 구버전 SQLite를 마이그레이션한 행과 신규 행을 한 배치로 보낸 `test_upsert_normalizes_null_legacy_columns`가 통과했습니다.
+- [x] **P1 · Pull과 Push 사이의 원격 편집이 업서트에 덮어써짐** ([review/supabase_sync.py](review/supabase_sync.py#L293), [review/supabase_sync.py](review/supabase_sync.py#L339))
   같은 계정의 다른 기기가 Pull 응답 이후 같은 단어의 복습 결과를 저장하면, PC의 조건 없는 업서트가 이전 SRS 값을 전송합니다. 모의 PostgREST에서 업서트 직전 원격 `srs_reps`를 `5`로 변경했지만 최종 값은 `0`이었고 PC는 동기화 성공을 반환했습니다.
-- [ ] **P1 · 늦게 커밋한 원격 행이 증분 Pull에서 누락됨** ([supabase/schema.sql](supabase/schema.sql#L51), [review/supabase_sync.py](review/supabase_sync.py#L272))
+  - `34bbc01` 재검증: 모의 PostgREST에서 동일 조건 재현 시 최종 원격 `srs_reps=0`, 로컬 `dirty=0`, `SyncResult(ok=True)` 확인.
+  - 수정 및 검증: 업서트가 마지막 Pull 이후 수정된 행을 만나면 서버에서 해당 배치를 HTTP 409로 롤백합니다. 로컬 PostgreSQL 17.10에서 원격 복습 기록과 배치 전체의 롤백을 확인했습니다. `test_remote_edit_between_pull_and_push_keeps_local_dirty_until_reconciled`에서 로컬 미전송 변경이 보존되고 후속 동기화 시 병합되는 것도 확인했습니다.
+- [x] **P1 · 늦게 커밋한 원격 행이 증분 Pull에서 누락됨** ([supabase/schema.sql](supabase/schema.sql#L51), [review/supabase_sync.py](review/supabase_sync.py#L257))
   PostgreSQL의 행 수정 트리거가 커밋 전에 시각을 할당합니다. 더 늦은 시각을 받은 다른 트랜잭션이 먼저 커밋하면 PC가 그 시각을 커서로 저장할 수 있습니다. 이후 먼저 기록된 트랜잭션이 커밋해도 해당 행의 시각은 커서보다 오래되어 조회되지 않습니다. 모의 PostgREST에서 `09:00:02` 커서 저장 뒤 가시화된 `09:00:01` 행이 누락됨을 확인했습니다. 실제 Supabase 트랜잭션 검증은 남아 있습니다.
+  - `34bbc01` 재검증: `09:00:02` 커서 저장 뒤 가시화된 `09:00:01` 행(`A`)이 후속 `sync_now()`에서도 누락(`has_A=False`, `has_B=True`)됨을 확인.
+  - 수정 및 검증: PostgreSQL 쓰기 트랜잭션을 직렬화해 변경 번호의 순서대로 커밋되도록 했습니다. 앱은 기존 시간 커서를 폐기하고 변경 번호로 증분 조회합니다. `test_revision_cursor_pulls_later_commit_with_older_timestamp`와 로컬 PostgreSQL 17.10의 기존 스키마 업그레이드·재적용, 두 쓰기 세션의 커밋 순서 검증이 통과했습니다.
+- [x] **P1 · 동기화한 단어를 단일 PC에서 수정하면 다음 동기화에서 이전 예문·읽기·JLPT가 되살아남** ([review/supabase_sync.py](review/supabase_sync.py#L436), [review/store.py](review/store.py#L494), [review/store.py](review/store.py#L1097))
+  업서트가 서버에서 부여된 `server_revision`을 기록하지 않고 `last_pulled_revision`도 갱신하지 않아, 다음 동기화 시 `pull_revisions()`가 PC 자신이 직전에 업로드한 구버전 행을 원격 변경으로 다시 내려받습니다. 이때 사용자가 방금 수정한 로컬 행(`dirty = 1`)과 자기 자신의 구버전 행이 `merge_word_rows()`로 병합되면서 교체·삭제한 예문이 `_merge_contexts()`로 다시 붙고, 의도적으로 비운 `reading`·`jlpt` 등 메타 필드가 이전 값으로 복원된 뒤 서버에도 재업로드됩니다.
+  - `34bbc01`+워킹 트리 검증: 단일 PC에서 `食べる`(`reading='たべる'`, `jlpt='N5'`, `context='古い例文'`)를 저장·동기화한 뒤 `update_word(..., reading='', context='新しい例文', jlpt='')`로 수정하고 다시 `sync_now()`를 실행했을 때 `reading='たべる'`, `jlpt='N5'`, `context='新しい例文\n古い例文'`(`pulled=1, pushed=1`)으로 되돌아감을 확인했습니다.
+  - 수정 및 검증: 업로드에 성공한 단어별 서버 변경 번호를 SQLite에 즉시 기록하고, Pull에서 같은 번호를 다시 받으면 병합을 건너뜁니다. Pull 커서는 조회한 페이지의 범위로만 전진합니다. `test_local_edit_does_not_merge_its_own_previous_push_after_reopen`에서 재시작 후 예문 교체·읽기/JLPT 삭제와 다른 기기 변경 반영을 확인했고, `test_confirmed_first_batch_survives_failed_second_batch`에서 다음 배치 실패 시 먼저 확인된 업로드를 보존했습니다.
+- [ ] **P2 · 백그라운드 동기화가 원격 단어를 먼저 반영하면 단어장 창이 수동 동기화 후에도 갱신되지 않음** ([review/view.py](review/view.py#L692), [main.py](main.py#L733), [main.py](main.py#L827))
+  앱 시작 동기화나 디바운스 동기화가 UI 콜백 없이 SQLite에 원격 단어를 반영하고 커서를 전진시키면, 이후 `ReviewWindow`에서 수동 **Supabase 동기화** 버튼을 눌러도 해당 행이 `unchanged`로 판정되어 `pulled=0`이 되고 `should_reload=False`로 `reload()`가 생략됩니다.
+  - `34bbc01` 검증: 헤드리스 Qt 실제 `ReviewWindow`에서 백그라운드 `sync_now()`가 1건을 추가(`db_count=2`, `bg_pulled=1`)한 뒤 `_btn_supabase_sync.click()` 실행 시 상태가 `Supabase 받기 0 / 보내기 0`으로 표시되고 UI 목록은 `1`건에 머무름을 확인했습니다.
 
 ## 최신 리뷰 — `2f2d10c..e64119a`
 

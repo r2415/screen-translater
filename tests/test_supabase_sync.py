@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import threading
 import time
@@ -203,9 +204,14 @@ class TestSupabaseSyncManager(unittest.TestCase):
         self.auth = Mock()
         self.auth.ensure_session.return_value = {"user_id": "user-a"}
         self.rest = Mock()
-        self.rest.pull_since.return_value = ([], None)
-        self.rest.upsert_words.side_effect = lambda rows, user_id: len(rows)
+        self.rest.pull_revisions.return_value = ([], 0)
+        self.rest.upsert_words.side_effect = self.acknowledge_batch
         self.manager = self.make_manager()
+
+    @staticmethod
+    def acknowledge_batch(rows, user_id, *, pull_cutoff, on_batch):
+        on_batch(rows, {row["lemma"]: pull_cutoff + i for i, row in enumerate(rows, 1)})
+        return len(rows)
 
     def make_manager(self, config=None, auth=None, rest=None):
         manager = SupabaseSyncManager(
@@ -214,19 +220,220 @@ class TestSupabaseSyncManager(unittest.TestCase):
         self.addCleanup(manager.stop, flush=False)
         return manager
 
+    def test_upsert_normalizes_null_legacy_columns(self):
+        legacy_path = self.config.session_path.with_name("legacy.db")
+        db = sqlite3.connect(legacy_path)
+        try:
+            db.executescript("""
+                CREATE TABLE saved_words (
+                    id INTEGER PRIMARY KEY, lemma TEXT UNIQUE, surface TEXT, reading TEXT,
+                    pos TEXT, gloss TEXT, explanation TEXT, context TEXT, seen_count INTEGER,
+                    first_seen TEXT, last_seen TEXT, starred INTEGER, srs_interval INTEGER,
+                    srs_ease REAL, srs_reps INTEGER, srs_lapses INTEGER, jlpt TEXT
+                );
+                INSERT INTO saved_words(lemma) VALUES ('鳥');
+                PRAGMA user_version = 2;
+            """)
+        finally:
+            db.close()
+        legacy = VocabStore(legacy_path)
+        self.addCleanup(legacy.close)
+        self.store.save(Saved(lemma="水", surface="水"))
+        rows = [*legacy.get_dirty_rows(), *self.store.get_dirty_rows()]
+        opener = _Opener(None)
+        auth = SupabaseAuthClient(self.config, _Opener(_token()))
+        SupabaseRestClient(self.config, auth, opener).upsert_words(rows, "user-a")
+        payload = json.loads(opener.requests[0].data)
+        old, current = payload
+        for col in ("surface", "reading", "pos", "gloss", "explanation", "context", "jlpt"):
+            self.assertEqual(old[col], "")
+        for col in ("first_seen", "last_seen"):
+            self.assertEqual(old[col], old["updated_at"])
+        self.assertEqual(old["seen_count"], 1)
+        self.assertEqual(old["srs_ease"], 2.5)
+        self.assertEqual(old["srs_interval"], 0)
+        self.assertEqual(old["srs_reps"], 0)
+        self.assertEqual(old["srs_lapses"], 0)
+        self.assertIsNone(old["srs_due"])
+        self.assertIsNone(old["deleted_at"])
+        self.assertEqual(current["surface"], "水")
+
     def test_full_pull_merge_push_cycle_and_watermark_safety(self):
         self.store.save(Saved(lemma="水", surface="水"))
         stamp = "2026-12-20T09:00:00.001234+00:00"
-        self.rest.pull_since.return_value = ([{"lemma": "鳥", "server_updated_at": stamp}], stamp)
+        self.rest.pull_revisions.return_value = (
+            [{"lemma": "鳥", "server_updated_at": stamp, "server_revision": 17}], 17,
+        )
         result = self.manager.sync_now()
         self.assertTrue(result.ok, result.error)
         self.assertEqual((result.pulled, result.pushed), (1, 1))
         self.assertIsNotNone(self.store.get_by_lemma("鳥"))
         self.assertEqual(self.store.get_dirty_rows(), [])
-        self.assertEqual(self.store.get_sync_meta("last_pulled_at"), stamp)
+        self.assertEqual(self.store.get_sync_meta("last_pulled_revision"), "17")
         self.assertEqual(self.store.get_sync_meta("last_synced_user_id"), "user-a")
-        self.assertEqual(self.rest.method_calls[0][0], "pull_since")
+        self.assertEqual(self.rest.method_calls[0][0], "pull_revisions")
         self.assertEqual(self.rest.method_calls[1][0], "upsert_words")
+
+    def test_local_edit_does_not_merge_its_own_previous_push_after_reopen(self):
+        self.store.save(Saved(
+            lemma="食べる", surface="食べる", reading="たべる", jlpt="N5", context="古い例文",
+        ))
+        db_path = self.config.session_path.with_name("words.db")
+        # Revision 1 belongs to another device and arrives between Pull and Push.
+        remote_word = {"lemma": "鳥", "server_revision": 1}
+        server = Mock()
+
+        def open_request(request, *, timeout):
+            query = parse_qs(urlsplit(request.full_url).query)
+            if request.get_method() == "GET":
+                after = int(query["server_revision"][0].removeprefix("gt."))
+                return BytesIO(json.dumps([row for row in remote if row["server_revision"] > after]).encode())
+            uploaded, = json.loads(request.data)
+            revision = len(uploads) + 2
+            uploads.append(uploaded)
+            remote[:] = [remote_word, {**uploaded, "server_revision": revision}]
+            return BytesIO(json.dumps([{"lemma": uploaded["lemma"], "server_revision": revision}]).encode())
+
+        remote, uploads = [], []
+        server.open.side_effect = open_request
+        auth = SupabaseAuthClient(self.config, _Opener(_token()))
+        rest = SupabaseRestClient(self.config, auth, server)
+        manager = self.make_manager(auth=auth, rest=rest)
+        self.assertTrue(manager.sync_now().ok)
+        self.assertIsNone(self.store.get_sync_meta("last_pulled_revision"))
+        manager.stop(flush=False)
+        reopened = VocabStore(db_path)
+        try:
+            row_id = reopened.get_by_lemma("食べる")["id"]
+            reopened.update_word(row_id, reading="", jlpt="", context="新しい例文")
+            restarted = SupabaseSyncManager(reopened, self.config, auth, rest)
+            try:
+                result = restarted.sync_now()
+                self.assertTrue(result.ok, result.error)
+                row = reopened.get_by_lemma("食べる")
+                self.assertEqual((row["reading"], row["jlpt"], row["context"]), ("", "", "新しい例文"))
+                self.assertIsNotNone(reopened.get_by_lemma("鳥"))
+                self.assertEqual(reopened.get_sync_meta("last_pulled_revision"), "2")
+                self.assertEqual(uploads[-1]["context"], "新しい例文")
+                self.assertEqual(
+                    server.open.call_args.args[0].get_header("Prefer"),
+                    "resolution=merge-duplicates,return=representation",
+                )
+                remote[-1].update(server_revision=4, srs_reps=5)
+                self.assertTrue(restarted.sync_now().ok)
+                self.assertEqual(reopened.get_by_lemma("食べる")["srs_reps"], 5)
+                self.assertEqual(len(uploads), 2)
+            finally:
+                restarted.stop(flush=False)
+        finally:
+            reopened.close()
+
+    def test_confirmed_first_batch_survives_failed_second_batch(self):
+        for i in range(101):
+            self.store.save(Saved(lemma=str(i), surface=str(i)))
+        dirty = self.store.get_dirty_rows()
+        acknowledgments = [
+            {"lemma": row["lemma"], "server_revision": i}
+            for i, row in enumerate(dirty[:100], 1)
+        ]
+        server = _Opener([], acknowledgments, HTTPError("", 409, "conflict", None, None))
+        auth = SupabaseAuthClient(self.config, _Opener(_token()))
+        manager = self.make_manager(auth=auth, rest=SupabaseRestClient(self.config, auth, server))
+
+        result = manager.sync_now()
+        self.assertFalse(result.ok)
+        self.assertEqual(result.pushed, 100)
+        self.assertEqual(
+            [row["lemma"] for row in self.store.get_dirty_rows()], [dirty[-1]["lemma"]],
+        )
+        self.assertEqual(self.store.get_by_lemma(dirty[0]["lemma"])["last_pushed_revision"], 1)
+        self.assertIsNone(self.store.get_sync_meta("last_pulled_revision"))
+
+    def test_remote_edit_between_pull_and_push_keeps_local_dirty_until_reconciled(self):
+        self.store.save(Saved(lemma="水", surface="水", context="로컬 예문"))
+        stamp = "2027-01-01T09:00:00+00:00"
+        server_row = {
+            "id": "1", "lemma": "水", "updated_at": stamp, "server_updated_at": stamp,
+            "srs_reps": 0, "server_revision": 1,
+        }
+        server = Mock()
+        first_push = True
+
+        def open_request(request, *, timeout):
+            nonlocal first_push
+            query = parse_qs(urlsplit(request.full_url).query)
+            if request.get_method() == "GET":
+                revision = int(query["server_revision"][0].removeprefix("gt."))
+                page = [server_row] if server_row["server_revision"] > revision else []
+                return BytesIO(json.dumps(page).encode())
+
+            if first_push:
+                first_push = False
+                newer = "2027-01-01T09:00:01+00:00"
+                server_row.update(
+                    srs_reps=5, srs_updated_at=newer, updated_at=newer, server_revision=2,
+                )
+            cutoff = request.get_header("X-screen-translater-pull-cutoff")
+            if cutoff is not None and int(cutoff) < server_row["server_revision"]:
+                raise HTTPError("", 409, "conflict", None, None)
+            server_row.update(json.loads(request.data)[0])
+            server_row["server_revision"] += 1
+            return BytesIO(json.dumps([{"lemma": "水", "server_revision": server_row["server_revision"]}]).encode())
+
+        server.open.side_effect = open_request
+        auth = SupabaseAuthClient(self.config, _Opener(_token()))
+        manager = self.make_manager(auth=auth, rest=SupabaseRestClient(self.config, auth, server))
+        self.assertFalse(manager.sync_now().ok)
+        self.assertEqual(server_row["srs_reps"], 5)
+        self.assertEqual(len(self.store.get_dirty_rows()), 1)
+        self.assertTrue(manager.sync_now().ok)
+        self.assertEqual(server_row["srs_reps"], 5)
+        self.assertEqual(server_row["context"], "로컬 예문")
+        self.assertEqual(self.store.get_dirty_rows(), [])
+
+    def test_revision_cursor_pulls_later_commit_with_older_timestamp(self):
+        newer_time = "2027-01-01T09:00:01+00:00"
+        older_time = "2027-01-01T09:00:00+00:00"
+        committed = [
+            {"id": "2", "lemma": "鳥", "server_updated_at": newer_time, "server_revision": 41},
+        ]
+        self.store.set_sync_meta("last_pulled_at", newer_time)
+        server = Mock()
+
+        def open_request(request, *, timeout):
+            query = parse_qs(urlsplit(request.full_url).query)
+            if "server_revision" in query:
+                revision = int(query["server_revision"][0].removeprefix("gt."))
+                page = [row for row in committed if row["server_revision"] > revision][:1]
+            else:
+                stamp = query.get("server_updated_at", ["gte."])[0].removeprefix("gte.")
+                page = [row for row in committed if row["server_updated_at"] >= stamp]
+                if "or" in query:
+                    page = []
+            return BytesIO(json.dumps(page).encode())
+
+        server.open.side_effect = open_request
+        auth = SupabaseAuthClient(self.config, _Opener(_token()))
+        manager = self.make_manager(auth=auth, rest=SupabaseRestClient(self.config, auth, server))
+        self.assertTrue(manager.sync_now().ok)
+        self.assertEqual(self.store.get_saved_lemmas(), {"鳥"})
+        committed.append(
+            {"id": "1", "lemma": "猫", "server_updated_at": older_time, "server_revision": 42},
+        )
+        self.assertTrue(manager.sync_now().ok)
+        self.assertEqual(self.store.get_saved_lemmas(), {"鳥", "猫"})
+        self.assertEqual(self.store.get_sync_meta("last_pulled_revision"), "42")
+
+    def test_manager_requires_new_server_schema_before_push(self):
+        self.store.save(Saved(lemma="水", surface="水"))
+        server = _Opener(HTTPError("", 400, "unknown column server_revision", None, None))
+        auth = SupabaseAuthClient(self.config, _Opener(_token()))
+        manager = self.make_manager(auth=auth, rest=SupabaseRestClient(self.config, auth, server))
+        result = manager.sync_now()
+        self.assertFalse(result.ok)
+        self.assertIn("supabase/schema.sql", result.error)
+        self.assertEqual([request.get_method() for request in server.requests], ["GET"])
+        self.assertEqual(len(self.store.get_dirty_rows()), 1)
 
     def test_same_timestamp_cursor_and_local_utc_roundtrip(self):
         local = "2026-12-20T10:20:31"
@@ -236,10 +443,10 @@ class TestSupabaseSyncManager(unittest.TestCase):
         stamp = "2026-12-20T09:00:00.001234+00:00"
         self.store.set_sync_meta("last_pulled_at", stamp)
         remote = [
-            {"lemma": lemma, "id": str(i), "server_updated_at": stamp}
-            for i, lemma in enumerate(("鳥", "犬"))
+            {"lemma": lemma, "id": str(i), "server_updated_at": stamp, "server_revision": i}
+            for i, lemma in enumerate(("鳥", "犬"), start=1)
         ]
-        opener = _Opener(remote[:1], remote[1:], [], None)
+        opener = _Opener(remote[:1], remote[1:], [], [{"lemma": "水", "server_revision": 3}])
         manager = self.make_manager(auth=auth, rest=SupabaseRestClient(self.config, auth, opener))
         self.assertTrue(manager.sync_now().ok)
         self.assertEqual(self.store.count(), 3)
@@ -261,10 +468,10 @@ class TestSupabaseSyncManager(unittest.TestCase):
             for lemma in ("水", "鳥", "犬"):
                 self.store.save(Saved(lemma=lemma, surface=lemma))
 
-            def edit_during_push(rows, user_id):
+            def edit_during_push(rows, user_id, **kwargs):
                 self.store.delete(self.store.get_by_lemma("水")["id"])
                 self.store.save(Saved(lemma="鳥", surface="鳥", context="추가 예문"))
-                return len(rows)
+                return self.acknowledge_batch(rows, user_id, **kwargs)
 
             self.rest.upsert_words.side_effect = edit_during_push
             self.assertTrue(self.manager.sync_now().ok)
@@ -272,14 +479,15 @@ class TestSupabaseSyncManager(unittest.TestCase):
         self.assertEqual(set(remaining), {"水", "鳥"})
         self.assertEqual(remaining["水"]["deleted_at"], stamp)
         self.assertEqual(remaining["鳥"]["context"], "추가 예문")
+        self.assertIsNotNone(remaining["鳥"]["last_pushed_revision"])
 
     def test_debounce_coalesces_burst_and_stop_flushes(self):
         self.store.set_change_listener(self.manager.schedule_sync)
         pushed = threading.Event()
 
-        def push(rows, user_id):
+        def push(rows, user_id, **kwargs):
             pushed.set()
-            return len(rows)
+            return self.acknowledge_batch(rows, user_id, **kwargs)
 
         self.rest.upsert_words.side_effect = push
         for i in range(5):
@@ -308,7 +516,7 @@ class TestSupabaseSyncManager(unittest.TestCase):
             release.wait(3)
             return [{"lemma": "鳥"}], None
 
-        self.rest.pull_since.side_effect = blocked
+        self.rest.pull_revisions.side_effect = blocked
         self.assertTrue(self.manager.sync_async())
         try:
             self.assertTrue(started.wait(1))
@@ -334,13 +542,13 @@ class TestSupabaseSyncManager(unittest.TestCase):
             if len(results) == 2:
                 done.set()
 
-        self.rest.pull_since.side_effect = pull
+        self.rest.pull_revisions.side_effect = pull
         try:
             self.assertTrue(self.manager.sync_async(finished))
             self.assertTrue(entered.wait(1))
             self.assertTrue(self.manager.is_syncing())
             self.assertTrue(self.manager.sync_async(finished))
-            self.assertEqual(self.rest.pull_since.call_count, 1)
+            self.assertEqual(self.rest.pull_revisions.call_count, 1)
         finally:
             release.set()
         self.assertTrue(done.wait(2))
