@@ -2,7 +2,22 @@
 
 Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개발·리뷰 지침은 [AGENTS.md](AGENTS.md)에, 릴리즈 점검은 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)에 있습니다.
 
-## 미해결 리뷰 항목 — `2f2d10c..19d1559`
+## 추가 리뷰 항목 — `2f2d10c..0c1403e`
+
+- [x] **P1 · 구버전의 구조화된 수동 설명과 의도적으로 비운 설명이 덮어써짐** ([review/store.py](review/store.py))
+  구조화 태그를 쓴 무등급 수동 설명은 백필에서 빠진 뒤 자동 정제에 포함되고, 비워 둔 설명은 같은 단어를 다시 저장하면 채워집니다. `2f2d10c`에서 만든 임시 단어장 DB를 HEAD에서 열어 두 경우의 덮어쓰기를 확인했습니다.
+  - 수정 및 검증: `_SCHEMA_VERSION`을 `2`로 상향하고 `_migrate()`가 구버전(`user_version < 2`, `2f2d10c` 직행 및 `2d2143d`/`0c1403e` 경유 포함)의 모든 기존 행(`COALESCE(manual_edited, 0) = 0`)에 `manual_edited = 1`을 1회성 멱등 백필하도록 수정해 구조화 태그 무등급 수동 설명과 의도적으로 비운 설명 모두 자동 정제·재저장 덮어쓰기에서 보호(마이그레이션 이후 신규 저장 단어는 정상 정제 대상 유지). `test_p1_review_7_legacy_structured_ungraded_and_cleared_explanations_are_protected` 및 `tests/test_release_fixes.py`·`tests/test_vocab_store.py` 25/25 통과 확인.
+- [x] **P1 · OCR 이후 텍스트 분석 중 취소해도 유료 키 호출** ([main.py](main.py), [llm/backend.py](llm/backend.py))
+  OCR 결과를 텍스트 원샷으로 정제하는 경로에서 취소 콜백을 전달하지 않습니다. 무료 텍스트 요청 도중 취소한 뒤 타임아웃을 반환하도록 모의 호출을 구성했을 때 유료 텍스트 요청이 한 번 실행됐습니다.
+  - 수정 및 검증: `Explainer.analyze_text()`, `_CachedTextExplainer.analyze_text()`/`_call_text_llm()`, `GeminiExplainer._call_text_llm()`, `OpenAICompatExplainer._call_text_llm()`, `GeminiFallbackExplainer.analyze_text()`에 `is_cancelled` 전달·가드를 추가하고 `main._analyze_capture()`의 OCR 후 텍스트 원샷 경로에서도 시그니처 호환 헬퍼(`_accepts_is_cancelled`)로 `is_cancelled`를 전파하도록 수정(동시에 `ONE_SHOT_TEXT_PROMPT`의 미이스케이프 중괄호로 인한 `KeyError`도 수정). `test_p1_review_8_cancelled_post_ocr_text_analysis_does_not_call_paid_key` 및 관련 38개 테스트 전체 통과 확인.
+- [ ] **P2 · 로컬 OCR 초기화 중 취소해도 기존 이미지 추론 시작** ([ocr/fallback.py](ocr/fallback.py))
+  로컬 모델 초기화가 끝난 뒤 취소를 다시 확인하지 않아, 다음 캡처 처리에 앞서 취소된 캡처의 추론이 실행됩니다. 모의 초기화 중 취소를 전환해 확인했습니다.
+- [ ] **P2 · 설치 도구가 JMdict 단어 데이터가 없는 SQLite 파일을 정상 설치로 판정** ([tools/setup_jamdict_db.py](tools/setup_jamdict_db.py))
+  `character` 테이블만 있는 임시 DB가 검증을 통과해 다운로드를 건너뛰는 것을 확인했습니다.
+
+이 범위에서 아래 미완료 5건도 재현했습니다. 마이그레이션은 JLPT가 비어 있는 기존 원샷 요약까지 수동 편집으로 표시해 정제 후보에서 제외합니다. OpenAI 스트리밍은 HTTP 400에서 폴백을 호출하지 않았고, 겹친 자동 감시 영역은 캡처가 0회였습니다. 일괄 정제는 타임아웃에도 청크를 3회 호출했으며, 기본 핫키 충돌은 기존 콜백을 덮어썼습니다.
+
+## 이전 리뷰 항목 — `2f2d10c..19d1559`
 
 - [x] **P1 · 업그레이드 경로에 따라 수동 설명이 자동 정제로 덮어써짐** ([review/store.py](review/store.py))
   `2f2d10c`에서 직접 작성한 무등급 설명은 백필 대상에서 빠집니다. `2d2143d`를 거쳐 업그레이드하면 `manual_edited` 열이 이미 있어 JLPT가 지정된 수동 설명도 백필에서 빠집니다. 두 버전에서 만든 임시 DB를 HEAD로 열어 AI 결과가 수동 설명을 덮어쓰는 것을 확인했습니다.

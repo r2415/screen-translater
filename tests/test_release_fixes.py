@@ -748,9 +748,9 @@ class P1ReleaseFixesTests(unittest.TestCase):
 
             store = VocabStore(db_path)
             try:
-                # 1) 마이그레이션 후 기존 비구조화+JLPT 항목('約束')은 자동 정제 대상에서 제외
+                # 1) 마이그레이션 후 구버전 기존 행('約束', 비워 둔 '猫', '裏切り')은 자동 정제 대상에서 제외
                 unrefined_lemmas = [r["lemma"] for r in store.get_unrefined_words()]
-                self.assertEqual(unrefined_lemmas, ["猫"])
+                self.assertEqual(unrefined_lemmas, [])
 
                 # 2) 동일 단어 재저장 시에도 기존 설명과 JLPT 보존
                 store.save(
@@ -769,7 +769,7 @@ class P1ReleaseFixesTests(unittest.TestCase):
                 store.save(Saved(lemma="犬", surface="犬", explanation="개", jlpt="N5"))
                 self.assertEqual(
                     {r["lemma"] for r in store.get_unrefined_words()},
-                    {"猫", "犬"},
+                    {"犬"},
                 )
             finally:
                 store.close()
@@ -939,7 +939,7 @@ class P1ReleaseFixesTests(unittest.TestCase):
 
             store_a = VocabStore(db_a)
             try:
-                self.assertEqual([r["lemma"] for r in store_a.get_unrefined_words()], ["空"])
+                self.assertEqual(store_a.get_unrefined_words(), [])
                 orig_a = store_a.get_by_lemma("約束")
                 self.assertFalse(
                     store_a.update_refined_if_unchanged(orig_a, "N3", "[핵심] 덮어쓰기")
@@ -1075,6 +1075,242 @@ class P1ReleaseFixesTests(unittest.TestCase):
         self.assertEqual(vision_fb3.ocr(img, is_cancelled=lambda: True), "")
         free3.ocr.assert_not_called()
         paid3.ocr.assert_not_called()
+
+    def test_p1_review_7_legacy_structured_ungraded_and_cleared_explanations_are_protected(
+        self,
+    ) -> None:
+        import sqlite3
+
+        from review.store import Saved, VocabStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 2f2d10c 스키마(manual_edited 열 없음, user_version=0)로 임시 DB 생성
+            db_path = Path(tmpdir) / "legacy_2f2d10c.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE saved_words (
+                  id INTEGER PRIMARY KEY,
+                  lemma TEXT UNIQUE,
+                  surface TEXT,
+                  reading TEXT,
+                  pos TEXT,
+                  gloss TEXT,
+                  explanation TEXT,
+                  context TEXT,
+                  seen_count INTEGER DEFAULT 1,
+                  first_seen TEXT,
+                  last_seen TEXT,
+                  starred INTEGER DEFAULT 0,
+                  srs_due TEXT,
+                  srs_interval INTEGER DEFAULT 0,
+                  srs_ease REAL DEFAULT 2.5,
+                  srs_reps INTEGER DEFAULT 0,
+                  srs_lapses INTEGER DEFAULT 0,
+                  jlpt TEXT DEFAULT ''
+                )
+                """
+            )
+            # 1) 구조화 태그를 쓴 무등급 수동 설명
+            conn.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt) "
+                "VALUES ('約束', '約束', '[핵심] 내가 직접 쓴 구조화 메모', '')"
+            )
+            # 2) 의도적으로 비워 둔 설명 (무등급 / 유등급)
+            conn.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt) "
+                "VALUES ('空', '空', '', '')"
+            )
+            conn.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt) "
+                "VALUES ('静か', '静か', '', 'N4')"
+            )
+            conn.commit()
+            conn.close()
+
+            store = VocabStore(db_path)
+            try:
+                # 구조화 태그 무등급 수동 설명과 비워 둔 설명 모두 자동 정제 후보에서 제외
+                self.assertEqual(store.get_unrefined_words(), [])
+                orig_structured = store.get_by_lemma("約束")
+                self.assertFalse(
+                    store.update_refined_if_unchanged(
+                        orig_structured, "N3", "[핵심] AI 덮어쓰기"
+                    )
+                )
+                self.assertEqual(
+                    store.get_by_lemma("約束")["explanation"],
+                    "[핵심] 내가 직접 쓴 구조화 메모",
+                )
+
+                # 비워 둔 설명은 같은 단어를 다시 저장해도 채워지지 않음
+                store.save(Saved(lemma="空", surface="空", explanation="하늘 요약"))
+                store.save(Saved(lemma="静か", surface="静か", explanation="조용하다 요약"))
+                self.assertEqual(store.get_by_lemma("空")["explanation"], "")
+                self.assertEqual(store.get_by_lemma("静か")["explanation"], "")
+
+                # 마이그레이션 이후 새로 저장된 미정제 단어는 정상적으로 정제 대상에 포함
+                store.save(Saved(lemma="犬", surface="犬", explanation="개", jlpt="N5"))
+                self.assertEqual([r["lemma"] for r in store.get_unrefined_words()], ["犬"])
+            finally:
+                store.close()
+
+            # 멱등 재오픈 시 신규 저장 단어('犬')는 여전히 미정제 목록에 유지
+            store2 = VocabStore(db_path)
+            try:
+                self.assertEqual([r["lemma"] for r in store2.get_unrefined_words()], ["犬"])
+            finally:
+                store2.close()
+
+            # 0c1403e(user_version=1) 경유 업그레이드에서도 누락된 행이 보호되는지 확인
+            db_v1 = Path(tmpdir) / "from_0c1403e_v1.db"
+            conn_v1 = sqlite3.connect(str(db_v1))
+            conn_v1.execute(
+                """
+                CREATE TABLE saved_words (
+                  id INTEGER PRIMARY KEY,
+                  lemma TEXT UNIQUE,
+                  surface TEXT,
+                  reading TEXT,
+                  pos TEXT,
+                  gloss TEXT,
+                  explanation TEXT,
+                  context TEXT,
+                  seen_count INTEGER DEFAULT 1,
+                  first_seen TEXT,
+                  last_seen TEXT,
+                  starred INTEGER DEFAULT 0,
+                  srs_due TEXT,
+                  srs_interval INTEGER DEFAULT 0,
+                  srs_ease REAL DEFAULT 2.5,
+                  srs_reps INTEGER DEFAULT 0,
+                  srs_lapses INTEGER DEFAULT 0,
+                  jlpt TEXT DEFAULT '',
+                  manual_edited INTEGER DEFAULT 0
+                )
+                """
+            )
+            conn_v1.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt, manual_edited) "
+                "VALUES ('約束', '約束', '[핵심] 수동 구조화', '', 0)"
+            )
+            conn_v1.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt, manual_edited) "
+                "VALUES ('空', '空', '', '', 0)"
+            )
+            conn_v1.execute("PRAGMA user_version = 1")
+            conn_v1.commit()
+            conn_v1.close()
+
+            store_v1 = VocabStore(db_v1)
+            try:
+                self.assertEqual(store_v1.get_unrefined_words(), [])
+                store_v1.save(Saved(lemma="空", surface="空", explanation="하늘 요약"))
+                self.assertEqual(store_v1.get_by_lemma("空")["explanation"], "")
+            finally:
+                store_v1.close()
+
+    def test_p1_review_8_cancelled_post_ocr_text_analysis_does_not_call_paid_key(
+        self,
+    ) -> None:
+        import sys
+        import types
+        from unittest.mock import patch
+
+        from llm.backend import GeminiExplainer, GeminiFallbackExplainer, SceneAnalysis
+        from main import _analyze_capture
+
+        img = Image.new("RGB", (32, 32), "white")
+        ocr = MagicMock()
+        ocr.ocr.return_value = "猫がいる。"
+
+        # 1) 비전 원샷이 빈 결과를 반환해 OCR 이후 텍스트 원샷 경로로 진입한 경우:
+        #    무료 텍스트 요청 중 취소 후 TimeoutError 발생 시 유료 텍스트 요청·쿨다운 오염 모두 차단
+        cancelled = {"v": False}
+        free = MagicMock()
+        paid = MagicMock()
+        free.analyze_image.return_value = SceneAnalysis()
+        free.analyze_image_stream.return_value = SceneAnalysis()
+
+        def _free_text_timeout(_text):
+            cancelled["v"] = True
+            raise TimeoutError("text request timed out")
+
+        free.analyze_text.side_effect = _free_text_timeout
+        fb = GeminiFallbackExplainer(free, paid)
+
+        text, morphs, trans = _analyze_capture(
+            img,
+            ocr,
+            fb,
+            one_shot=True,
+            is_cancelled=lambda: cancelled["v"],
+        )
+        self.assertEqual((text, morphs, trans), ("", [], ""))
+        paid.analyze_text.assert_not_called()
+        self.assertEqual(fb._fb._free_blocked_until, 0.0)
+
+        # 2) 실제 GeminiExplainer(free/paid) + GeminiFallbackExplainer 조합에서도
+        #    무료 텍스트 호출 중 취소 후 예외 시 json_mode 재시도 및 유료 호출 모두 차단
+        cancelled2 = {"v": False}
+        free_calls = {"n": 0}
+        paid_calls = {"n": 0}
+
+        google_mod = types.ModuleType("google")
+        genai_mod = types.ModuleType("google.genai")
+        types_mod = types.ModuleType("google.genai.types")
+        types_mod.HttpOptions = lambda **kw: kw
+        types_mod.GenerateContentConfig = lambda **kw: kw
+        types_mod.Part = types.SimpleNamespace(from_bytes=lambda **kw: kw)
+
+        class _Client:
+            def __init__(self, api_key: str, **_kw):
+                self._api_key = api_key
+                self.models = self
+
+            def generate_content(self, **_kw):
+                if self._api_key == "free-key":
+                    free_calls["n"] += 1
+                    cancelled2["v"] = True
+                    raise TimeoutError("free text timed out")
+                paid_calls["n"] += 1
+                return types.SimpleNamespace(text='{"sentence":"猫がいる。","translation":"고양이가 있다.","words":[]}')
+
+        genai_mod.Client = _Client
+        genai_mod.types = types_mod
+        google_mod.genai = genai_mod
+
+        with patch.dict(
+            sys.modules,
+            {"google": google_mod, "google.genai": genai_mod, "google.genai.types": types_mod},
+        ):
+            g_free = GeminiExplainer(api_key="free-key", model="m")
+            g_paid = GeminiExplainer(api_key="paid-key", model="m")
+            g_fb = GeminiFallbackExplainer(g_free, g_paid)
+            with (
+                patch.object(g_free, "analyze_image", return_value=SceneAnalysis()),
+                patch.object(g_free, "analyze_image_stream", return_value=SceneAnalysis()),
+            ):
+                res2 = _analyze_capture(
+                    img,
+                    ocr,
+                    g_fb,
+                    one_shot=True,
+                    is_cancelled=lambda: cancelled2["v"],
+                )
+        self.assertEqual(res2, ("", [], ""))
+        self.assertEqual(free_calls["n"], 1)
+        self.assertEqual(paid_calls["n"], 0)
+        self.assertEqual(g_fb._fb._free_blocked_until, 0.0)
+
+        # 3) 사전 취소 상태에서는 무료·유료 텍스트 요청 모두 호출하지 않음
+        free3 = MagicMock()
+        paid3 = MagicMock()
+        fb3 = GeminiFallbackExplainer(free3, paid3)
+        scene3 = fb3.analyze_text("猫", is_cancelled=lambda: True)
+        self.assertEqual(scene3.sentence, "")
+        free3.analyze_text.assert_not_called()
+        paid3.analyze_text.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS saved_words (
 );
 """
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 _SRS_COLUMNS = [
     ("srs_due", "TEXT"),
@@ -195,17 +195,14 @@ class VocabStore:
                 self.conn.execute(f"ALTER TABLE saved_words ADD COLUMN {name} {decl}")
         user_version = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
         if user_version < _SCHEMA_VERSION:
-            # 2f2d10c 직행 및 2d2143d 경유 업그레이드 모두에서 기존에 비구조화 설명이
-            # 작성된 행(무등급 포함)이 마이그레이션 직후 자동 정제로 덮어써지지 않도록 보호한다.
+            # 2f2d10c 직행 및 중간 버전(2d2143d/0c1403e) 경유 업그레이드 모두에서
+            # 구버전 DB는 수동 편집 이력을 구분할 수 없으므로 기존 행(구조화 태그를 쓴
+            # 무등급 수동 설명 및 의도적으로 비워 둔 설명 포함)을 모두 보호한다.
             self.conn.execute(
                 """
                 UPDATE saved_words
                 SET manual_edited = 1
                 WHERE COALESCE(manual_edited, 0) = 0
-                  AND COALESCE(TRIM(explanation), '') != ''
-                  AND COALESCE(explanation, '') NOT LIKE '%[핵심]%'
-                  AND COALESCE(explanation, '') NOT LIKE '%[문맥]%'
-                  AND COALESCE(explanation, '') NOT LIKE '%[한자]%'
                 """
             )
             self.conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")

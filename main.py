@@ -47,6 +47,7 @@ from config import (
 from dictionary.lookup import Dictionary
 from llm.backend import (
     Explainer,
+    _accepts_is_cancelled,
     build_explainer,
     compute_dhash,
     hamming_distance,
@@ -558,7 +559,10 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, 
 
     if one_shot and explainer is not None:
         try:
-            scene = explainer.analyze_text(text)
+            if _accepts_is_cancelled(explainer.analyze_text):
+                scene = explainer.analyze_text(text, is_cancelled=is_cancelled)
+            else:
+                scene = explainer.analyze_text(text)
             if is_cancelled():
                 return "", [], ""
             if scene:
@@ -566,6 +570,8 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, 
                 morphs = scene.morphs if scene.morphs else tokenize(final_text)
                 return final_text, morphs, scene.translation
         except Exception as e:  # noqa: BLE001
+            if is_cancelled():
+                return "", [], ""
             print(f"원샷 텍스트 분석 실패 → 로컬 형태소 분석 폴백: {e}", file=sys.stderr)
 
     if is_cancelled():

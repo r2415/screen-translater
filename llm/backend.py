@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import io
 import ipaddress
 import json
@@ -113,7 +114,7 @@ ONE_SHOT_TEXT_PROMPT = (
     "2. translation: 문맥에 맞는 자연스러운 한국어 번역 (영어 병기·강조 기호 없이).\n"
     "3. words: 학습 가치가 있는 주요 어절/단어 배열 (1글자 단순 조사 및 구두점 제외, 동사·형용사 활용형은 한 덩어리).\n"
     "   - s: 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻(한자어면 한국어 훈음 포함 1줄, 영어·강조 기호 금지), j: JLPT 등급(N1~N5 또는 기타)\n"
-    '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"...","m":"...","j":"N3"}]}\n'
+    '출력 JSON 형식: {{"sentence":"...","translation":"...","words":[{{"s":"...","l":"...","r":"...","p":"...","m":"...","j":"N3"}}]}}\n'
     "문장: {sentence}"
 )
 
@@ -599,6 +600,14 @@ def needs_prefetch(words: list[Morpheme]) -> bool:
     return False
 
 
+def _accepts_is_cancelled(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "is_cancelled" in params
+
+
 class Explainer(ABC):
     @abstractmethod
     def explain(self, word: str, sentence: str) -> str: ...
@@ -620,7 +629,7 @@ class Explainer(ABC):
             return SceneAnalysis()
         return self.analyze_image(image)
 
-    def analyze_text(self, sentence: str) -> SceneAnalysis:
+    def analyze_text(self, sentence: str, *, is_cancelled=None) -> SceneAnalysis:
         """일본어 문장 텍스트 → 한국어 번역 + 단어 분석 (원샷)."""
         raise NotImplementedError
 
@@ -811,7 +820,7 @@ class _CachedTextExplainer(Explainer):
                 print(f"영속 이미지 캐시 저장 실패(무시): {e}", file=sys.stderr)
 
     @abstractmethod
-    def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str: ...
+    def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str: ...
 
     def _get_cached_text(self, key: str) -> str | None:
         cached = self._text_cache.get(key)
@@ -937,7 +946,9 @@ class _CachedTextExplainer(Explainer):
                 raise
             return {}
 
-    def analyze_text(self, sentence: str) -> SceneAnalysis:
+    def analyze_text(self, sentence: str, *, is_cancelled=None) -> SceneAnalysis:
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         sentence = (sentence or "").strip()
         if not sentence:
             return SceneAnalysis()
@@ -945,7 +956,13 @@ class _CachedTextExplainer(Explainer):
         cached = self._text_cache.get(cache_key)
         if isinstance(cached, SceneAnalysis):
             return cached
-        raw = self._call_text_llm(ONE_SHOT_TEXT_PROMPT.format(sentence=sentence), json_mode=True)
+        prompt = ONE_SHOT_TEXT_PROMPT.format(sentence=sentence)
+        if "_call_text_llm" in self.__dict__:
+            raw = self._call_text_llm(prompt, json_mode=True)
+        else:
+            raw = self._call_text_llm(prompt, json_mode=True, is_cancelled=is_cancelled)
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         scene = parse_scene_json(raw, fallback_sentence=sentence)
         if scene.translation or scene.morphs:
             self._text_cache.put(cache_key, scene)
@@ -990,8 +1007,10 @@ class GeminiExplainer(_CachedTextExplainer):
             or self._model
         )
 
-    def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str:
-        return self._gen(prompt, json_mode=json_mode)
+    def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str:
+        if "_gen" in self.__dict__:
+            return self._gen(prompt, json_mode=json_mode)
+        return self._gen(prompt, json_mode=json_mode, is_cancelled=is_cancelled)
 
     def _gen(
         self,
@@ -1160,14 +1179,14 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         )
         self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
 
-    def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str:
-        return self._chat(
-            [
-                {"role": "system", "content": SYSTEM_INSTRUCTION},
-                {"role": "user", "content": prompt},
-            ],
-            json_mode=json_mode,
-        )
+    def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str:
+        messages = [
+            {"role": "system", "content": SYSTEM_INSTRUCTION},
+            {"role": "user", "content": prompt},
+        ]
+        if "_chat" in self.__dict__:
+            return self._chat(messages, json_mode=json_mode)
+        return self._chat(messages, json_mode=json_mode, is_cancelled=is_cancelled)
 
     def _chat(
         self,
@@ -1487,8 +1506,17 @@ class GeminiFallbackExplainer(Explainer):
         res = self._fb.run(_call, is_cancelled=is_cancelled)
         return res if res is not None else SceneAnalysis()
 
-    def analyze_text(self, sentence: str) -> SceneAnalysis:
-        return self._fb.run(lambda b: b.analyze_text(sentence))
+    def analyze_text(self, sentence: str, *, is_cancelled=None) -> SceneAnalysis:
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
+
+        def _call(b):
+            if _accepts_is_cancelled(b.analyze_text):
+                return b.analyze_text(sentence, is_cancelled=is_cancelled)
+            return b.analyze_text(sentence)
+
+        res = self._fb.run(_call, is_cancelled=is_cancelled)
+        return res if res is not None else SceneAnalysis()
 
     def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
         return self._fb.run(lambda b: b.prefetch_explanations(sentence, words))
