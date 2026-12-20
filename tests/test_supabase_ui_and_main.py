@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import os
+import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import config
+from review.store import VocabStore
+from review.supabase_sync import SyncResult
+from tests.test_ui_fixes import _install_qt_stubs_if_needed
 
 
 class TestSupabaseConfigAndSchema(unittest.TestCase):
@@ -58,3 +65,76 @@ class TestSupabaseConfigAndSchema(unittest.TestCase):
             "idx_saved_words_user_due",
         ):
             self.assertIn(token, sql)
+
+
+class TestReviewWindowAndMainSupabaseIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _install_qt_stubs_if_needed()
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.store = VocabStore(Path(temp.name) / "words.db")
+        self.addCleanup(self.store.close)
+
+    def make_window(self, manager=None):
+        from review.view import ReviewWindow
+
+        window = ReviewWindow(self.store, sync_manager=manager)
+        self.addCleanup(window.close)
+        return window
+
+    def pump_until(self, check):
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if check():
+                return
+            time.sleep(0.005)
+        self.fail("Qt 동기화 완료 신호를 받지 못했습니다.")
+
+    def test_review_window_supabase_button_runs_sync_and_reloads_on_pull(self):
+        manager = Mock()
+        window = self.make_window(manager)
+        with patch.object(window, "reload", wraps=window.reload) as reload:
+            window._btn_supabase_sync.click()
+            self.assertFalse(window._btn_supabase_sync.isEnabled())
+            callback = manager.sync_async.call_args.kwargs["on_done"]
+            worker = threading.Thread(target=callback, args=(SyncResult(True, 2, 1),))
+            worker.start()
+            worker.join()
+            self.pump_until(window._btn_supabase_sync.isEnabled)
+            reload.assert_called_once()
+        self.assertIn("받기 2", window._count.text())
+        self.assertIn("보내기 1", window._count.text())
+
+    def test_review_window_unconfigured_supabase_shows_hint(self):
+        window = self.make_window()
+        window._btn_supabase_sync.click()
+        self.assertIn(".env", window._count.text())
+
+    def test_review_window_show_event_triggers_async_sync(self):
+        manager = Mock()
+        window = self.make_window(manager)
+        window.show()
+        self.app.processEvents()
+        manager.sync_async.assert_called_once()
+        self.assertTrue(callable(manager.sync_async.call_args.kwargs["on_done"]))
+
+    def test_shutdown_resources_stops_sync_manager_before_closing_vocab(self):
+        from main import _shutdown_resources
+
+        tracker = Mock()
+        _shutdown_resources(
+            cancel_selection_fn=None, sync_manager=tracker.sync_manager, vocab=tracker.vocab,
+        )
+        self.assertEqual(tracker.mock_calls, [
+            call.vocab.set_change_listener(None),
+            call.sync_manager.stop(flush=True, timeout_sec=3.0),
+            call.vocab.close(),
+        ])

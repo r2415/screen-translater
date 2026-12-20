@@ -79,6 +79,25 @@ python main.py
 >
 > 🔒 OpenAI 호환 API 요청은 API 키·캡처 이미지·원문 보호를 위해 원격 `http://` 연결(루프백 주소 제외)과 HTTP 리다이렉트(3xx)를 차단합니다. 또한 `OPENAI_BASE_URL`에 인증정보(`user:pass@`), 쿼리(`?`), 프래그먼트(`#`)를 포함할 수 없습니다.
 
+### Supabase 단어장 양방향 동기화 (선택)
+
+1. Supabase 프로젝트의 SQL Editor에서 [supabase/schema.sql](supabase/schema.sql)을 실행합니다.
+2. Authentication에서 이메일·비밀번호 계정을 만듭니다. 이메일 확인이 활성화된 프로젝트에서는 계정 확인을 마친 뒤 진행합니다.
+3. 앱 실행 폴더의 `.env`에 다음 설정을 추가하고 앱을 다시 실행합니다.
+
+| 변수 | 값 |
+|---|---|
+| `SUPABASE_URL` | 프로젝트 HTTPS URL (로컬 개발은 `localhost`, `127.0.0.1`, `[::1]`의 HTTP도 허용) |
+| `SUPABASE_ANON_KEY` | 프로젝트의 publishable 키 또는 기존 anon 키 |
+| `SUPABASE_EMAIL` / `SUPABASE_PASSWORD` | Authentication에 등록한 계정 이메일과 비밀번호 |
+| `SUPABASE_SYNC_ENABLED` | 기본값 `true`. `false`로 설정하면 로컬 단어장만 사용 |
+| `SUPABASE_SYNC_DEBOUNCE_SEC` | 로컬 변경 후 동기화까지 대기하는 시간 (기본 2초) |
+| `SUPABASE_TIMEOUT_SEC` | HTTP 요청 제한 시간 (기본 15초) |
+
+앱 시작, 단어장 열기, 로컬 변경 후에 자동으로 동기화합니다. 단어장의 **Supabase 동기화** 버튼으로 즉시 실행할 수도 있습니다. 연결이 끊겨도 로컬에서 단어장과 복습 기능을 계속 사용할 수 있습니다. 미전송 변경은 다음 동기화에 포함됩니다. 여러 기기에서 같은 프로젝트와 계정을 사용하세요. 처음 연결한 계정과 프로젝트는 로컬 단어장에 기록됩니다.
+
+예문, 설명, 별표, 복습 기록, 삭제 상태가 Supabase에 저장됩니다. `.env`와 세션 캐시 파일은 다른 사람과 공유하지 마세요.
+
 ## 사용법 및 단축키
 
 ### 전역 단축키
@@ -134,6 +153,7 @@ python main.py
 | 경로 | 설명 |
 |---|---|
 | `~/.screen-translater/userdata.db` | 단어장·복습 기록 SQLite DB (WAL 모드) |
+| `~/.screen-translater/supabase_session.json` | 선택적 Supabase 인증 세션 캐시 |
 | `~/.jamdict/data/jamdict.db` | 오프라인 JMdict / KANJIDIC2 사전 DB (`tools\setup_jamdict_db.py` 설치) |
 | `dictionary/hanja_kr.json` | 내장 한국어 한자 훈음 테이블 (`tools\build_hanja_kr.py`로 재생성 가능) |
 | `~/.cache/huggingface` | `manga-ocr` 오프라인 모델 캐시 (비전 폴백/오프라인 모드 최초 사용 시 ~400MB 자동 다운로드) |

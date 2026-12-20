@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from review.card import WordCardWidget
 from review.study import ReviewSession
+from review.supabase_sync import SupabaseSyncManager, SyncResult
 
 JLPT_TABS = ["전체", "N1", "N2", "N3", "N4", "N5", "기타"]
 PAGE_SIZE = 50
@@ -179,12 +180,15 @@ class ReviewWindow(QWidget):
     """모던 카드 리스트 뷰 및 JLPT 필터를 갖춘 단어장 창."""
 
     _anki_sync_finished = Signal(str)
+    _supabase_sync_finished = Signal(str, bool)
 
-    def __init__(self, vocab, explainer=None):
+    def __init__(self, vocab, explainer=None, sync_manager: SupabaseSyncManager | None = None):
         super().__init__()
         self._vocab = vocab
         self._explainer = explainer
+        self._sync_manager = sync_manager
         self._anki_sync_finished.connect(self._on_anki_sync_finished)
+        self._supabase_sync_finished.connect(self._on_supabase_sync_finished)
         self._is_refining = False
         self._cancel_refine = False
         self._refine_thread: threading.Thread | None = None
@@ -305,6 +309,8 @@ class ReviewWindow(QWidget):
         btn_anki.clicked.connect(self._export_anki)
         self._btn_ankiconnect = QPushButton("AnkiConnect 동기화")
         self._btn_ankiconnect.clicked.connect(self._sync_ankiconnect)
+        self._btn_supabase_sync = QPushButton("Supabase 동기화")
+        self._btn_supabase_sync.clicked.connect(self._sync_supabase)
 
         top1.addWidget(self._btn_study)
         top1.addWidget(self._search, 1)
@@ -315,6 +321,7 @@ class ReviewWindow(QWidget):
         top1.addWidget(btn_csv)
         top1.addWidget(btn_anki)
         top1.addWidget(self._btn_ankiconnect)
+        top1.addWidget(self._btn_supabase_sync)
         root.addLayout(top1)
 
         # 정제 진행률 바 영역 (진행 시에만 표시)
@@ -672,6 +679,30 @@ class ReviewWindow(QWidget):
         self._count.setText(status)
         self._btn_ankiconnect.setEnabled(True)
 
+    def _sync_supabase(self) -> None:
+        if self._sync_manager is None:
+            self._count.setText(".env에서 Supabase URL, 키, 이메일, 비밀번호 및 활성화 설정을 확인하세요.")
+            return
+        if not self._btn_supabase_sync.isEnabled():
+            return
+        self._btn_supabase_sync.setEnabled(False)
+        self._count.setText("Supabase 동기화 중…")
+        if not self._sync_manager.sync_async(on_done=self._emit_supabase_sync_result):
+            self._on_supabase_sync_finished("Supabase 동기화를 시작할 수 없습니다.", False)
+
+    def _emit_supabase_sync_result(self, result: SyncResult) -> None:
+        if result.ok:
+            status = f"Supabase 받기 {result.pulled} / 보내기 {result.pushed}"
+        else:
+            status = f"Supabase 동기화 실패: {result.error}"
+        self._supabase_sync_finished.emit(status, result.pulled > 0)
+
+    def _on_supabase_sync_finished(self, status: str, should_reload: bool) -> None:
+        if should_reload:
+            self.reload()
+        self._count.setText(status)
+        self._btn_supabase_sync.setEnabled(True)
+
     def keyPressEvent(self, e) -> None:
         if e is not None and hasattr(e, "key") and e.key() == Qt.Key.Key_Escape:
             self.hide()
@@ -843,6 +874,8 @@ class ReviewWindow(QWidget):
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
+        if self._sync_manager is not None:
+            self._sync_supabase()
         if (
             self._explainer is not None
             and self.has_unrefined_words(include_failed=False)

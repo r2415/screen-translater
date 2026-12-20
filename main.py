@@ -26,12 +26,16 @@ from typing import Self
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+from pynput import keyboard
 from PySide6.QtCore import QObject, QRect, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
-from pynput import keyboard
 
-from capture.region_select import cancel_active_selection, capture_rect, select_and_capture
+from capture.region_select import (
+    cancel_active_selection,
+    capture_rect,
+    select_and_capture,
+)
 from config import (
     APP_DIR,
     CAPTURE_HOTKEY,
@@ -43,6 +47,7 @@ from config import (
     QUIT_HOTKEY,
     RECAPTURE_HOTKEY,
     REVIEW_HOTKEY,
+    is_supabase_configured,
 )
 from dictionary.lookup import Dictionary
 from llm.backend import (
@@ -149,6 +154,7 @@ from morph.tokenizer import tokenize
 from ocr import build_ocr
 from ocr.base import call_ocr
 from review.store import VocabStore
+from review.supabase_sync import SupabaseConfig, SupabaseSyncManager
 from review.view import ReviewWindow
 from ui.overlay import Overlay
 
@@ -159,21 +165,25 @@ def _selftest() -> int:
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     QApplication([])
-    import torch  # noqa: F401  (DLL 번들 검증)
     import manga_ocr  # noqa: F401  (폴백 OCR 번들 검증)
+    import torch  # noqa: F401  (DLL 번들 검증)
+
     from ocr.vision import build_vision_ocr  # 비전 OCR 번들 검증
 
     toks = [m.surface for m in tokenize("食べました")]
     d = Dictionary()
     vocab = VocabStore()           # frozen DB 경로 쓰기 검증
-    explainer = build_explainer()  # .env 로드 검증
-    vision = build_vision_ocr()    # 비전 OCR 구성 검증 (.env 키)
-    Overlay(d, explainer, vocab)   # GUI 위젯 생성 검증
-    print(
-        f"SELFTEST OK | torch {torch.__version__} | tokens {toks} | "
-        f"dict {d.available()} | vocab {vocab.count()} | llm {'O' if explainer else 'X'} | "
-        f"vision {'cfg' if vision else 'X'}"
-    )
+    try:
+        explainer = build_explainer()  # .env 로드 검증
+        vision = build_vision_ocr()    # 비전 OCR 구성 검증 (.env 키)
+        Overlay(d, explainer, vocab)   # GUI 위젯 생성 검증
+        print(
+            f"SELFTEST OK | torch {torch.__version__} | tokens {toks} | "
+            f"dict {d.available()} | vocab {vocab.count()} | llm {'O' if explainer else 'X'} | "
+            f"vision {'cfg' if vision else 'X'} | supabase {'cfg' if is_supabase_configured() else 'X'}"
+        )
+    finally:
+        vocab.close()
     return 0
 
 
@@ -619,6 +629,7 @@ def _shutdown_resources(
     tray=None,
     overlay=None,
     review_window=None,
+    sync_manager=None,
     vocab=None,
     explainer=None,
 ) -> None:
@@ -650,6 +661,13 @@ def _shutdown_resources(
             if hasattr(review_window, "stop_refine"):
                 review_window.stop_refine()
             review_window.close()
+        except Exception:  # noqa: BLE001, S110
+            pass
+    if sync_manager is not None:
+        try:
+            if vocab is not None:
+                vocab.set_change_listener(None)
+            sync_manager.stop(flush=True, timeout_sec=3.0)
         except Exception:  # noqa: BLE001, S110
             pass
     for obj in (explainer, vocab):
@@ -704,6 +722,15 @@ def main() -> int:
             except Exception as e:  # noqa: BLE001
                 print(f"영속 LLM 캐시 초기화 실패(메모리 캐시만 사용): {e}", file=sys.stderr)
         vocab = VocabStore()
+        sync_manager = None
+        try:
+            sync_config = SupabaseConfig.from_env()
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+        else:
+            if sync_config is not None:
+                sync_manager = SupabaseSyncManager(vocab, sync_config)
+                vocab.set_change_listener(sync_manager.schedule_sync)
 
         mode_str = "원샷(1회호출)" if (ONE_SHOT_MODE and explainer) else "온디맨드/오프라인"
         dict_str = (
@@ -714,7 +741,7 @@ def main() -> int:
         print(
             f"준비 완료.  사전:{dict_str}  "
             f"LLM:{'O' if explainer else 'X(.env API_KEY 설정)'}  "
-            f"모드:{mode_str}  단어장:{vocab.count()}개"
+            f"모드:{mode_str}  단어장:{vocab.count()}개  Supabase:{'O' if sync_manager else 'X'}"
         )
         print(
             f"  캡처: {CAPTURE_HOTKEY}\n  재캡처: {RECAPTURE_HOTKEY}\n"
@@ -741,6 +768,7 @@ def main() -> int:
                 tray=_tray,
                 overlay=overlay,
                 review_window=review_window["w"],
+                sync_manager=sync_manager,
                 vocab=vocab,
                 explainer=explainer,
             )
@@ -749,7 +777,7 @@ def main() -> int:
             if coordinator.busy:
                 return
             if review_window["w"] is None:
-                review_window["w"] = ReviewWindow(vocab, explainer=explainer)
+                review_window["w"] = ReviewWindow(vocab, explainer=explainer, sync_manager=sync_manager)
             w = review_window["w"]
             w.reload()
             w.show()
@@ -796,6 +824,8 @@ def main() -> int:
         listener.start()
 
         try:
+            if sync_manager is not None:
+                sync_manager.sync_async()
             return app.exec()
         finally:
             cleanup_once()
