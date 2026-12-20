@@ -523,5 +523,571 @@ class TestSupabaseStoreV3(unittest.TestCase):
         self.assertEqual(utc_iso_to_local(utc_val), "2026-12-20T18:30:45")
 
 
+class TestSupabaseMergeAndApply(unittest.TestCase):
+    def test_apply_remote_inserts_new_and_overwrites_clean_local_with_dirty_zero(self) -> None:
+        from review.store import local_iso_to_utc, utc_iso_to_local
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "apply.db")
+            try:
+                listener_calls: list[int] = []
+                store.set_change_listener(lambda: listener_calls.append(1))
+
+                first_utc = "2026-12-20T01:00:00+00:00"
+                last_utc = "2026-12-20T02:30:00Z"
+                remote_new = {
+                    "lemma": "桜",
+                    "surface": "桜",
+                    "reading": "さくら",
+                    "pos": "名詞",
+                    "gloss": "cherry blossom",
+                    "explanation": "벚꽃",
+                    "context": "桜が咲く。",
+                    "seen_count": 2,
+                    "first_seen": first_utc,
+                    "last_seen": last_utc,
+                    "starred": True,
+                    "srs_due": "2026-12-28",
+                    "srs_interval": 4,
+                    "srs_ease": 2.6,
+                    "srs_reps": 2,
+                    "srs_lapses": 0,
+                    "jlpt": "N4",
+                    "manual_edited": False,
+                    "updated_at": "2026-12-20T02:30:00.000Z",
+                    "srs_updated_at": "2026-12-20T02:30:00.000Z",
+                    "starred_updated_at": "2026-12-20T02:30:00.000Z",
+                    "meta_updated_at": "2026-12-20T02:30:00.000Z",
+                    "deleted_at": None,
+                    "reset_at": None,
+                }
+                res_insert = store.apply_remote_rows([remote_new])
+                self.assertEqual(
+                    res_insert,
+                    {"inserted": 1, "updated": 0, "merged": 0, "unchanged": 0},
+                )
+                row = store.get_by_lemma("桜")
+                self.assertIsNotNone(row)
+                assert row is not None
+                self.assertEqual(row["dirty"], 0)
+                self.assertEqual(row["starred"], 1)
+                self.assertEqual(row["manual_edited"], 0)
+                self.assertEqual(row["first_seen"], utc_iso_to_local(first_utc))
+                self.assertEqual(row["last_seen"], utc_iso_to_local(last_utc))
+                self.assertEqual(row["srs_due"], "2026-12-28")
+                self.assertEqual(row["jlpt"], "N4")
+
+                # 동일 원격 행 재적용 → unchanged, DB 쓰기 없음
+                res_same = store.apply_remote_rows([remote_new])
+                self.assertEqual(
+                    res_same,
+                    {"inserted": 0, "updated": 0, "merged": 0, "unchanged": 1},
+                )
+
+                # clean local(dirty=0) 행은 원격 값으로 덮어쓰고 dirty=0 유지
+                remote_upd = dict(remote_new)
+                remote_upd["reading"] = "サクラ"
+                remote_upd["starred"] = False
+                remote_upd["manual_edited"] = True
+                remote_upd["explanation"] = "수동 수정된 벚꽃"
+                remote_upd["last_seen"] = local_iso_to_utc("2026-12-20T15:00:00")
+                remote_upd["updated_at"] = "2026-12-20T06:00:00.000Z"
+                remote_upd["starred_updated_at"] = "2026-12-20T06:00:00.000Z"
+                remote_upd["meta_updated_at"] = "2026-12-20T06:00:00.000Z"
+
+                res_upd = store.apply_remote_rows([remote_upd])
+                self.assertEqual(
+                    res_upd,
+                    {"inserted": 0, "updated": 1, "merged": 0, "unchanged": 0},
+                )
+                row2 = store.get_by_lemma("桜")
+                self.assertIsNotNone(row2)
+                assert row2 is not None
+                self.assertEqual(row2["dirty"], 0)
+                self.assertEqual(row2["reading"], "サクラ")
+                self.assertEqual(row2["starred"], 0)
+                self.assertEqual(row2["manual_edited"], 1)
+                self.assertEqual(row2["explanation"], "수동 수정된 벚꽃")
+                self.assertEqual(row2["last_seen"], "2026-12-20T15:00:00")
+
+                # pull 반영은 변경 리스너(디바운스 push 트리거)를 호출하지 않아야 한다.
+                self.assertEqual(listener_calls, [])
+            finally:
+                store.close()
+
+    def test_merge_preserves_remote_srs_on_pc_resave(self) -> None:
+        from review.store import local_iso_to_utc, merge_word_rows, utc_iso_to_local
+
+        t1 = "2026-12-20T09:00:01.000Z"
+        t2 = "2026-12-20T09:00:02.000Z"
+        t3 = "2026-12-20T09:00:03.000Z"
+        early_local = "2026-12-20T10:00:00"
+        mid_utc = "2026-12-20T05:00:00+00:00"
+        late_local = "2026-12-20T18:00:00"
+
+        local = {
+            "lemma": "食べる",
+            "surface": "食べた",
+            "reading": "たべる",
+            "pos": "動詞",
+            "gloss": "eat",
+            "explanation": "먹다",
+            "context": "L1\nL2",
+            "seen_count": 2,
+            "first_seen": early_local,
+            "last_seen": late_local,
+            "starred": 0,
+            "srs_due": None,
+            "srs_interval": 0,
+            "srs_ease": 2.5,
+            "srs_reps": 0,
+            "srs_lapses": 0,
+            "jlpt": "N5",
+            "manual_edited": 0,
+            "updated_at": t3,
+            "srs_updated_at": None,
+            "starred_updated_at": None,
+            "meta_updated_at": t1,
+            "deleted_at": None,
+            "reset_at": None,
+        }
+        remote = {
+            "lemma": "食べる",
+            "surface": "食べる",
+            "reading": "たべる",
+            "pos": "動詞",
+            "gloss": "eat",
+            "explanation": "먹다",
+            "context": "L1\nR2",
+            "seen_count": 1,
+            "first_seen": local_iso_to_utc("2026-12-20T09:00:00"),
+            "last_seen": mid_utc,
+            "starred": False,
+            "srs_due": "2026-12-30",
+            "srs_interval": 10,
+            "srs_ease": 2.65,
+            "srs_reps": 3,
+            "srs_lapses": 1,
+            "jlpt": "N5",
+            "manual_edited": False,
+            "updated_at": t2,
+            "srs_updated_at": t2,
+            "starred_updated_at": None,
+            "meta_updated_at": t1,
+            "deleted_at": None,
+            "reset_at": None,
+        }
+
+        merged = merge_word_rows(local, remote)
+        self.assertEqual(merged["srs_reps"], 3)
+        self.assertEqual(merged["srs_due"], "2026-12-30")
+        self.assertEqual(merged["srs_interval"], 10)
+        self.assertEqual(merged["srs_ease"], 2.65)
+        self.assertEqual(merged["srs_lapses"], 1)
+        self.assertEqual(merged["srs_updated_at"], t2)
+        self.assertEqual(merged["seen_count"], 2)
+        self.assertEqual(merged["context"], "L1\nL2\nR2")
+        self.assertEqual(merged["updated_at"], t3)
+        self.assertEqual(merged["first_seen"], "2026-12-20T09:00:00")
+        self.assertEqual(
+            merged["last_seen"],
+            max(
+                [late_local, utc_iso_to_local(mid_utc)],
+                key=lambda s: local_iso_to_utc(s) or "",
+            ),
+        )
+        self.assertEqual(merged["starred"], 0)
+        self.assertEqual(merged["manual_edited"], 0)
+
+        # apply_remote_rows에서도 dirty=1을 유지하며 병합되어야 한다.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "merge_srs.db")
+            try:
+                listener_calls: list[int] = []
+                store.set_change_listener(lambda: listener_calls.append(1))
+                store.save(
+                    Saved(
+                        lemma="食べる",
+                        surface="食べた",
+                        reading="たべる",
+                        pos="動詞",
+                        gloss="eat",
+                        explanation="먹다",
+                        context="L1",
+                        jlpt="N5",
+                    )
+                )
+                store.save(
+                    Saved(
+                        lemma="食べる",
+                        surface="食べた",
+                        reading="たべる",
+                        pos="動詞",
+                        gloss="eat",
+                        explanation="먹다",
+                        context="L2",
+                        jlpt="N5",
+                    )
+                )
+                store.conn.execute(
+                    "UPDATE saved_words SET updated_at = ?, meta_updated_at = ? "
+                    "WHERE lemma = '食べる'",
+                    (t3, t1),
+                )
+                store.conn.commit()
+                listener_calls.clear()
+
+                res = store.apply_remote_rows([remote])
+                self.assertEqual(
+                    res,
+                    {"inserted": 0, "updated": 0, "merged": 1, "unchanged": 0},
+                )
+                saved = store.get_by_lemma("食べる")
+                assert saved is not None
+                self.assertEqual(saved["dirty"], 1)
+                self.assertEqual(saved["srs_reps"], 3)
+                self.assertEqual(saved["srs_due"], "2026-12-30")
+                self.assertEqual(saved["srs_updated_at"], t2)
+                self.assertEqual(saved["seen_count"], 2)
+                self.assertEqual(saved["context"].splitlines(), ["L1", "L2", "R2"])
+                self.assertEqual(listener_calls, [])
+            finally:
+                store.close()
+
+    def test_merge_preserves_remote_star_and_meta_on_pc_resave(self) -> None:
+        from review.store import merge_word_rows
+
+        t1 = "2026-12-20T09:00:01.000Z"
+        t2 = "2026-12-20T09:00:02.000Z"
+        t3 = "2026-12-20T09:00:03.000Z"
+
+        local = {
+            "lemma": "走る",
+            "surface": "走る",
+            "reading": "old",
+            "pos": "動詞",
+            "gloss": "run",
+            "explanation": "달리다",
+            "context": "L1",
+            "seen_count": 2,
+            "first_seen": "2026-12-20T12:00:00",
+            "last_seen": "2026-12-20T13:00:00",
+            "starred": 0,
+            "srs_due": None,
+            "srs_interval": 0,
+            "srs_ease": 2.5,
+            "srs_reps": 0,
+            "srs_lapses": 0,
+            "jlpt": "",
+            "manual_edited": 0,
+            "updated_at": t3,
+            "srs_updated_at": None,
+            "starred_updated_at": None,
+            "meta_updated_at": t1,
+            "deleted_at": None,
+            "reset_at": None,
+        }
+        remote = {
+            "lemma": "走る",
+            "surface": "走る",
+            "reading": "new",
+            "pos": "動詞",
+            "gloss": "run",
+            "explanation": "달리다",
+            "context": "R1",
+            "seen_count": 1,
+            "first_seen": "2026-12-20T03:00:00+00:00",
+            "last_seen": "2026-12-20T03:30:00+00:00",
+            "starred": True,
+            "srs_due": None,
+            "srs_interval": 0,
+            "srs_ease": 2.5,
+            "srs_reps": 0,
+            "srs_lapses": 0,
+            "jlpt": "N2",
+            "manual_edited": False,
+            "updated_at": t2,
+            "srs_updated_at": None,
+            "starred_updated_at": t2,
+            "meta_updated_at": t2,
+            "deleted_at": None,
+            "reset_at": None,
+        }
+
+        merged = merge_word_rows(local, remote)
+        self.assertEqual(merged["starred"], 1)
+        self.assertEqual(merged["starred_updated_at"], t2)
+        self.assertEqual(merged["reading"], "new")
+        self.assertEqual(merged["jlpt"], "N2")
+        self.assertEqual(merged["meta_updated_at"], t2)
+        self.assertEqual(merged["updated_at"], t3)
+
+    def test_merge_manual_edited_and_structured_explanation_protection(self) -> None:
+        from review.store import merge_word_rows
+
+        t1 = "2026-12-20T09:00:01.000Z"
+        t2 = "2026-12-20T09:00:02.000Z"
+
+        base = {
+            "lemma": "約束",
+            "surface": "約束",
+            "reading": "やくそく",
+            "pos": "名詞",
+            "gloss": "promise",
+            "explanation": "",
+            "context": "",
+            "seen_count": 1,
+            "first_seen": "2026-12-20T10:00:00",
+            "last_seen": "2026-12-20T10:00:00",
+            "starred": 0,
+            "srs_due": None,
+            "srs_interval": 0,
+            "srs_ease": 2.5,
+            "srs_reps": 0,
+            "srs_lapses": 0,
+            "jlpt": "N3",
+            "manual_edited": 0,
+            "updated_at": t1,
+            "srs_updated_at": None,
+            "starred_updated_at": None,
+            "meta_updated_at": t1,
+            "deleted_at": None,
+            "reset_at": None,
+        }
+
+        # (a) 한쪽만 manual_edited=1이면 meta_updated_at과 무관하게 보존
+        local_manual = dict(
+            base, manual_edited=1, explanation="수동 메모", meta_updated_at=t1, updated_at=t1
+        )
+        remote_ai = dict(
+            base,
+            manual_edited=0,
+            explanation="[핵심] AI 설명",
+            meta_updated_at=t2,
+            updated_at=t2,
+        )
+        m_a1 = merge_word_rows(local_manual, remote_ai)
+        self.assertEqual(m_a1["manual_edited"], 1)
+        self.assertEqual(m_a1["explanation"], "수동 메모")
+
+        m_a2 = merge_word_rows(remote_ai, local_manual)
+        self.assertEqual(m_a2["manual_edited"], 1)
+        self.assertEqual(m_a2["explanation"], "수동 메모")
+
+        # (b) 양쪽 모두 manual_edited=1이면 최신 meta_updated_at 채택 (의도적 빈 설명 유지)
+        local_manual_old = dict(
+            base, manual_edited=1, explanation="예전 수동", meta_updated_at=t1, updated_at=t1
+        )
+        remote_manual_new_empty = dict(
+            base, manual_edited=1, explanation="", meta_updated_at=t2, updated_at=t2
+        )
+        m_b = merge_word_rows(local_manual_old, remote_manual_new_empty)
+        self.assertEqual(m_b["manual_edited"], 1)
+        self.assertEqual(m_b["explanation"], "")
+
+        # (c) 양쪽 모두 manual_edited=0이면 구조화 설명 우선
+        local_unstruct_new = dict(
+            base, manual_edited=0, explanation="비구조화", meta_updated_at=t2, updated_at=t2
+        )
+        remote_struct_old = dict(
+            base,
+            manual_edited=0,
+            explanation="[문맥] 구조화 설명",
+            meta_updated_at=t1,
+            updated_at=t1,
+        )
+        m_c1 = merge_word_rows(local_unstruct_new, remote_struct_old)
+        self.assertEqual(m_c1["manual_edited"], 0)
+        self.assertEqual(m_c1["explanation"], "[문맥] 구조화 설명")
+
+        # 둘 다 구조화이면 최신 meta_updated_at 채택
+        local_struct_old = dict(
+            base,
+            manual_edited=0,
+            explanation="[핵심] 옛날",
+            meta_updated_at=t1,
+            updated_at=t1,
+        )
+        remote_struct_new = dict(
+            base,
+            manual_edited=0,
+            explanation="[한자] 최신",
+            meta_updated_at=t2,
+            updated_at=t2,
+        )
+        m_c2 = merge_word_rows(local_struct_old, remote_struct_new)
+        self.assertEqual(m_c2["manual_edited"], 0)
+        self.assertEqual(m_c2["explanation"], "[한자] 최신")
+
+    def test_merge_delete_vs_active_and_reset_at_generation_dominance(self) -> None:
+        from review.store import merge_word_rows
+
+        t1 = "2026-12-20T09:00:01.000Z"
+        t2 = "2026-12-20T09:00:02.000Z"
+        t3 = "2026-12-20T09:00:03.000Z"
+        t4 = "2026-12-20T09:00:04.000Z"
+
+        # (a) 더 최신 원격 soft-delete가 로컬 활성 dirty 행을 삭제한다.
+        local_active = {
+            "lemma": "裏切り",
+            "surface": "裏切り",
+            "reading": "うらぎり",
+            "pos": "名詞",
+            "gloss": "betrayal",
+            "explanation": "배신",
+            "context": "active",
+            "seen_count": 2,
+            "first_seen": "2026-12-20T10:00:00",
+            "last_seen": "2026-12-20T11:00:00",
+            "starred": 1,
+            "srs_due": "2026-12-30",
+            "srs_interval": 5,
+            "srs_ease": 2.5,
+            "srs_reps": 2,
+            "srs_lapses": 0,
+            "jlpt": "N2",
+            "manual_edited": 1,
+            "updated_at": t1,
+            "srs_updated_at": t1,
+            "starred_updated_at": t1,
+            "meta_updated_at": t1,
+            "deleted_at": None,
+            "reset_at": None,
+        }
+        remote_deleted = dict(local_active, deleted_at=t2, updated_at=t2)
+        m_del = merge_word_rows(local_active, remote_deleted)
+        self.assertEqual(m_del["deleted_at"], t2)
+        self.assertEqual(m_del["updated_at"], t2)
+
+        # (b) 로컬 오프라인 삭제→재저장(reset_at=T3)이 이전 세대 원격 활성 행(updated_at=T2)을 지배한다.
+        local_resurrected = {
+            "lemma": "約束",
+            "surface": "約束",
+            "reading": "やくそく",
+            "pos": "名詞",
+            "gloss": "new promise",
+            "explanation": "새 뜻",
+            "context": "fresh",
+            "seen_count": 1,
+            "first_seen": "2026-12-20T12:00:00",
+            "last_seen": "2026-12-20T12:00:00",
+            "starred": 0,
+            "srs_due": None,
+            "srs_interval": 0,
+            "srs_ease": 2.5,
+            "srs_reps": 0,
+            "srs_lapses": 0,
+            "jlpt": "",
+            "manual_edited": 0,
+            "updated_at": t3,
+            "srs_updated_at": None,
+            "starred_updated_at": None,
+            "meta_updated_at": t3,
+            "deleted_at": None,
+            "reset_at": t3,
+        }
+        remote_stale = {
+            "lemma": "約束",
+            "surface": "約束",
+            "reading": "やくそく",
+            "pos": "名詞",
+            "gloss": "old promise",
+            "explanation": "옛 수동 메모",
+            "context": "stale",
+            "seen_count": 7,
+            "first_seen": "2026-12-01T00:00:00+00:00",
+            "last_seen": "2026-12-19T00:00:00+00:00",
+            "starred": True,
+            "srs_due": "2027-01-20",
+            "srs_interval": 20,
+            "srs_ease": 2.8,
+            "srs_reps": 5,
+            "srs_lapses": 1,
+            "jlpt": "N3",
+            "manual_edited": True,
+            "updated_at": t2,
+            "srs_updated_at": t2,
+            "starred_updated_at": t2,
+            "meta_updated_at": t2,
+            "deleted_at": None,
+            "reset_at": None,
+        }
+        m_gen = merge_word_rows(local_resurrected, remote_stale)
+        self.assertIsNone(m_gen["deleted_at"])
+        self.assertEqual(m_gen["reset_at"], t3)
+        self.assertEqual(m_gen["updated_at"], t3)
+        self.assertEqual(m_gen["seen_count"], 1)
+        self.assertEqual(m_gen["srs_reps"], 0)
+        self.assertIsNone(m_gen["srs_due"])
+        self.assertIsNone(m_gen["srs_updated_at"])
+        self.assertEqual(m_gen["starred"], 0)
+        self.assertEqual(m_gen["manual_edited"], 0)
+        self.assertEqual(m_gen["context"], "fresh")
+        self.assertEqual(m_gen["explanation"], "새 뜻")
+        self.assertEqual(m_gen["jlpt"], "")
+
+        # (c) 원격 부활 이후 후속 수정(updated_at=T4 > reset_at=T3)이면 필드별 병합 수행
+        remote_post_reset = dict(
+            local_resurrected,
+            srs_reps=1,
+            srs_due="2026-12-25",
+            srs_updated_at=t4,
+            updated_at=t4,
+            reset_at=t3,
+        )
+        m_post = merge_word_rows(local_resurrected, remote_post_reset)
+        self.assertEqual(m_post["srs_reps"], 1)
+        self.assertEqual(m_post["srs_due"], "2026-12-25")
+        self.assertEqual(m_post["reset_at"], t3)
+        self.assertEqual(m_post["updated_at"], t4)
+
+    def test_merge_fills_empty_meta_fields_from_older_side(self) -> None:
+        from review.store import merge_word_rows
+
+        t1 = "2026-12-20T09:00:01.000Z"
+        t2 = "2026-12-20T09:00:02.000Z"
+
+        local_newer_empty = {
+            "lemma": "食べる",
+            "surface": "食べる",
+            "reading": "",
+            "pos": "動詞",
+            "gloss": "",
+            "explanation": "먹다",
+            "context": "",
+            "seen_count": 1,
+            "first_seen": "2026-12-20T10:00:00",
+            "last_seen": "2026-12-20T10:00:00",
+            "starred": 0,
+            "srs_due": None,
+            "srs_interval": 0,
+            "srs_ease": 2.5,
+            "srs_reps": 0,
+            "srs_lapses": 0,
+            "jlpt": "N5",
+            "manual_edited": 0,
+            "updated_at": t2,
+            "srs_updated_at": None,
+            "starred_updated_at": None,
+            "meta_updated_at": t2,
+            "deleted_at": None,
+            "reset_at": None,
+        }
+        remote_older_filled = dict(
+            local_newer_empty,
+            reading="たべる",
+            gloss="eat",
+            jlpt="N4",
+            updated_at=t1,
+            meta_updated_at=t1,
+        )
+
+        merged = merge_word_rows(local_newer_empty, remote_older_filled)
+        self.assertEqual(merged["reading"], "たべる")
+        self.assertEqual(merged["gloss"], "eat")
+        self.assertEqual(merged["jlpt"], "N5")
+        self.assertEqual(merged["meta_updated_at"], t2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,10 +18,11 @@ import sqlite3
 import tempfile
 import threading
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 from config import APP_DIR
 
@@ -228,6 +229,296 @@ def _merge_contexts(existing: str, incoming: str, limit: int = _MAX_CONTEXTS) ->
                 if len(items) >= limit:
                     return "\n".join(items)
     return "\n".join(items)
+
+
+_SYNC_COLUMNS = (
+    "lemma",
+    "surface",
+    "reading",
+    "pos",
+    "gloss",
+    "explanation",
+    "context",
+    "seen_count",
+    "first_seen",
+    "last_seen",
+    "starred",
+    "srs_due",
+    "srs_interval",
+    "srs_ease",
+    "srs_reps",
+    "srs_lapses",
+    "jlpt",
+    "manual_edited",
+    "updated_at",
+    "srs_updated_at",
+    "starred_updated_at",
+    "meta_updated_at",
+    "deleted_at",
+    "reset_at",
+)
+
+_SYNC_TEXT_COLUMNS = ("surface", "reading", "pos", "gloss", "explanation", "context", "jlpt")
+_SYNC_TS_COLUMNS = (
+    "updated_at",
+    "srs_updated_at",
+    "starred_updated_at",
+    "meta_updated_at",
+    "deleted_at",
+    "reset_at",
+)
+_SYNC_META_FILL_COLUMNS = ("surface", "reading", "pos", "gloss", "jlpt")
+_SYNC_SRS_COLUMNS = (
+    "srs_due",
+    "srs_interval",
+    "srs_ease",
+    "srs_reps",
+    "srs_lapses",
+    "srs_updated_at",
+)
+
+
+def _parse_utc_ts(value: str | None) -> datetime | None:
+    """ISO-8601 타임스탬프를 UTC aware datetime으로 파싱 (빈 값/파싱 실패는 None)."""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _clean_opt_ts(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+def _normalize_seen_ts(value: Any, *, assume_utc_if_naive: bool) -> str:
+    raw = str(value).strip() if value is not None else ""
+    if not raw:
+        return ""
+    if assume_utc_if_naive:
+        return utc_iso_to_local(raw)
+    utc_val = local_iso_to_utc(raw)
+    if utc_val is None:
+        return ""
+    return utc_iso_to_local(utc_val)
+
+
+def _normalize_word_row(
+    row: Mapping[str, Any], *, remote_seen_utc: bool = False
+) -> dict[str, Any]:
+    raw = dict(row)
+    seen_val = raw.get("seen_count")
+    ease_val = raw.get("srs_ease")
+    due_val = raw.get("srs_due")
+    return {
+        "lemma": "" if raw.get("lemma") is None else str(raw.get("lemma")),
+        **{
+            col: "" if raw.get(col) is None else str(raw.get(col))
+            for col in _SYNC_TEXT_COLUMNS
+        },
+        "seen_count": 1 if seen_val is None else int(seen_val),
+        "first_seen": _normalize_seen_ts(
+            raw.get("first_seen"), assume_utc_if_naive=remote_seen_utc
+        ),
+        "last_seen": _normalize_seen_ts(
+            raw.get("last_seen"), assume_utc_if_naive=remote_seen_utc
+        ),
+        "starred": int(bool(raw.get("starred"))),
+        "srs_due": None if due_val is None or str(due_val).strip() == "" else str(due_val).strip(),
+        "srs_interval": int(raw.get("srs_interval") or 0),
+        "srs_ease": 2.5 if ease_val is None else float(ease_val),
+        "srs_reps": int(raw.get("srs_reps") or 0),
+        "srs_lapses": int(raw.get("srs_lapses") or 0),
+        "manual_edited": int(bool(raw.get("manual_edited"))),
+        **{col: _clean_opt_ts(raw.get(col)) for col in _SYNC_TS_COLUMNS},
+    }
+
+
+def _ts_gt(a: datetime | None, b: datetime | None) -> bool:
+    if a is None:
+        return False
+    if b is None:
+        return True
+    return a > b
+
+
+def _max_ts_str(a: str | None, b: str | None) -> str | None:
+    a_dt = _parse_utc_ts(a)
+    b_dt = _parse_utc_ts(b)
+    if a_dt is None and b_dt is None:
+        return a or b or None
+    if b_dt is None or (a_dt is not None and a_dt >= b_dt):
+        return a
+    return b
+
+
+def _pick_seen_ts(a: str, b: str, *, pick_later: bool) -> str:
+    a_dt = _parse_utc_ts(local_iso_to_utc(a))
+    b_dt = _parse_utc_ts(local_iso_to_utc(b))
+    if a_dt is None and b_dt is None:
+        return a or b
+    if a_dt is None:
+        return b
+    if b_dt is None:
+        return a
+    if pick_later:
+        return a if a_dt >= b_dt else b
+    return a if a_dt <= b_dt else b
+
+
+def _synced_rows_equal(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    ts_cols = set(_SYNC_TS_COLUMNS)
+    for col in _SYNC_COLUMNS:
+        av, bv = a[col], b[col]
+        if col in ts_cols:
+            if av == bv:
+                continue
+            a_dt = _parse_utc_ts(av)
+            b_dt = _parse_utc_ts(bv)
+            if a_dt is not None and b_dt is not None and a_dt == b_dt:
+                continue
+            return False
+        if av != bv:
+            return False
+    return True
+
+
+def merge_word_rows(
+    local: Mapping[str, Any], remote: Mapping[str, Any]
+) -> dict[str, Any]:
+    """로컬(dirty=1) 행과 원격 행을 설계 5.4 규칙(0→1→2)에 따라 결정론적으로 병합."""
+    loc = _normalize_word_row(local, remote_seen_utc=False)
+    rem = _normalize_word_row(remote, remote_seen_utc=False)
+
+    l_upd = _parse_utc_ts(loc["updated_at"])
+    r_upd = _parse_utc_ts(rem["updated_at"])
+    l_reset = _parse_utc_ts(loc["reset_at"])
+    r_reset = _parse_utc_ts(rem["reset_at"])
+
+    # 규칙 0: 세대 초기화(reset_at) 우선 비교
+    if l_reset is not None and _ts_gt(l_reset, r_reset) and (r_upd is None or l_reset >= r_upd):
+        return dict(loc)
+    if r_reset is not None and _ts_gt(r_reset, l_reset) and (l_upd is None or r_reset >= l_upd):
+        return dict(rem)
+
+    # 규칙 1: 삭제 vs 활성 상태 (updated_at 최신 우선, 동률이면 원격 우선)
+    if _ts_gt(l_upd, r_upd):
+        newer, older = loc, rem
+    else:
+        newer, older = rem, loc
+
+    if newer["deleted_at"] is not None or older["deleted_at"] is not None:
+        chosen = dict(newer)
+        if chosen["deleted_at"] is not None:
+            chosen["reset_at"] = _max_ts_str(loc["reset_at"], rem["reset_at"])
+        return chosen
+
+    # 규칙 2: 양쪽 모두 활성 상태 — 도메인별 병합
+    l_srs_dt = _parse_utc_ts(loc["srs_updated_at"])
+    r_srs_dt = _parse_utc_ts(rem["srs_updated_at"])
+    if l_srs_dt is not None or r_srs_dt is not None:
+        if _ts_gt(l_srs_dt, r_srs_dt):
+            srs_winner = loc
+        elif _ts_gt(r_srs_dt, l_srs_dt):
+            srs_winner = rem
+        else:
+            srs_winner = newer
+    else:
+        loc_has_srs = loc["srs_reps"] > 0 or bool(loc["srs_due"])
+        rem_has_srs = rem["srs_reps"] > 0 or bool(rem["srs_due"])
+        if loc_has_srs and not rem_has_srs:
+            srs_winner = loc
+        elif rem_has_srs and not loc_has_srs:
+            srs_winner = rem
+        else:
+            srs_winner = newer
+
+    l_star_dt = _parse_utc_ts(loc["starred_updated_at"])
+    r_star_dt = _parse_utc_ts(rem["starred_updated_at"])
+    if l_star_dt is not None or r_star_dt is not None:
+        if _ts_gt(l_star_dt, r_star_dt):
+            star_winner = loc
+        elif _ts_gt(r_star_dt, l_star_dt):
+            star_winner = rem
+        else:
+            star_winner = newer
+    else:
+        if loc["starred"] == 1 and rem["starred"] == 0:
+            star_winner = loc
+        elif rem["starred"] == 1 and loc["starred"] == 0:
+            star_winner = rem
+        else:
+            star_winner = newer
+
+    l_meta_dt = _parse_utc_ts(loc["meta_updated_at"]) or l_upd
+    r_meta_dt = _parse_utc_ts(rem["meta_updated_at"]) or r_upd
+    if _ts_gt(l_meta_dt, r_meta_dt):
+        meta_newer, meta_older = loc, rem
+    elif _ts_gt(r_meta_dt, l_meta_dt):
+        meta_newer, meta_older = rem, loc
+    else:
+        meta_newer, meta_older = newer, older
+
+    l_manual = bool(loc["manual_edited"])
+    r_manual = bool(rem["manual_edited"])
+    if l_manual and not r_manual:
+        exp_winner = loc
+        merged_manual = 1
+    elif r_manual and not l_manual:
+        exp_winner = rem
+        merged_manual = 1
+    elif l_manual and r_manual:
+        exp_winner = meta_newer
+        merged_manual = 1
+    else:
+        l_struct = _is_structured_explanation(loc["explanation"])
+        r_struct = _is_structured_explanation(rem["explanation"])
+        if l_struct and not r_struct:
+            exp_winner = loc
+        elif r_struct and not l_struct:
+            exp_winner = rem
+        else:
+            exp_winner = meta_newer
+        merged_manual = 0
+
+    if loc["meta_updated_at"] is None and rem["meta_updated_at"] is None:
+        merged_meta_ts = None
+    else:
+        merged_meta_ts = _max_ts_str(
+            meta_newer["meta_updated_at"] or meta_newer["updated_at"],
+            meta_older["meta_updated_at"] or meta_older["updated_at"],
+        )
+
+    merged: dict[str, Any] = {
+        "lemma": loc["lemma"] or rem["lemma"],
+        "explanation": exp_winner["explanation"],
+        "context": _merge_contexts(newer["context"], older["context"], limit=_MAX_CONTEXTS),
+        "seen_count": max(loc["seen_count"], rem["seen_count"]),
+        "first_seen": _pick_seen_ts(loc["first_seen"], rem["first_seen"], pick_later=False),
+        "last_seen": _pick_seen_ts(loc["last_seen"], rem["last_seen"], pick_later=True),
+        "starred": star_winner["starred"],
+        "starred_updated_at": star_winner["starred_updated_at"],
+        "manual_edited": merged_manual,
+        "updated_at": _max_ts_str(loc["updated_at"], rem["updated_at"]),
+        "meta_updated_at": merged_meta_ts,
+        "deleted_at": None,
+        "reset_at": _max_ts_str(loc["reset_at"], rem["reset_at"]),
+    }
+    for col in _SYNC_META_FILL_COLUMNS:
+        merged[col] = meta_newer[col] if meta_newer[col].strip() else meta_older[col]
+    for col in _SYNC_SRS_COLUMNS:
+        merged[col] = srs_winner[col]
+    return merged
 
 
 class VocabStore:
@@ -819,6 +1110,63 @@ class VocabStore:
                 updated += cur.rowcount
             self.conn.commit()
         return updated
+
+    def apply_remote_rows(self, remote_rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+        """원격 행 목록을 단일 트랜잭션으로 로컬 DB에 반영(변경 리스너 미호출)."""
+        stats = {"inserted": 0, "updated": 0, "merged": 0, "unchanged": 0}
+        if not remote_rows:
+            return stats
+
+        insert_cols = (*_SYNC_COLUMNS, "dirty")
+        insert_sql = (
+            f"INSERT INTO saved_words ({', '.join(insert_cols)}) "
+            f"VALUES ({', '.join('?' for _ in insert_cols)})"
+        )
+        update_cols = tuple(c for c in _SYNC_COLUMNS if c != "lemma")
+        update_sql = (
+            f"UPDATE saved_words SET {', '.join(f'{c} = ?' for c in update_cols)}, "
+            "dirty = ? WHERE id = ?"
+        )
+
+        with self._lock:
+            try:
+                for raw_remote in remote_rows:
+                    rem = _normalize_word_row(raw_remote, remote_seen_utc=True)
+                    lemma = rem["lemma"].strip()
+                    if not lemma:
+                        continue
+                    rem["lemma"] = lemma
+
+                    existing = self.conn.execute(
+                        "SELECT * FROM saved_words WHERE lemma = ?", (lemma,)
+                    ).fetchone()
+                    if existing is None:
+                        self.conn.execute(
+                            insert_sql, tuple(rem[c] for c in _SYNC_COLUMNS) + (0,)
+                        )
+                        stats["inserted"] += 1
+                    elif not existing["dirty"]:
+                        loc = _normalize_word_row(existing, remote_seen_utc=False)
+                        if _synced_rows_equal(loc, rem):
+                            stats["unchanged"] += 1
+                        else:
+                            self.conn.execute(
+                                update_sql,
+                                tuple(rem[c] for c in update_cols) + (0, existing["id"]),
+                            )
+                            stats["updated"] += 1
+                    else:
+                        merged = merge_word_rows(existing, rem)
+                        self.conn.execute(
+                            update_sql,
+                            tuple(merged[c] for c in update_cols) + (1, existing["id"]),
+                        )
+                        stats["merged"] += 1
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+        return stats
 
     def get_sync_meta(self, key: str) -> str | None:
         """sync_meta 테이블에서 동기화 메타 값 조회."""
