@@ -8,7 +8,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +18,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from config import APP_DIR, is_supabase_configured
-from review.store import _SYNC_COLUMNS, _atomic_write_text, local_iso_to_utc
+from review.store import _SYNC_COLUMNS, VocabStore, _atomic_write_text, local_iso_to_utc
 
 
 class SupabaseSyncError(RuntimeError):
@@ -313,3 +313,159 @@ class SupabaseRestClient:
                 headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
             )
         return len(rows)
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    ok: bool
+    pulled: int = 0
+    pushed: int = 0
+    error: str = ""
+
+
+class SupabaseSyncManager:
+    def __init__(
+        self,
+        vocab: VocabStore,
+        config: SupabaseConfig,
+        auth_client: SupabaseAuthClient | None = None,
+        rest_client: SupabaseRestClient | None = None,
+    ):
+        self._vocab = vocab
+        self._config = config
+        self._auth = auth_client if auth_client is not None else SupabaseAuthClient(config)
+        self._rest = rest_client if rest_client is not None else SupabaseRestClient(config, self._auth)
+        self._sync_lock = threading.Lock()
+        self._state = threading.Lock()
+        self._timer: threading.Timer | None = None
+        self._flush_worker: threading.Thread | None = None
+        self._running = 0
+        self._stopping = False
+        self._closed = False
+
+    def _check_open(self):
+        if self._closed:
+            raise SupabaseSyncError("Supabase 동기화가 종료되었습니다.")
+
+    def _run(self, *, flush_only=False) -> SyncResult:
+        pulled = pushed = 0
+        with self._state:
+            if self._closed or (self._stopping and not flush_only):
+                return SyncResult(False, error="Supabase 동기화가 종료되었습니다.")
+            self._running += 1
+        try:
+            with self._sync_lock:
+                with self._state:
+                    self._check_open()
+                    if self._stopping and not flush_only:
+                        return SyncResult(False, error="Supabase 동기화가 종료되었습니다.")
+                    if flush_only and not self._vocab.get_dirty_rows(limit=1):
+                        return SyncResult(True)
+                user_id = self._auth.ensure_session()["user_id"]
+                with self._state:
+                    self._check_open()
+                    linked_user = self._vocab.get_sync_meta("last_synced_user_id")
+                    linked_url = self._vocab.get_sync_meta("last_synced_url")
+                    if (linked_user and linked_user != user_id) or (
+                        linked_url and linked_url != self._config.url
+                    ):
+                        raise SupabaseUserMismatchError()
+                    cursor = self._vocab.get_sync_meta("last_pulled_at")
+
+                remote_rows, next_cursor = self._rest.pull_since(cursor, user_id=user_id)
+                with self._state:
+                    self._check_open()
+                    # Persist the binding before applying or uploading rows so a failed push
+                    # cannot leave a vocabulary imported from one project unbound.
+                    if not linked_user:
+                        self._vocab.set_sync_meta("last_synced_user_id", user_id)
+                    if not linked_url:
+                        self._vocab.set_sync_meta("last_synced_url", self._config.url)
+                    stats = self._vocab.apply_remote_rows(remote_rows)
+                    pulled = stats["inserted"] + stats["updated"] + stats["merged"]
+                    if next_cursor and next_cursor != cursor:
+                        self._vocab.set_sync_meta("last_pulled_at", next_cursor)
+                    dirty = self._vocab.get_dirty_rows()
+
+                if dirty:
+                    pushed = self._rest.upsert_words(dirty, user_id)
+                    with self._state:
+                        self._check_open()
+                        if pushed != len(dirty):
+                            raise SupabaseSyncError("일부 단어를 Supabase에 전송하지 못했습니다.")
+                        self._vocab.mark_rows_synced(dirty)
+                return SyncResult(True, pulled, pushed)
+        except SupabaseSyncError as exc:
+            return SyncResult(False, pulled, pushed, str(exc))
+        except OSError:
+            return SyncResult(False, pulled, pushed, "Supabase 서버에 연결할 수 없습니다.")
+        except Exception:  # noqa: BLE001
+            return SyncResult(False, pulled, pushed, "Supabase 동기화 중 오류가 발생했습니다.")
+        finally:
+            with self._state:
+                self._running -= 1
+
+    def sync_now(self) -> SyncResult:
+        return self._run()
+
+    def sync_async(self, on_done: Callable[[SyncResult], None] | None = None) -> bool:
+        def work():
+            result = self.sync_now()
+            if on_done is not None:
+                on_done(result)
+
+        with self._state:
+            if self._stopping or self._closed:
+                return False
+            try:
+                threading.Thread(target=work, name="supabase-sync", daemon=True).start()
+            except RuntimeError:
+                return False
+            return True
+
+    def schedule_sync(self) -> None:
+        def work():
+            with self._state:
+                if self._timer is not timer:
+                    return
+                self._timer = None
+            self.sync_now()
+
+        with self._state:
+            if self._stopping or self._closed:
+                return
+            if self._timer is not None:
+                self._timer.cancel()
+            timer = threading.Timer(self._config.debounce_sec, work)
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+
+    def stop(self, flush: bool = True, timeout_sec: float = 3.0) -> None:
+        deadline = time.monotonic() + max(0, timeout_sec)
+        with self._state:
+            if self._closed:
+                return
+            if not self._stopping:
+                self._stopping = True
+                if self._timer is not None:
+                    self._timer.cancel()
+                    self._timer = None
+                if flush and timeout_sec > 0:
+                    worker = threading.Thread(
+                        target=self._run, kwargs={"flush_only": True},
+                        name="supabase-flush", daemon=True,
+                    )
+                    worker.start()
+                    self._flush_worker = worker
+            worker = self._flush_worker
+        if worker is not None:
+            worker.join(max(0, deadline - time.monotonic()))
+        with self._state:
+            # An in-flight HTTP call can finish later. No worker can access the
+            # SQLite connection after this point, so the caller can close it.
+            self._closed = True
+
+    def is_syncing(self) -> bool:
+        with self._state:
+            return self._running > 0

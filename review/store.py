@@ -1066,43 +1066,29 @@ class VocabStore:
 
     def mark_rows_synced(
         self,
-        snapshots: list[
-            tuple[str, str | None, str | None, str | None, str | None, str | None]
+        snapshots: Sequence[
+            sqlite3.Row | tuple[str, str | None, str | None, str | None, str | None, str | None]
         ],
     ) -> int:
-        """스냅샷의 5개 타임스탬프가 모두 동일할 때만 dirty = 0으로 표시."""
+        """전송한 스냅샷과 동일한 행의 dirty 플래그를 지운다."""
         if not snapshots:
             return 0
         updated = 0
         with self._lock:
-            for (
-                lemma,
-                updated_at,
-                srs_updated_at,
-                starred_updated_at,
-                meta_updated_at,
-                reset_at,
-            ) in snapshots:
+            for snapshot in snapshots:
+                if isinstance(snapshot, sqlite3.Row):
+                    columns = _SYNC_COLUMNS
+                    values = tuple(snapshot[col] for col in columns)
+                else:
+                    columns = (
+                        "lemma", "updated_at", "srs_updated_at", "starred_updated_at",
+                        "meta_updated_at", "reset_at",
+                    )
+                    values = snapshot
+                matching = " AND ".join(f"{col} IS ?" for col in columns)
                 cur = self.conn.execute(
-                    """
-                    UPDATE saved_words
-                    SET dirty = 0
-                    WHERE lemma = ?
-                      AND dirty = 1
-                      AND updated_at IS ?
-                      AND srs_updated_at IS ?
-                      AND starred_updated_at IS ?
-                      AND meta_updated_at IS ?
-                      AND reset_at IS ?
-                    """,
-                    (
-                        lemma,
-                        updated_at,
-                        srs_updated_at,
-                        starred_updated_at,
-                        meta_updated_at,
-                        reset_at,
-                    ),
+                    f"UPDATE saved_words SET dirty = 0 WHERE dirty = 1 AND {matching}",
+                    values,
                 )
                 updated += cur.rowcount
             self.conn.commit()
