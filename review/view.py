@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from llm.backend import _is_auth_error
 from review.card import WordCardWidget
+from review.store import _is_structured_explanation
 from review.study import ReviewSession
 
 JLPT_TABS = ["전체", "N1", "N2", "N3", "N4", "N5", "기타"]
@@ -42,6 +43,14 @@ def _get_row_val(row: sqlite3.Row | dict, key: str, default: str = "") -> str:
         return "" if val is None else str(val)
     except (KeyError, IndexError, TypeError):
         return default
+
+
+def _refine_row_key(row: sqlite3.Row | dict) -> tuple[str, str, str]:
+    return (
+        _get_row_val(row, "id"),
+        _get_row_val(row, "lemma"),
+        _get_row_val(row, "first_seen"),
+    )
 
 
 class WordEditDialog(QDialog):
@@ -129,6 +138,19 @@ class WordEditDialog(QDialog):
         self._explanation_edit.setPlainText(exp_val)
         root.addWidget(self._explanation_edit, 1)
 
+        self._btn_allow_ai_refine = None
+        saved_explanation = _get_row_val(row, "explanation").strip()
+        if (
+            _get_row_val(row, "manual_edited") == "1"
+            and saved_explanation
+            and not _is_structured_explanation(saved_explanation)
+        ):
+            self._btn_allow_ai_refine = QPushButton("이 설명의 AI 정제 허용")
+            self._btn_allow_ai_refine.setCheckable(True)
+            self._btn_allow_ai_refine.setStyleSheet("QPushButton:checked { background-color: #414868; }")
+            self._btn_allow_ai_refine.setToolTip("저장 후 AI 정제가 이 설명을 바꿀 수 있습니다.")
+            root.addWidget(self._btn_allow_ai_refine)
+
         # 예문
         root.addWidget(QLabel("예문"))
         self._context_edit = QTextEdit()
@@ -160,11 +182,15 @@ class WordEditDialog(QDialog):
         explanation = self._explanation_edit.toPlainText().strip()
         context = self._context_edit.toPlainText().strip()
         if hasattr(self._vocab, "update_word"):
+            refine_options = {}
+            if explanation and self._btn_allow_ai_refine and self._btn_allow_ai_refine.isChecked():
+                refine_options["allow_ai_refine"] = True
             self._vocab.update_word(
                 self.row_id,
                 reading=reading,
                 explanation=explanation,
                 context=context,
+                **refine_options,
             )
         self.accept()
 
@@ -189,7 +215,7 @@ class ReviewWindow(QWidget):
         self._is_refining = False
         self._cancel_refine = False
         self._refine_thread: threading.Thread | None = None
-        self._failed_refine_ids: set[int] = set()
+        self._failed_refine_rows: set[tuple[str, str, str]] = set()
         self._auto_refine_blocked_by_auth = False
         self._last_refine_error: str = ""
         self._refine_signals = _RefineSignal()
@@ -683,17 +709,9 @@ class ReviewWindow(QWidget):
         if not hasattr(self._vocab, "get_unrefined_words"):
             return []
         rows = list(self._vocab.get_unrefined_words(limit=0))
-        if include_failed or not self._failed_refine_ids:
+        if include_failed or not self._failed_refine_rows:
             return rows
-        out = []
-        for r in rows:
-            try:
-                rid = r["id"]
-            except (KeyError, IndexError, TypeError):
-                rid = getattr(r, "id", None)
-            if rid is None or rid not in self._failed_refine_ids:
-                out.append(r)
-        return out
+        return [row for row in rows if _refine_row_key(row) not in self._failed_refine_rows]
 
     def has_unrefined_words(self, *, include_failed: bool = True) -> bool:
         """미정제 단어가 존재하는지 확인."""
@@ -754,13 +772,7 @@ class ReviewWindow(QWidget):
                         if _is_auth_error(ex):
                             self._auto_refine_blocked_by_auth = True
                             break
-                        for r in chunk:
-                            try:
-                                rid = r["id"]
-                            except (KeyError, IndexError, TypeError):
-                                rid = getattr(r, "id", None)
-                            if rid is not None:
-                                self._failed_refine_ids.add(rid)
+                        self._failed_refine_rows.update(_refine_row_key(row) for row in chunk)
                         break
 
                     self._auto_refine_blocked_by_auth = False
@@ -770,20 +782,17 @@ class ReviewWindow(QWidget):
                     for r in chunk:
                         if self._cancel_refine:
                             break
-                        try:
-                            row_id = r["id"]
-                        except (KeyError, IndexError, TypeError):
-                            row_id = getattr(r, "id", None)
-                        lemma = _get_row_val(r, "lemma")
+                        row_key = _refine_row_key(r)
+                        row_id, lemma, _ = row_key
                         entry = res_dict.get(lemma)
                         exp = getattr(entry, "formatted_explanation", "")
-                        if row_id is not None and isinstance(exp, str) and exp.strip():
+                        if row_id and isinstance(exp, str) and exp.strip():
                             jlpt = getattr(entry, "jlpt", "").strip().upper() or "기타"
                             if self._vocab.update_refined_if_unchanged(r, jlpt, exp):
                                 refined_count += 1
-                                self._failed_refine_ids.discard(row_id)
-                        elif row_id is not None:
-                            self._failed_refine_ids.add(row_id)
+                                self._failed_refine_rows.discard(row_key)
+                        elif row_id:
+                            self._failed_refine_rows.add(row_key)
                         processed += 1
                         self._refine_signals.progress.emit(processed, tot)
             finally:
@@ -805,7 +814,7 @@ class ReviewWindow(QWidget):
                 self._refine_status.setText("LLM API 키가 설정되지 않았습니다.")
                 self._refine_status.show()
                 return
-            self._failed_refine_ids.clear()
+            self._failed_refine_rows.clear()
             if not self.has_unrefined_words(include_failed=True):
                 self._refine_status.setText("모든 단어가 이미 정제되어 있습니다.")
                 self._refine_status.show()

@@ -1619,6 +1619,19 @@ class Overlay(QWidget):
                     self._update_hover_cursor(self._event_local_pos(event))
         return False
 
+    def show_after_watch_capture(self) -> None:
+        """감시 영역을 일시적으로 드러낸 뒤 포커스를 가져오지 않고 복원한다."""
+        attribute = getattr(Qt.WidgetAttribute, "WA_ShowWithoutActivating", None)
+        if attribute is None:
+            self.show()
+            return
+        previous = self.testAttribute(attribute)
+        self.setAttribute(attribute, True)
+        try:
+            self.show()
+        finally:
+            self.setAttribute(attribute, previous)
+
     def hideEvent(self, e):
         self._is_loading = False
         self._end_resize()

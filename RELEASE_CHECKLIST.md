@@ -10,10 +10,11 @@
 - [x] **P0-1** `dictionary/lookup.py`, `main.py` — `jamdict.db` 미설치·접근 불가 시 내장 한국어 한자 훈음(`hanja_kr.json`) 무력화 및 GUI 블로킹 수정
   - `Dictionary.available()`이 `self._jam.is_available()` 대신 `self._jam.ready`를 검사하도록 수정(파일 미존재 시 거짓 양성 제거).
   - `Dictionary.kanji_info()`가 `lookup()` 대신 `get_char(ch)` 우선 조회하고, `jamdict` 실패/미설치 시에도 `lookup_kanji_kr(ch)` 결과를 반환하며 장애 상태를 안전 처리.
+  - 일시적인 SQLite 잠금 뒤 같은 인스턴스에서 사전 조회를 다시 시도.
   - `main.py`에서 `jamdict.db`가 없어도 `hanja_kr.json` 기반 오프라인 한자 풀이가 동작하도록 `Dictionary` 인스턴스 유지.
 - [x] **P0-2** `main.py`, `ui/overlay.py` — 자동 감시(`auto_watch`) 자기 자신 캡처 무한 API 루프 + 창 닫은 뒤 백그라운드 전송(프라이버시) 수정
   - 오버레이를 닫을 때(`_on_close_clicked` / `closeEvent` / `on_cancelled`) 자동 감시를 자동 해제.
-  - `poll_watch_region()`에서 오버레이가 감시 영역(`target`)과 겹치면 캡처 전 숨김(또는 겹침 방지) 처리.
+  - `poll_watch_region()`에서 오버레이가 감시 영역(`target`)과 겹치면 캡처하는 동안 숨기고 포커스 변경 없이 복원.
   - 자동 감시 시작 시 현재 영역의 dHash를 기준값으로 기록해 직후 불필요한 중복 캡처 차단.
 - [x] **P0-3** `capture/region_select.py`, `main.py` — 영역 선택 중 `Alt+X`/트레이 종료 불가(화면 동결) 및 종료 시 리소스·훅 미정리 수정
   - 종료 시 `cancel_active_selection()`을 먼저 호출해 중첩 `QEventLoop` 탈출.
@@ -21,6 +22,7 @@
 - [x] **P0-4** `review/store.py`, `review/view.py`, `ui/overlay.py` — 동일 단어 재저장 시 사용자 수동 편집·AI 정제 설명 덮어쓰기 방지 (`TODOLIST.md` P0)
   - `saved_words`에 `manual_edited INTEGER DEFAULT 0` 컬럼(멱등 마이그레이션) 추가 및 `WordEditDialog` 저장 시 `manual_edited=1` 기록.
   - `VocabStore.save()` UPSERT에서 `manual_edited=1`이거나 기존 구조화 설명(`[핵심]`/`[문맥]`/`[한자]`)이 있는데 비구조화 1줄 요약이 들어온 경우 기존 설명 보존.
+  - v1의 미편집 원샷 요약은 정제 후보에 유지하고, 편집 이력을 판별할 수 없는 기존 설명은 사용자가 편집 창에서 개별적으로 정제를 허용할 수 있음.
 - [x] **P0-5** `review/store.py`, `review/view.py` — JLPT `기타` 탭 필터 불일치 및 원샷 JLPT 단어의 AI 정제 영구 누락 수정
   - `VocabStore.all()`/`search()`의 `jlpt_filter == "기타"` 조건에 `jlpt IS NULL OR jlpt = ''` 포함(카드 배지 및 인플레이스 필터와 일치).
   - `VocabStore.get_unrefined_words()`가 `COALESCE(jlpt, '') = ''`뿐 아니라, 수동 편집되지 않았고 설명에 구조화 태그(`[핵심]`/`[문맥]`/`[한자]`)가 없는 항목도 포함하도록 개선.
@@ -32,12 +34,15 @@
 - [x] **P1-1** `main.py`, `llm/backend.py` — 취소(`Esc`) 신호 전파 및 연쇄 타임아웃·취소 후 유료 키 과금 차단 (`TODOLIST.md` P1)
   - `is_cancelled` 콜백을 `GeminiFallbackExplainer`, `GeminiKeyFallback.run()`, `GeminiExplainer`, `OpenAICompatExplainer` 스트리밍/재시도 경계까지 전파.
   - 스트리밍 도중 취소 시 즉시 루프 중단, 타임아웃/네트워크 오류 시 불필요한 3중 연쇄 재호출 방지.
+  - OpenAI 스트리밍에서 일반 HTTP 400을 받으면 비스트리밍 분석으로 전환.
 - [x] **P1-2** `config.py`, `main.py`, `ocr/vision.py` — `.env` 빈 값·오타 핫키/타임아웃 설정 크래시 및 비전 OCR 침묵 실패 수정
   - `config.py` 핫키 환경변수에 `.strip() or default` 적용, `main.py` `GlobalHotKeys` 등록 시 잘못된 핫키를 기본값 폴백 + 경고 출력.
   - `ocr/vision.py`의 `GEMINI_VISION_TIMEOUT_MS` 파싱에 `_env_int` 사용.
+  - 명시적으로 등록된 키 조합을 우선하며 기본값 충돌 시 기존 콜백을 보존.
 - [x] **P1-3** `review/view.py` — AI 일괄 정제 오류 시 즉시 중단·안내 표시, 실패 단어 무한 재호출 방지, 스크롤 위치 비동기 복원
   - 인증(401/403)/할당량(429)/네트워크 오류 시 즉시 청크 루프 중단 및 `_refine_status`에 오류 사유 표시.
-  - 세션 내 정제 실패·누락 `row_id`를 추적해 `showEvent`마다 동일 단어 반복 API 호출 방지.
+  - 세션 내 정제 실패·누락을 행 ID, 표제어, 최초 저장 시각으로 추적해 동일 단어 반복 호출과 재사용된 행 ID 충돌을 방지.
+  - 백엔드 네트워크 오류를 단어장에 전달해 남은 청크 요청을 중단.
   - 인증 오류 뒤 창을 다시 열어도 남은 청크의 자동 요청을 보류하고, 수동 일괄 정제가 응답을 받으면 자동 정제를 재개.
   - `_on_refine_finished`에서 `reload()` 후 레이아웃 반영 뒤 스크롤 위치 복원.
 - [x] **P1-4** `review/view.py` — 페이지네이션(50개+) 상태에서 삭제/별표/수정 시 `_filtered_rows`·`_rendered_count`·총 개수 동기화
@@ -55,8 +60,10 @@
   - `RegionSelector.__init__`에서 `self._screen is None`이면 즉시 안전 종료.
 - [x] **P1-8** `ocr/fallback.py` — 로컬 `manga-ocr` 초기화 일시 실패 시 영구 비활성 대신 재시도 쿨다운 적용 (`TODOLIST.md` P1)
   - `ImportError`/`ModuleNotFoundError`만 영구 포기, 네트워크/다운로드 등 일시 실패는 쿨다운 후 재시도 허용.
+  - 모델 초기화가 오래 걸리면 완료 직후 취소 여부를 다시 확인한 뒤 추론을 시작.
 - [x] **P1-9** `tools/setup_jamdict_db.py` — 사전 DB 다운로드 타임아웃, PyPI SHA-256 검증, 임시 파일 압축 해제·SQLite 무결성 검사·원자적 교체 (`TODOLIST.md` P1/P2)
   - 기존 파일 존재 시 크기뿐 아니라 SQLite `PRAGMA quick_check`로 정상 DB 여부 확인.
+  - 한자 데이터와 읽기·뜻이 연결된 JMdict 단어 데이터를 함께 검증.
   - `urlopen(..., timeout=...)`, PyPI `digests.sha256` 검증, 임시 파일 생성→무결성 검사→`os.replace()`.
 
 ---

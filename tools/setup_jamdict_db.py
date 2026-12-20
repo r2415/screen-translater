@@ -37,8 +37,19 @@ def verify_jamdict_db(path: Path) -> bool:
         row = conn.execute("PRAGMA quick_check(1)").fetchone()
         if not row or str(row[0]).lower() != "ok":
             return False
-        char_row = conn.execute("SELECT 1 FROM character LIMIT 1").fetchone()
-        return char_row is not None
+        if conn.execute("SELECT 1 FROM character LIMIT 1").fetchone() is None:
+            return False
+        word_row = conn.execute(
+            """
+            SELECT 1 FROM Entry
+            JOIN Kana ON Kana.idseq = Entry.idseq
+            JOIN Sense ON Sense.idseq = Entry.idseq
+            JOIN SenseGloss ON SenseGloss.sid = Sense.id
+            WHERE TRIM(Kana.text) <> '' AND TRIM(SenseGloss.text) <> ''
+            LIMIT 1
+            """
+        ).fetchone()
+        return word_row is not None
     except (sqlite3.Error, OSError):
         return False
     finally:

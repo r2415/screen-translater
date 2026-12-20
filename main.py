@@ -324,7 +324,10 @@ class CaptureCoordinator:
             return (
                 isinstance(geom, QRect)
                 and isinstance(target, QRect)
-                and geom.intersects(target)
+                and geom.left() <= target.right()
+                and target.left() <= geom.right()
+                and geom.top() <= target.bottom()
+                and target.top() <= geom.bottom()
             )
         except Exception:  # noqa: BLE001
             return False
@@ -336,13 +339,28 @@ class CaptureCoordinator:
         target = getattr(self.overlay, "_last_anchor_rect", None)
         if target is None:
             return False
-        # 오버레이가 감시 영역을 덮고 있으면 자기 자신을 캡처하는 무한 API 루프를 방지
-        if self._overlay_intersects_rect(target):
-            return False
+        hide_overlay = self._overlay_intersects_rect(target)
+        generation = self.req_id
+        self.busy = True
         try:
+            if hide_overlay:
+                self._hide_overlay_for_capture()
+                if (
+                    not self.auto_watch_enabled
+                    or self.req_id != generation
+                    or self._overlay_intersects_rect(target)
+                ):
+                    return False
             res = self._capture_rect_fn(target)
         except Exception:  # noqa: BLE001
             return False
+        finally:
+            if self.req_id == generation:
+                try:
+                    if hide_overlay and self.auto_watch_enabled:
+                        self.overlay.show_after_watch_capture()
+                finally:
+                    self.busy = False
         if res is None:
             return False
         image, rect = res
@@ -585,29 +603,36 @@ def _build_safe_hotkeys(
     escape_cb=None,
     parser=None,
 ) -> dict[str, object]:
-    """잘못된 .env 핫키 표기나 빈 값으로 앱이 크래시하지 않도록 검증 후 기본값으로 폴백."""
+    """명시적으로 지정한 핫키를 먼저 등록하고 비어 있는 조합에만 기본값을 사용한다."""
     parse_fn = parser if parser is not None else keyboard.HotKey.parse
     hotkeys: dict[str, object] = {}
-    for label, configured, default_key, callback in entries:
-        key = (configured or "").strip() or default_key
-        try:
-            parse_fn(key)
-        except Exception as e:  # noqa: BLE001
-            print(
-                f"잘못된 핫키 설정({label}={configured!r}: {e}) → 기본값 {default_key!r} 사용",
-                file=sys.stderr,
-            )
-            key = default_key
-        if key in hotkeys:
-            print(
-                f"중복 핫키 감지({label}={key!r}) → 기본값 {default_key!r} 시도",
-                file=sys.stderr,
-            )
-            if default_key not in hotkeys:
-                key = default_key
+    registered = set()
+
+    def register(key: str, callback: object) -> None:
+        combination = frozenset(parse_fn(key))
+        if combination in registered:
+            raise ValueError("이미 등록된 키 조합")
+        registered.add(combination)
         hotkeys[key] = callback
+
     if escape_cb is not None:
-        hotkeys.setdefault("<esc>", escape_cb)
+        register("<esc>", escape_cb)
+    defaults = []
+    for label, configured, default_key, callback in entries:
+        key = (configured or "").strip()
+        if key:
+            try:
+                register(key, callback)
+                continue
+            except Exception as e:  # noqa: BLE001
+                print(f"핫키 설정({label}={key!r}: {e}) → 기본값 시도", file=sys.stderr)
+        defaults.append((label, default_key, callback))
+
+    for label, key, callback in defaults:
+        try:
+            register(key, callback)
+        except Exception as e:  # noqa: BLE001
+            print(f"핫키 등록 생략({label}={key!r}: {e})", file=sys.stderr)
     return hotkeys
 
 

@@ -9,10 +9,12 @@ Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개�
 - [x] **P2 · 인증 오류 뒤 단어장을 다시 열면 미시도 청크가 자동 요청됨** ([review/view.py](review/view.py#L750))
   전체 요청에 해당하는 401 오류가 나도 실패한 청크의 ID만 기록됩니다. 미정제 단어 25개와 모의 401 응답으로 단어장 최초 열기에서 1회, 닫았다 다시 열기에서 추가 1회 호출되는 것을 확인했습니다.
   - 수정 및 검증: 인증 오류 뒤에는 창을 다시 열어도 자동 정제를 보류하고, 수동 일괄 정제가 응답을 받으면 자동 정제를 재개합니다. `test_auth_error_blocks_auto_refine_on_reopen_until_manual_retry`에서 수정 전 재개 시 누적 2회 호출로 실패했고, 수정 후 누적 1회 유지·수동 정제·새 단어 자동 정제를 확인했습니다. 관련 테스트 34개가 모두 통과했습니다.
-- [ ] **P2 · 삭제한 단어의 ID를 재사용하면 새 단어가 자동 정제에서 누락됨** ([review/view.py](review/view.py#L692), [review/store.py](review/store.py#L32))
+- [x] **P2 · 삭제한 단어의 ID를 재사용하면 새 단어가 자동 정제에서 누락됨** ([review/view.py](review/view.py#L692), [review/store.py](review/store.py#L32))
   자동 정제 응답에 빠진 마지막 단어를 삭제하고 새 단어를 저장하면 SQLite가 같은 ID를 할당할 수 있습니다. 임시 DB와 실제 `ReviewWindow`로 두 단어의 ID가 `1`이고 새 단어가 수동 일괄 정제 후보에만 남는 것을 확인했습니다.
-- [ ] **P2 · 시작 시 사전 DB가 잠겨 있으면 잠금 해제 뒤에도 조회가 복구되지 않음** ([dictionary/lookup.py](dictionary/lookup.py#L96))
+  - 수정 및 검증: 실패 기록을 행 ID, 표제어, 최초 저장 시각으로 구분합니다. `test_reused_row_id_does_not_skip_new_word`에서 같은 ID를 받은 새 단어의 자동 정제를 확인했습니다.
+- [x] **P2 · 시작 시 사전 DB가 잠겨 있으면 잠금 해제 뒤에도 조회가 복구되지 않음** ([dictionary/lookup.py](dictionary/lookup.py#L96))
   최초 SQLite 검증의 일시 오류를 인스턴스에 `False`로 저장합니다. 임시 DB의 배타 잠금을 해제한 뒤 새 인스턴스는 같은 DB를 정상으로 판정했지만 기존 인스턴스는 계속 한자 음독·훈독과 단어 뜻 조회를 생략했습니다.
+  - 수정 및 검증: 일시적인 SQLite 잠금과 이때의 한자 폴백 결과를 캐시하지 않습니다. `test_dictionary_recovers_after_initial_db_lock`에서 같은 인스턴스의 한자 읽기와 단어 뜻 조회가 복구되는 것을 확인했습니다.
 
 기존 미해결 항목 7건을 `e64119a`에서 재현해 아래에 결과를 갱신했습니다.
 
@@ -24,12 +26,14 @@ Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개�
 - [x] **P1 · OCR 이후 텍스트 분석 중 취소해도 유료 키 호출** ([main.py](main.py), [llm/backend.py](llm/backend.py))
   OCR 결과를 텍스트 원샷으로 정제하는 경로에서 취소 콜백을 전달하지 않습니다. 무료 텍스트 요청 도중 취소한 뒤 타임아웃을 반환하도록 모의 호출을 구성했을 때 유료 텍스트 요청이 한 번 실행됐습니다.
   - 수정 및 검증: `Explainer.analyze_text()`, `_CachedTextExplainer.analyze_text()`/`_call_text_llm()`, `GeminiExplainer._call_text_llm()`, `OpenAICompatExplainer._call_text_llm()`, `GeminiFallbackExplainer.analyze_text()`에 `is_cancelled` 전달·가드를 추가하고 `main._analyze_capture()`의 OCR 후 텍스트 원샷 경로에서도 시그니처 호환 헬퍼(`_accepts_is_cancelled`)로 `is_cancelled`를 전파하도록 수정(동시에 `ONE_SHOT_TEXT_PROMPT`의 미이스케이프 중괄호로 인한 `KeyError`도 수정). `test_p1_review_8_cancelled_post_ocr_text_analysis_does_not_call_paid_key` 및 관련 38개 테스트 전체 통과 확인.
-- [ ] **P2 · 로컬 OCR 초기화 중 취소해도 기존 이미지 추론 시작** ([ocr/fallback.py](ocr/fallback.py))
+- [x] **P2 · 로컬 OCR 초기화 중 취소해도 기존 이미지 추론 시작** ([ocr/fallback.py](ocr/fallback.py))
   로컬 모델 초기화가 끝난 뒤 취소를 다시 확인하지 않아, 다음 캡처 처리에 앞서 취소된 캡처의 추론이 실행됩니다. 모의 초기화 중 취소를 전환해 확인했습니다.
   - `e64119a` 재검증: 초기화 중 취소해도 추론 1회.
-- [ ] **P2 · 설치 도구가 JMdict 단어 데이터가 없는 SQLite 파일을 정상 설치로 판정** ([tools/setup_jamdict_db.py](tools/setup_jamdict_db.py))
+  - 수정 및 검증: 모델 초기화가 끝나면 추론 직전에 취소 상태를 다시 확인합니다. `test_cancelled_local_ocr_initialization_skips_inference`에서 취소한 이미지를 건너뛰고 다음 이미지에 모델을 재사용하는 것을 확인했습니다.
+- [x] **P2 · 설치 도구가 JMdict 단어 데이터가 없는 SQLite 파일을 정상 설치로 판정** ([tools/setup_jamdict_db.py](tools/setup_jamdict_db.py))
   `character` 테이블만 있는 임시 DB가 검증을 통과해 다운로드를 건너뛰는 것을 확인했습니다.
   - `e64119a` 재검증: `character` 테이블에 한 행만 넣은 임시 DB에서 재설치 다운로드 0회.
+  - 수정 및 검증: 읽기와 뜻이 연결된 JMdict 단어 항목도 검사합니다. `test_installer_rejects_kanji_only_database`와 기존 설치 테스트에서 재설치 시도, 실패 시 기존 파일 보존, 정상 DB 교체를 확인했습니다.
 
 이 범위에서 아래 미완료 5건도 재현했습니다. 마이그레이션은 JLPT가 비어 있는 기존 원샷 요약까지 수동 편집으로 표시해 정제 후보에서 제외합니다. OpenAI 스트리밍은 HTTP 400에서 폴백을 호출하지 않았고, 겹친 자동 감시 영역은 캡처가 0회였습니다. 일괄 정제는 타임아웃에도 청크를 3회 호출했으며, 기본 핫키 충돌은 기존 콜백을 덮어썼습니다.
 
@@ -41,12 +45,14 @@ Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개�
 - [x] **P1 · Esc 취소 뒤 Gemini OCR이 유료 키를 호출함** ([main.py](main.py), [ocr/vision.py](ocr/vision.py), [llm/backend.py](llm/backend.py))
   무료 Gemini 비전 OCR 요청 중 취소한 뒤 429가 오면 OCR 경로가 취소 콜백 없이 유료 키로 재호출합니다. 모의 무료·유료 OCR로 결과가 폐기되기 전에 유료 키가 한 번 호출되는 것을 확인했습니다.
   - 수정 및 검증: `ocr/base.py`에 `is_cancelled` 지원 시그니처 호환 호출 헬퍼(`call_ocr`)를 추가하고 `main._analyze_capture()`, `OcrWithFallback.ocr()`, `GeminiVisionFallbackOcr.ocr()`, `GeminiVisionOcr.ocr()`, `OpenAIVisionOcr.ocr()`까지 `is_cancelled`를 전파해 `GeminiKeyFallback.run()`의 취소 가드가 OCR 경로에도 적용되도록 수정(취소 후 유료 키 호출·쿨다운 오염·로컬 `manga-ocr` 폴백 진입 모두 차단). `test_p1_review_6_cancelled_gemini_vision_ocr_does_not_call_paid_key_or_local_fallback` 및 관련 38개 테스트 전체 통과 확인.
-- [ ] **P2 · OpenAI 스트리밍 HTTP 400에서 비스트리밍 전환이 생략됨** ([llm/backend.py](llm/backend.py))
+- [x] **P2 · OpenAI 스트리밍 HTTP 400에서 비스트리밍 전환이 생략됨** ([llm/backend.py](llm/backend.py))
   `HTTPError`도 `URLError`이므로 일반 HTTP 400이 네트워크 장애로 처리됩니다. 같은 모의 응답에서 기준 커밋은 비스트리밍 원샷을 한 번 호출해 성공했고, HEAD는 HTTP 400을 그대로 전달했습니다.
   - `e64119a` 재검증: 같은 모의 HTTP 400에서 `2f2d10c` 비스트리밍 호출 1회, `e64119a` 0회.
-- [ ] **P2 · 기존 원샷 단어가 수동 편집으로 분류되어 일괄 정제에서 누락됨** ([review/store.py](review/store.py))
+  - 수정 및 검증: 일반 HTTP 400이면 비스트리밍 분석으로 전환합니다. `test_openai_http_400_stream_falls_back_to_non_streaming`에서 각 요청이 한 번 호출되고 번역을 반환하는 것을 확인했습니다.
+- [x] **P2 · 기존 원샷 단어가 수동 편집으로 분류되어 일괄 정제에서 누락됨** ([review/store.py](review/store.py))
   `2f2d10c`에서 원샷 요약과 JLPT만 저장한 단어에도 `manual_edited = 1`이 적용됩니다. 같은 구버전 DB를 열었을 때 `2d2143d`에서는 목록에 들어가던 단어가 HEAD에서 빠지는 것을 확인했습니다.
   - `e64119a` 재검증: `0c1403e`에서 마이그레이션 후 새로 저장한 원샷 단어도 `manual_edited`가 `0`에서 `1`로 바뀌고 정제 후보가 1개에서 0개로 줄었습니다.
+  - 수정 및 검증: v1의 미편집 원샷 요약을 후보로 유지합니다. 편집 출처를 판별할 수 없는 v0 및 이미 보호된 v2 설명은 편집 창에서 개별적으로 AI 정제를 허용할 수 있습니다. `test_migration_preserves_v1_ai_candidates_and_legacy_manual_opt_in`에서 세 경로와 재오픈 후 상태를 확인했습니다.
 
 아래 기존 목록의 미완료 3건도 HEAD에서 재현했습니다. 자동 감시 영역이 겹치면 캡처가 0회였고, 25개 단어의 일괄 정제에서 네트워크 타임아웃이 발생해도 3개 청크를 모두 호출했습니다. 중복 기본 핫키는 기존 콜백을 덮어썼습니다.
 
@@ -66,15 +72,18 @@ Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개�
 - [x] **P1 · Esc 취소 후 OpenAI 비전 재전송 차단** ([llm/backend.py](llm/backend.py))
   비스트리밍 요청 중 취소하고 첫 응답으로 HTTP 400을 받으면 JSON 옵션을 제거해 같은 이미지를 재전송합니다. 모의 HTTP 응답으로 두 번째 호출을 확인했습니다.
   - 수정 및 검증: `OpenAICompatExplainer._chat()`에 `is_cancelled`를 전달해 첫 요청 전 및 HTTP 400 예외 직후 취소 상태를 확인하고 재전송을 중단하도록 수정(스트리밍 폴백 호출에도 `is_cancelled` 전파). `test_p1_review_4_openai_non_streaming_vision_does_not_retry_http_400_after_cancel` 통과 확인.
-- [ ] **P2 · 오버레이와 감시 영역이 겹칠 때 자동 감시 중단** ([main.py](main.py), [ui/overlay.py](ui/overlay.py))
+- [x] **P2 · 오버레이와 감시 영역이 겹칠 때 자동 감시 중단** ([main.py](main.py), [ui/overlay.py](ui/overlay.py))
   캡처 영역과 오버레이가 계속 겹치면 감시 표시가 켜진 상태로 캡처가 생략됩니다. 헤드리스 Qt에서 실제 위젯과 캡처 호출 횟수로 확인했습니다.
   - `e64119a` 재검증: 실제 Qt 오버레이를 감시 영역에 겹친 상태로 세 번 폴링하는 동안 감시는 켜져 있었고 캡처 호출은 0회.
-- [ ] **P2 · 일괄 정제 네트워크 오류 전달** ([llm/backend.py](llm/backend.py), [review/view.py](review/view.py))
+  - 수정 및 검증: 오버레이를 캡처하는 동안 잠시 숨기고 복원합니다. `test_watch_captures_overlapped_region_and_restores_overlay`에서 캡처 중 숨김과 성공·실패 뒤 복원을 확인했습니다.
+- [x] **P2 · 일괄 정제 네트워크 오류 전달** ([llm/backend.py](llm/backend.py), [review/view.py](review/view.py))
   백엔드가 타임아웃을 빈 응답으로 바꾸면 작업 루프가 남은 청크를 호출하고 오류 안내가 나오지 않습니다. 실제 백엔드에 모의 타임아웃을 주입해 빈 응답을 확인했습니다.
   - `e64119a` 재검증: 25개 단어의 모의 타임아웃에서 3개 청크를 모두 호출했고 오류 안내가 표시되지 않았습니다.
-- [ ] **P2 · 잘못된 핫키의 기본값 충돌 처리** ([main.py](main.py))
+  - 수정 및 검증: 네트워크 오류를 단어장에 전달합니다. `test_batch_network_timeout_stops_remaining_chunks_and_surfaces_status`에서 요청 1회, 유료 재호출 0회, 오류 안내 표시를 확인했습니다.
+- [x] **P2 · 잘못된 핫키의 기본값 충돌 처리** ([main.py](main.py))
   캡처에 `<alt>+x`를 지정하고 종료 설정에 오타를 넣으면 종료 콜백이 캡처 콜백을 덮어씁니다. 핫키 구성 함수에서 재현했습니다.
   - `e64119a` 재검증: `<alt>+x`에 종료 콜백만 남았습니다.
+  - 수정 및 검증: 유효한 설정을 먼저 등록하고 비어 있는 조합에만 기본값을 적용합니다. `test_hotkey_fallback_does_not_override_existing_combination`에서 설정 순서와 키 표기 순서가 달라도 기존 콜백 및 Esc를 유지하는 것을 확인했습니다.
 
 ## 이전 리뷰 기록
 
