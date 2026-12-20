@@ -39,15 +39,16 @@ class TestSupabaseConfigAndSchema(unittest.TestCase):
             )
         self.assertTrue(config.is_supabase_configured({**base, "SUPABASE_SYNC_ENABLED": ""}))
         for missing in ("SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_EMAIL", "SUPABASE_PASSWORD"):
-            env = dict(base)
-            env[missing] = "   "
-            self.assertFalse(config.is_supabase_configured(env), msg=f"missing={missing}")
+            for empty in ("   ", None):
+                self.assertFalse(config.is_supabase_configured({**base, missing: empty}))
 
         with patch.dict("os.environ", base, clear=True):
             self.assertTrue(config.is_supabase_configured())
 
     def test_schema_sql_contains_table_columns_trigger_indexes_and_rls(self):
-        sql = Path("supabase/schema.sql").read_text(encoding="utf-8")
+        sql = (Path(__file__).resolve().parents[1] / "supabase" / "schema.sql").read_text(
+            encoding="utf-8"
+        )
         for token in (
             "CREATE TABLE IF NOT EXISTS public.saved_words",
             "saved_words_user_lemma_unique UNIQUE (user_id, lemma)",

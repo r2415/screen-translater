@@ -2,6 +2,13 @@
 
 Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개발·리뷰 지침은 [AGENTS.md](AGENTS.md)에, 릴리즈 점검은 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)에 있습니다.
 
+## Supabase 동기화 리뷰 — `6c36211..ba86d86`
+
+- [ ] **P1 · Pull과 Push 사이의 원격 편집이 업서트에 덮어써짐** ([review/supabase_sync.py](review/supabase_sync.py#L312))
+  같은 계정의 다른 기기가 Pull 응답 이후 같은 단어의 복습 결과를 저장하면, PC의 조건 없는 업서트가 이전 SRS 값을 전송합니다. 모의 PostgREST에서 업서트 직전 원격 `srs_reps`를 `5`로 변경했지만 최종 값은 `0`이었고 PC는 동기화 성공을 반환했습니다.
+- [ ] **P1 · 늦게 커밋한 원격 행이 증분 Pull에서 누락됨** ([supabase/schema.sql](supabase/schema.sql#L51), [review/supabase_sync.py](review/supabase_sync.py#L272))
+  PostgreSQL의 행 수정 트리거가 커밋 전에 시각을 할당합니다. 더 늦은 시각을 받은 다른 트랜잭션이 먼저 커밋하면 PC가 그 시각을 커서로 저장할 수 있습니다. 이후 먼저 기록된 트랜잭션이 커밋해도 해당 행의 시각은 커서보다 오래되어 조회되지 않습니다. 모의 PostgREST에서 `09:00:02` 커서 저장 뒤 가시화된 `09:00:01` 행이 누락됨을 확인했습니다. 실제 Supabase 트랜잭션 검증은 남아 있습니다.
+
 ## 최신 리뷰 — `2f2d10c..e64119a`
 
 원격 추적 브랜치와 직전 리뷰의 공통 기준 `2f2d10c`부터 `e64119a`까지의 커밋을 검토했습니다.

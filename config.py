@@ -135,4 +135,4 @@ def is_supabase_configured(env: Mapping[str, str] | None = None) -> bool:
     if not _env_bool("SUPABASE_SYNC_ENABLED", True, env=source):
         return False
     required = ("SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_EMAIL", "SUPABASE_PASSWORD")
-    return all(bool(str(source.get(k, "")).strip()) for k in required)
+    return all(bool(str(source.get(k) or "").strip()) for k in required)

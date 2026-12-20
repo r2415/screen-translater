@@ -411,16 +411,17 @@ def merge_word_rows(
     if r_reset is not None and _ts_gt(r_reset, l_reset):
         return dict(rem)
 
-    # 규칙 1: 삭제 vs 활성 상태 (updated_at 최신 우선, 동률이면 원격 우선)
-    if _ts_gt(l_upd, r_upd):
+    # 규칙 1: 최신 상태 우선. 동률에서는 삭제 상태를 우선 보존한다.
+    local_deleted = loc["deleted_at"] is not None
+    remote_deleted = rem["deleted_at"] is not None
+    if _ts_gt(l_upd, r_upd) or (l_upd == r_upd and local_deleted and not remote_deleted):
         newer, older = loc, rem
     else:
         newer, older = rem, loc
 
-    if newer["deleted_at"] is not None or older["deleted_at"] is not None:
+    if local_deleted or remote_deleted:
         chosen = dict(newer)
-        if chosen["deleted_at"] is not None:
-            chosen["reset_at"] = _max_ts_str(loc["reset_at"], rem["reset_at"])
+        chosen["reset_at"] = _max_ts_str(loc["reset_at"], rem["reset_at"])
         return chosen
 
     # 규칙 2: 양쪽 모두 활성 상태 — 도메인별 병합
@@ -434,8 +435,8 @@ def merge_word_rows(
         else:
             srs_winner = newer
     else:
-        loc_has_srs = loc["srs_reps"] > 0 or bool(loc["srs_due"])
-        rem_has_srs = rem["srs_reps"] > 0 or bool(rem["srs_due"])
+        loc_has_srs = loc["srs_reps"] > 0 or loc["srs_lapses"] > 0 or bool(loc["srs_due"])
+        rem_has_srs = rem["srs_reps"] > 0 or rem["srs_lapses"] > 0 or bool(rem["srs_due"])
         if loc_has_srs and not rem_has_srs:
             srs_winner = loc
         elif rem_has_srs and not loc_has_srs:

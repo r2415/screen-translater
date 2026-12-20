@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from review.store import Saved, VocabStore
+from review.store import Saved, VocabStore, local_iso_to_utc
 
 
 def _create_v2_db(path: Path) -> None:
@@ -59,6 +59,10 @@ def _create_v2_db(path: Path) -> None:
             """
         )
         conn.execute("PRAGMA user_version = 2")
+        conn.execute(
+            "INSERT INTO saved_words (lemma, last_seen, srs_lapses) "
+            "VALUES ('鳥', '2026-12-03T13:00:00', 4)"
+        )
         conn.commit()
     finally:
         conn.close()
@@ -123,7 +127,7 @@ class TestSupabaseStoreV3(unittest.TestCase):
                 unreviewed = store.get_by_lemma("猫")
                 self.assertIsNotNone(unreviewed)
                 assert unreviewed is not None
-                self.assertTrue(unreviewed["updated_at"].endswith("Z"))
+                self.assertEqual(unreviewed["updated_at"], local_iso_to_utc("2026-12-02T11:00:00"))
                 self.assertEqual(unreviewed["meta_updated_at"], unreviewed["updated_at"])
                 self.assertEqual(unreviewed["dirty"], 1)
                 self.assertIsNone(unreviewed["deleted_at"])
@@ -143,8 +147,19 @@ class TestSupabaseStoreV3(unittest.TestCase):
                 self.assertIsNone(reviewed["deleted_at"])
                 self.assertIsNone(reviewed["reset_at"])
                 self.assertEqual(reviewed["manual_edited"], 1)
+                lapses_only = store.get_by_lemma("鳥")
+                self.assertEqual(lapses_only["srs_updated_at"], local_iso_to_utc("2026-12-03T13:00:00"))
+                store.delete(unreviewed["id"])
+                tombstone = next(dict(row) for row in store.get_dirty_rows() if row["lemma"] == "猫")
             finally:
                 store.close()
+
+            reopened = VocabStore(v2_path)
+            try:
+                reopened_row = next(row for row in reopened.get_dirty_rows() if row["lemma"] == "猫")
+                self.assertEqual(dict(reopened_row), tombstone)
+            finally:
+                reopened.close()
 
             # v0 및 v1 DB는 v2의 manual_edited=1 백필과 v3 백필을 모두 적용해야 한다.
             for legacy_ver in (0, 1):
@@ -185,6 +200,8 @@ class TestSupabaseStoreV3(unittest.TestCase):
                 assert orig is not None
                 row_id = orig["id"]
 
+                store.set_star(row_id, True)
+                store.update_srs(row_id, "2027-01-31", 30, 2.5, 5, 4)
                 store.delete(row_id)
 
                 self.assertEqual(store.count(), 0)
@@ -197,8 +214,10 @@ class TestSupabaseStoreV3(unittest.TestCase):
                 self.assertEqual(store.due_count("2026-12-31"), 0)
                 self.assertEqual(store.due_cards(now="2026-12-31"), [])
                 self.assertEqual(store.get_unrefined_words(), [])
-                self.assertEqual(store.get_study_stats("2026-12-31")["total"], 0)
-                self.assertEqual(store.get_study_stats("2026-12-31")["due"], 0)
+                self.assertEqual(
+                    store.get_study_stats("2026-12-31"),
+                    {"total": 0, "due": 0, "starred": 0, "leeches": 0, "mastered": 0},
+                )
 
                 dirty = store.get_dirty_rows()
                 self.assertEqual(len(dirty), 1)
@@ -209,7 +228,7 @@ class TestSupabaseStoreV3(unittest.TestCase):
 
                 # 삭제된 행에 대한 수정/별표/SRS/정제는 무시되며 부활시키지 않는다.
                 store.update_word(row_id, reading="changed", explanation="변경됨", jlpt="N1")
-                store.set_star(row_id, True)
+                store.set_star(row_id, False)
                 store.update_srs(row_id, due="2027-01-01", interval=6, ease=2.6, reps=1, lapses=0)
                 store.update_refined(row_id, jlpt="N1", explanation="[핵심] 변경")
                 self.assertFalse(
@@ -224,9 +243,9 @@ class TestSupabaseStoreV3(unittest.TestCase):
                 self.assertEqual(after["updated_at"], updated_ts)
                 self.assertEqual(after["reading"], "うらぎり")
                 self.assertEqual(after["explanation"], "배신")
-                self.assertEqual(after["starred"], 0)
-                self.assertEqual(after["srs_reps"], 0)
-                self.assertIsNone(after["srs_due"])
+                self.assertEqual(after["starred"], deleted_row["starred"])
+                self.assertEqual(after["srs_reps"], deleted_row["srs_reps"])
+                self.assertEqual(after["srs_due"], deleted_row["srs_due"])
                 self.assertEqual(store.count(), 0)
             finally:
                 store.close()
@@ -524,6 +543,46 @@ class TestSupabaseStoreV3(unittest.TestCase):
 
 
 class TestSupabaseMergeAndApply(unittest.TestCase):
+    def test_save_updates_meta_timestamp_when_filling_missing_fields(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "words.db")
+            try:
+                stamps = ["2026-12-20T09:00:00Z", "2026-12-20T09:00:01Z"]
+                with patch("review.store._now_utc", side_effect=stamps):
+                    store.save(Saved(lemma="鳥", surface="鳥"))
+                    store.save(Saved(lemma="鳥", surface="鳥", reading="とり"))
+                row = store.get_by_lemma("鳥")
+                self.assertEqual((row["reading"], row["meta_updated_at"]), ("とり", stamps[1]))
+            finally:
+                store.close()
+
+    def test_apply_skips_blank_lemma_and_rolls_back_invalid_batch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "words.db")
+            try:
+                self.assertEqual(store.apply_remote_rows([{"lemma": "  "}])["inserted"], 0)
+                with self.assertRaises(ValueError):
+                    store.apply_remote_rows([{"lemma": "鳥"}, {"lemma": "犬", "seen_count": "invalid"}])
+                self.assertEqual(store.count(), 0)
+            finally:
+                store.close()
+
+    def test_merge_preserves_delete_when_active_row_has_same_timestamp(self):
+        from review.store import merge_word_rows
+
+        stamp = "2026-12-20T09:00:00.123Z"
+        active = {"lemma": "約束", "updated_at": stamp, "reset_at": stamp}
+        deleted = {**active, "deleted_at": stamp}
+        self.assertEqual(merge_word_rows(deleted, active)["deleted_at"], stamp)
+        self.assertEqual(merge_word_rows(active, deleted)["deleted_at"], stamp)
+
+    def test_merge_preserves_lapses_only_when_srs_timestamps_are_missing(self):
+        from review.store import merge_word_rows
+
+        newer = {"lemma": "約束", "updated_at": "2026-12-20T09:00:01Z"}
+        reviewed = {"lemma": "約束", "updated_at": "2026-12-20T09:00:00Z", "srs_lapses": 4}
+        self.assertEqual(merge_word_rows(newer, reviewed)["srs_lapses"], 4)
+
     def test_apply_remote_inserts_new_and_overwrites_clean_local_with_dirty_zero(self) -> None:
         from review.store import local_iso_to_utc, utc_iso_to_local
 
