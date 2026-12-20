@@ -188,6 +188,8 @@ class ReviewWindow(QWidget):
         self._is_refining = False
         self._cancel_refine = False
         self._refine_thread: threading.Thread | None = None
+        self._failed_refine_ids: set[int] = set()
+        self._last_refine_error: str = ""
         self._refine_signals = _RefineSignal()
         self._refine_signals.progress.connect(self._on_refine_progress)
         self._refine_signals.finished.connect(self._on_refine_finished)
@@ -498,17 +500,33 @@ class ReviewWindow(QWidget):
                     self._cards_layout.insertWidget(idx, new_card)
                 else:
                     self._cards_layout.addWidget(new_card)
-                if idx < len(self._filtered_rows):
-                    self._filtered_rows[idx] = row
+                for r_idx, existing in enumerate(self._filtered_rows):
+                    try:
+                        if int(existing["id"]) == row_id:
+                            self._filtered_rows[r_idx] = row
+                            break
+                    except (KeyError, IndexError, TypeError, ValueError):
+                        continue
                 self._update_counts_and_due()
                 return True
         return False
+
+    def _update_load_more_button(self) -> None:
+        remaining = max(0, len(self._filtered_rows) - self._rendered_count)
+        if remaining > 0:
+            self._btn_load_more.setText(f"더 보기 ({remaining}개 남음)")
+            self._btn_load_more.show()
+        else:
+            self._btn_load_more.hide()
 
     def _update_counts_and_due(self, shown_count: int | None = None) -> None:
         q = self._search.text().strip()
         starred_only = self._btn_star_filter.isChecked()
         jlpt_filter = self._jlpt_filter
-        shown = len(self._card_widgets) if shown_count is None else shown_count
+        if shown_count is None:
+            shown = len(self._filtered_rows) if self._filtered_rows else len(self._card_widgets)
+        else:
+            shown = shown_count
         total = self._vocab.count()
         has_filter = bool(q or starred_only or (jlpt_filter and jlpt_filter != "전체"))
         if has_filter:
@@ -552,21 +570,43 @@ class ReviewWindow(QWidget):
             if not self._update_card_widget_in_place(row_id):
                 self.reload()
 
+    def _on_study_closed(self) -> None:
+        self._session = None
+        self.reload()
+
     def _open_study(self) -> None:
+        if self._session is not None and getattr(self._session, "isVisible", lambda: False)():
+            if hasattr(self._session, "showNormal"):
+                self._session.showNormal()
+            self._session.raise_()
+            self._session.activateWindow()
+            return
         self._session = ReviewSession(self._vocab)
-        self._session.closed.connect(self.reload)
+        self._session.closed.connect(self._on_study_closed)
         self._session.show()
         self._session.raise_()
         self._session.activateWindow()
 
     def _remove_card_widget(self, row_id: int) -> None:
+        removed_rendered = False
         for idx, card in enumerate(self._card_widgets):
             if getattr(card, "row_id", None) == row_id:
                 self._card_widgets.pop(idx)
                 card.setParent(None)
                 if hasattr(card, "deleteLater"):
                     card.deleteLater()
+                removed_rendered = True
                 break
+        for idx, r in enumerate(self._filtered_rows):
+            try:
+                if int(r["id"]) == row_id:
+                    self._filtered_rows.pop(idx)
+                    break
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+        if removed_rendered:
+            self._rendered_count = max(0, self._rendered_count - 1)
+        self._update_load_more_button()
 
     def _toggle_star(self, row_id: int, value: bool) -> None:
         self._vocab.set_star(row_id, value)
@@ -589,8 +629,11 @@ class ReviewWindow(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "CSV로 내보내기", "vocab.csv", "CSV (*.csv)")
         if not path:
             return
-        n = self._vocab.export_csv(path)
-        self._count.setText(f"총 {self._vocab.count()}개 · {n}개 내보냄 → {path}")
+        try:
+            n = self._vocab.export_csv(path)
+            self._count.setText(f"총 {self._vocab.count()}개 · {n}개 내보냄 → {path}")
+        except Exception as e:  # noqa: BLE001
+            self._count.setText(f"CSV 내보내기 실패: {e}")
 
     def _export_anki(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
@@ -599,8 +642,11 @@ class ReviewWindow(QWidget):
         if not path:
             return
         if hasattr(self._vocab, "export_anki_tsv"):
-            n = self._vocab.export_anki_tsv(path)
-            self._count.setText(f"총 {self._vocab.count()}개 · Anki {n}개 내보냄 → {path}")
+            try:
+                n = self._vocab.export_anki_tsv(path)
+                self._count.setText(f"총 {self._vocab.count()}개 · Anki {n}개 내보냄 → {path}")
+            except Exception as e:  # noqa: BLE001
+                self._count.setText(f"Anki 내보내기 실패: {e}")
 
     def _sync_ankiconnect(self) -> None:
         if not self._btn_ankiconnect.isEnabled() or not hasattr(self._vocab, "sync_ankiconnect"):
@@ -631,37 +677,47 @@ class ReviewWindow(QWidget):
             self.hide()
 
     # ---------- 비동기 AI 정제 파이프라인 ----------
-    def has_unrefined_words(self) -> bool:
+    def _pending_unrefined_words(self, *, include_failed: bool = True) -> list:
+        if not hasattr(self._vocab, "get_unrefined_words"):
+            return []
+        rows = list(self._vocab.get_unrefined_words(limit=0))
+        if include_failed or not self._failed_refine_ids:
+            return rows
+        out = []
+        for r in rows:
+            try:
+                rid = r["id"]
+            except (KeyError, IndexError, TypeError):
+                rid = getattr(r, "id", None)
+            if rid is None or rid not in self._failed_refine_ids:
+                out.append(r)
+        return out
+
+    def has_unrefined_words(self, *, include_failed: bool = True) -> bool:
         """미정제 단어가 존재하는지 확인."""
-        if hasattr(self._vocab, "get_unrefined_words"):
+        if include_failed and hasattr(self._vocab, "get_unrefined_words"):
             return len(self._vocab.get_unrefined_words(limit=1)) > 0
-        return False
+        return len(self._pending_unrefined_words(include_failed=include_failed)) > 0
 
     def is_refining(self) -> bool:
         """현재 AI 정제 작업이 진행 중인지 여부."""
         return self._is_refining
 
-    def start_auto_refine(self) -> None:
+    def start_auto_refine(self, *, include_failed: bool = True) -> None:
         """미정제 단어 백그라운드 AI 정제 시작."""
         if self._explainer is None:
             return
         if self._is_refining:
             return
-        if not self.has_unrefined_words():
+        targets = self._pending_unrefined_words(include_failed=include_failed)
+        total = len(targets)
+        if total == 0:
             return
 
         self._is_refining = True
         self._cancel_refine = False
+        self._last_refine_error = ""
         self._btn_refine.setText("정지")
-
-        total = 0
-        if hasattr(self._vocab, "get_unrefined_words"):
-            total = len(self._vocab.get_unrefined_words(limit=0))
-
-        if total == 0:
-            self._is_refining = False
-            self._btn_refine.setText("✨ AI 일괄 정제")
-            return
 
         self._refine_bar.setRange(0, total)
         self._refine_bar.setValue(0)
@@ -673,7 +729,7 @@ class ReviewWindow(QWidget):
         def _worker() -> None:
             refined_count = 0
             try:
-                all_unrefined = self._vocab.get_unrefined_words(limit=0)
+                all_unrefined = targets
                 tot = len(all_unrefined)
                 chunk_size = 10
                 processed = 0
@@ -690,6 +746,17 @@ class ReviewWindow(QWidget):
                         res_dict = self._explainer.refine_words_batch(batch_items)
                     except Exception as ex:  # noqa: BLE001
                         print(f"AI 일괄 정제 실패: {ex}")
+                        self._last_refine_error = f"AI 정제 중단: {ex}"
+                        for r in chunk:
+                            try:
+                                rid = r["id"]
+                            except (KeyError, IndexError, TypeError):
+                                rid = getattr(r, "id", None)
+                            if rid is not None:
+                                self._failed_refine_ids.add(rid)
+                        break
+
+                    if not isinstance(res_dict, dict):
                         res_dict = {}
 
                     for r in chunk:
@@ -706,6 +773,9 @@ class ReviewWindow(QWidget):
                             jlpt = getattr(entry, "jlpt", "").strip().upper() or "기타"
                             if self._vocab.update_refined_if_unchanged(r, jlpt, exp):
                                 refined_count += 1
+                                self._failed_refine_ids.discard(row_id)
+                        elif row_id is not None:
+                            self._failed_refine_ids.add(row_id)
                         processed += 1
                         self._refine_signals.progress.emit(processed, tot)
             finally:
@@ -727,11 +797,12 @@ class ReviewWindow(QWidget):
                 self._refine_status.setText("LLM API 키가 설정되지 않았습니다.")
                 self._refine_status.show()
                 return
-            if not self.has_unrefined_words():
+            self._failed_refine_ids.clear()
+            if not self.has_unrefined_words(include_failed=True):
                 self._refine_status.setText("모든 단어가 이미 정제되어 있습니다.")
                 self._refine_status.show()
                 return
-            self.start_auto_refine()
+            self.start_auto_refine(include_failed=True)
 
     def _on_refine_progress(self, current: int, total: int) -> None:
         self._refine_bar.setRange(0, total)
@@ -742,7 +813,11 @@ class ReviewWindow(QWidget):
         self._is_refining = False
         self._btn_refine.setText("✨ AI 일괄 정제")
         self._refine_bar.hide()
-        self._refine_status.hide()
+        if self._last_refine_error:
+            self._refine_status.setText(self._last_refine_error)
+            self._refine_status.show()
+        else:
+            self._refine_status.hide()
         scroll_bar = (
             self._scroll_area.verticalScrollBar()
             if hasattr(self._scroll_area, "verticalScrollBar")
@@ -756,11 +831,24 @@ class ReviewWindow(QWidget):
         self.reload()
         if scroll_bar and hasattr(scroll_bar, "setValue"):
             scroll_bar.setValue(scroll_pos)
+            try:
+                from PySide6.QtCore import QTimer
+
+                if callable(QTimer):
+                    QTimer.singleShot(
+                        0, lambda pos=scroll_pos, sb=scroll_bar: sb.setValue(pos)
+                    )
+            except Exception:  # noqa: BLE001, S110
+                pass
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
-        if self._explainer is not None and self.has_unrefined_words() and not self._is_refining:
-            self.start_auto_refine()
+        if (
+            self._explainer is not None
+            and self.has_unrefined_words(include_failed=False)
+            and not self._is_refining
+        ):
+            self.start_auto_refine(include_failed=False)
 
     def hideEvent(self, e) -> None:
         self._cancel_refine = True

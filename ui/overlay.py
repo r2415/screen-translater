@@ -1142,6 +1142,11 @@ class Overlay(QWidget):
         original = self._vocab.get_by_lemma(lemma)
         if original is None:
             return
+        try:
+            if bool(original["manual_edited"]):
+                return
+        except (KeyError, IndexError, TypeError):
+            pass
         self._refining_lemmas.add(lemma)
         context = getattr(saved, "context", "") or ""
         threading.Thread(
@@ -1251,6 +1256,8 @@ class Overlay(QWidget):
         if self._is_loading:
             self._cancelled = True
             self._is_loading = False
+        if self._auto_watch:
+            self.toggle_auto_watch(False)
         self._end_resize()
         self._drag_off = None
         self.hide()
@@ -1612,6 +1619,19 @@ class Overlay(QWidget):
         self._end_resize()
         self._drag_off = None
         super().hideEvent(e)
+
+    def closeEvent(self, e):
+        was_loading = self._is_loading
+        if self._is_loading:
+            self._cancelled = True
+            self._is_loading = False
+        if self._auto_watch:
+            self.toggle_auto_watch(False)
+        self._end_resize()
+        self._drag_off = None
+        if was_loading:
+            self.cancelled.emit()
+        super().closeEvent(e)
 
     # ---------- 창 드래그 이동 & 리사이즈 & 키보드 단축키 ----------
     def mousePressEvent(self, e):

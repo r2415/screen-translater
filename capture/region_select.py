@@ -86,6 +86,22 @@ class RegionSelector(QWidget):
     def __init__(self):
         super().__init__()
         self._screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        self._origin = QPoint()
+        self._current = QPoint()
+        self._dragging = False
+        self._finished = False
+        self._keyboard_grabbed = False
+        self._loop = QEventLoop()
+
+        self.sel_rect: QRect | None = None        # 선택 영역 (전역 논리좌표 QRect)
+        self.cropped_image: Image.Image | None = None  # 잘라낸 PIL.Image
+
+        if self._screen is None:
+            self._dpr = 1.0
+            self._full = None
+            self._finished = True
+            return
+
         self._dpr = self._screen.devicePixelRatio() or 1.0
         self._full = self._screen.grabWindow(0)  # 화면 동결 (QPixmap)
 
@@ -98,16 +114,6 @@ class RegionSelector(QWidget):
         self.setGeometry(self._screen.geometry())
         self.setCursor(Qt.CursorShape.CrossCursor)
 
-        self._origin = QPoint()
-        self._current = QPoint()
-        self._dragging = False
-        self._finished = False
-        self._keyboard_grabbed = False
-        self._loop = QEventLoop()
-
-        self.sel_rect: QRect | None = None        # 선택 영역 (전역 논리좌표 QRect)
-        self.cropped_image: Image.Image | None = None  # 잘라낸 PIL.Image
-
     def _release_keyboard(self) -> None:
         if self._keyboard_grabbed:
             self._keyboard_grabbed = False
@@ -119,6 +125,8 @@ class RegionSelector(QWidget):
 
     def get_selection(self) -> QRect | None:
         """블로킹: 선택 끝날 때까지 로컬 이벤트 루프 돌고 전역 QRect(or None) 반환."""
+        if self._finished or self._full is None:
+            return None
         self.show()
         self.raise_()
         self.activateWindow()
@@ -130,9 +138,23 @@ class RegionSelector(QWidget):
                 self._keyboard_grabbed = True
             except Exception:  # noqa: BLE001
                 self._keyboard_grabbed = False
+        app = QApplication.instance() if hasattr(QApplication, "instance") else None
+        about_to_quit = getattr(app, "aboutToQuit", None)
+        connected_quit = False
+        if about_to_quit is not None and hasattr(about_to_quit, "connect"):
+            try:
+                about_to_quit.connect(self.cancel)
+                connected_quit = True
+            except Exception:  # noqa: BLE001
+                connected_quit = False
         try:
             self._loop.exec()
         finally:
+            if connected_quit and about_to_quit is not None:
+                try:
+                    about_to_quit.disconnect(self.cancel)
+                except Exception:  # noqa: BLE001, S110
+                    pass
             self._release_keyboard()
         return self.sel_rect
 

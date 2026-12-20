@@ -11,6 +11,8 @@ DB(~/.jamdict/data/jamdict.db)는 tools/setup_jamdict_db.py 로 1회 설치.
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import unicodedata
 from pathlib import Path
 
@@ -48,43 +50,87 @@ def _is_kanji(ch: str) -> bool:
 
 
 class Dictionary:
-    def __init__(self):
-        from jamdict import Jamdict
+    def __init__(self, jam=None):
+        self._jam = jam
+        if self._jam is None:
+            try:
+                from jamdict import Jamdict
 
-        self._jam = Jamdict()  # ~/.jamdict/data/jamdict.db 자동 탐지
+                self._jam = Jamdict()  # ~/.jamdict/data/jamdict.db 자동 탐지
+            except Exception:  # noqa: BLE001
+                self._jam = None
+        self._jam_available: bool | None = None
         self._kanji_cache: dict[str, dict | None] = {}
         self._word_cache: dict[str, str] = {}
 
+    def has_hanja_kr(self) -> bool:
+        """내장 한국어 한자 훈음 테이블(dictionary/hanja_kr.json) 사용 가능 여부."""
+        return bool(_load_hanja_kr())
+
     def available(self) -> bool:
-        try:
-            return bool(self._jam.is_available())
-        except Exception:
+        """jamdict SQLite DB가 실제로 존재하고 조회 가능한지 검증."""
+        if self._jam_available is not None:
+            return self._jam_available
+        if self._jam is None:
+            self._jam_available = False
             return False
+        try:
+            db_file = getattr(self._jam, "db_file", None)
+            if db_file and db_file != ":memory:":
+                if not os.path.isfile(db_file):
+                    self._jam_available = False
+                    return False
+                uri = f"{Path(db_file).resolve().as_uri()}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+                try:
+                    conn.execute("SELECT 1 FROM character LIMIT 1").fetchone()
+                finally:
+                    conn.close()
+            ready = getattr(self._jam, "ready", None)
+            if ready is not None:
+                self._jam_available = bool(ready)
+                return self._jam_available
+            self._jam_available = bool(self._jam.is_available())
+            return self._jam_available
+        except Exception:  # noqa: BLE001
+            self._jam_available = False
+            return False
+
+    @staticmethod
+    def _kr_only_info(ch: str, kr_huneum: str) -> dict | None:
+        if not kr_huneum:
+            return None
+        return {
+            "literal": ch,
+            "on": [],
+            "kun": [],
+            "korean": [],
+            "kr_huneum": kr_huneum,
+            "meanings": [],
+        }
 
     def kanji_info(self, ch: str) -> dict | None:
         """한 글자 → {literal, on, kun, korean, kr_huneum, meanings}. 없으면 None."""
         if ch in self._kanji_cache:
             return self._kanji_cache[ch]
         kr_huneum = lookup_kanji_kr(ch)
+        if not self.available():
+            info = self._kr_only_info(ch, kr_huneum)
+            self._kanji_cache[ch] = info
+            return info
         try:
-            res = self._jam.lookup(ch, lookup_chars=True, lookup_ne=False)
-        except Exception:
-            return None  # 일시적 오류는 캐시하지 않음 (복구 후 재조회 가능)
-        if not res.chars:
-            if kr_huneum:
-                info = {
-                    "literal": ch,
-                    "on": [],
-                    "kun": [],
-                    "korean": [],
-                    "kr_huneum": kr_huneum,
-                    "meanings": [],
-                }
-                self._kanji_cache[ch] = info
-                return info
-            self._kanji_cache[ch] = None  # 안정적 '없음'은 캐시
-            return None
-        c = res.chars[0]
+            if hasattr(self._jam, "get_char") and callable(self._jam.get_char):
+                c = self._jam.get_char(ch)
+            else:
+                res = self._jam.lookup(ch, strict_lookup=True, lookup_chars=True, lookup_ne=False)
+                c = res.chars[0] if getattr(res, "chars", None) else None
+        except Exception:  # noqa: BLE001
+            # jamdict 일시 오류/접근 불가 시에도 내장 한국어 훈음은 반환한다.
+            return self._kr_only_info(ch, kr_huneum)
+        if c is None:
+            info = self._kr_only_info(ch, kr_huneum)
+            self._kanji_cache[ch] = info
+            return info
         if not kr_huneum and c.literal != ch:
             kr_huneum = lookup_kanji_kr(c.literal)
         on: list[str] = []
@@ -96,7 +142,7 @@ class Dictionary:
             kor += [r.value for r in rmg.readings if r.r_type == "korean_h"]
         try:
             meanings = list(c.meanings(english_only=True))
-        except Exception:
+        except Exception:  # noqa: BLE001
             meanings = []
         info = {
             "literal": c.literal,
@@ -124,7 +170,7 @@ class Dictionary:
     def lookup_word(self, lemma: str, surface: str = "") -> str:
         """JMdict 에서 단어 뜻 조회 (최대 3개 의미 요약). 없으면 빈 문자열."""
         query = (lemma or surface).strip()
-        if not query:
+        if not query or not self.available():
             return ""
         if query in self._word_cache:
             return self._word_cache[query]
@@ -136,7 +182,7 @@ class Dictionary:
         for q in candidates:
             try:
                 res = self._jam.lookup(q, lookup_chars=False, lookup_ne=False)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 return ""
             if res and getattr(res, "entries", None):
                 senses_out: list[str] = []

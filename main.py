@@ -26,14 +26,19 @@ from typing import Self
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QRect, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 from pynput import keyboard
 
 from capture.region_select import cancel_active_selection, capture_rect, select_and_capture
 from config import (
+    APP_DIR,
     CAPTURE_HOTKEY,
+    DEFAULT_CAPTURE_HOTKEY,
+    DEFAULT_QUIT_HOTKEY,
+    DEFAULT_RECAPTURE_HOTKEY,
+    DEFAULT_REVIEW_HOTKEY,
     ONE_SHOT_MODE,
     QUIT_HOTKEY,
     RECAPTURE_HOTKEY,
@@ -217,6 +222,7 @@ class CaptureCoordinator:
         self._analysis_running = False
         self._pending_analysis = None
         self.auto_watch_enabled = False
+        self._last_captured_dhash: int | None = None
         self._last_watch_dhash: int | None = None
         self._watch_request_id: int | None = None
         self._watch_retry_at: float | None = None
@@ -304,6 +310,22 @@ class CaptureCoordinator:
             self._watch_request_id = None
             self._watch_retry_at = None
             self._watch_retried = False
+        elif self._last_watch_dhash is None and self._last_captured_dhash is not None:
+            # 직전 캡처와 동일한 화면을 자동 감시 시작 직후 중복 호출하지 않도록 기준 해시 초기화
+            self._last_watch_dhash = self._last_captured_dhash
+
+    def _overlay_intersects_rect(self, target) -> bool:
+        if not self.overlay.isVisible():
+            return False
+        try:
+            geom = self.overlay.geometry()
+            return (
+                isinstance(geom, QRect)
+                and isinstance(target, QRect)
+                and geom.intersects(target)
+            )
+        except Exception:  # noqa: BLE001
+            return False
 
     def poll_watch_region(self) -> bool:
         """화면이 바뀌거나 직전 화면의 재시도 시간이 되면 자동으로 분석한다."""
@@ -311,6 +333,9 @@ class CaptureCoordinator:
             return False
         target = getattr(self.overlay, "_last_anchor_rect", None)
         if target is None:
+            return False
+        # 오버레이가 감시 영역을 덮고 있으면 자기 자신을 캡처하는 무한 API 루프를 방지
+        if self._overlay_intersects_rect(target):
             return False
         try:
             res = self._capture_rect_fn(target)
@@ -339,6 +364,9 @@ class CaptureCoordinator:
         self.req_id += 1
         current_id = self.req_id
         self._watch_request_id = current_id if auto_watch else None
+        dh = compute_dhash(image)
+        if dh != 0:
+            self._last_captured_dhash = dh
         self.overlay.show_loading(rect)
         QApplication.processEvents()
         try:
@@ -449,7 +477,13 @@ class CaptureCoordinator:
         self.overlay.update_prefetched_explanations(sentence, explanations)
 
 
-def _setup_tray(app: QApplication, overlay: Overlay, bridge: Bridge, open_review_fn):
+def _setup_tray(
+    app: QApplication,
+    overlay: Overlay,
+    bridge: Bridge,
+    open_review_fn,
+    show_last_fn=None,
+):
     """시스템 트레이 아이콘 및 컨텍스트 메뉴 구성 (미지원 환경에선 조용히 생략)."""
     try:
         from PySide6.QtWidgets import QMenu, QStyle, QSystemTrayIcon
@@ -465,7 +499,9 @@ def _setup_tray(app: QApplication, overlay: Overlay, bridge: Bridge, open_review
         act_recapture = menu.addAction(f"직전 영역 재캡처 ({RECAPTURE_HOTKEY})")
         act_recapture.triggered.connect(bridge.recapture.emit)
         act_last = menu.addAction("최근 번역 다시 보기")
-        act_last.triggered.connect(overlay.show_last_result)
+        act_last.triggered.connect(
+            show_last_fn if callable(show_last_fn) else overlay.show_last_result
+        )
         act_review = menu.addAction(f"단어장 / 복습 ({REVIEW_HOTKEY})")
         act_review.triggered.connect(open_review_fn)
         menu.addSeparator()
@@ -491,8 +527,13 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, 
 
     if one_shot and explainer is not None:
         try:
-            if on_partial is not None and isinstance(explainer, Explainer):
-                scene = explainer.analyze_image_stream(image, on_partial=on_partial)
+            if isinstance(explainer, Explainer):
+                if on_partial is not None:
+                    scene = explainer.analyze_image_stream(
+                        image, on_partial=on_partial, is_cancelled=is_cancelled
+                    )
+                else:
+                    scene = explainer.analyze_image(image, is_cancelled=is_cancelled)
             else:
                 scene = explainer.analyze_image(image)
             if is_cancelled():
@@ -526,6 +567,88 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, 
     return text, tokenize(text), ""
 
 
+def _build_safe_hotkeys(
+    entries: list[tuple[str, str, str, object]],
+    *,
+    escape_cb=None,
+    parser=None,
+) -> dict[str, object]:
+    """잘못된 .env 핫키 표기나 빈 값으로 앱이 크래시하지 않도록 검증 후 기본값으로 폴백."""
+    parse_fn = parser if parser is not None else keyboard.HotKey.parse
+    hotkeys: dict[str, object] = {}
+    for label, configured, default_key, callback in entries:
+        key = (configured or "").strip() or default_key
+        try:
+            parse_fn(key)
+        except Exception as e:  # noqa: BLE001
+            print(
+                f"잘못된 핫키 설정({label}={configured!r}: {e}) → 기본값 {default_key!r} 사용",
+                file=sys.stderr,
+            )
+            key = default_key
+        if key in hotkeys:
+            print(
+                f"중복 핫키 감지({label}={key!r}) → 기본값 {default_key!r} 시도",
+                file=sys.stderr,
+            )
+            if default_key not in hotkeys:
+                key = default_key
+        hotkeys[key] = callback
+    if escape_cb is not None:
+        hotkeys.setdefault("<esc>", escape_cb)
+    return hotkeys
+
+
+def _shutdown_resources(
+    *,
+    cancel_selection_fn=cancel_active_selection,
+    watch_timer=None,
+    listener=None,
+    tray=None,
+    overlay=None,
+    review_window=None,
+    vocab=None,
+    explainer=None,
+) -> None:
+    """앱 종료 시 중첩 선택 루프·핫키 훅·트레이·창·DB 리소스를 멱등하게 정리."""
+    for fn in (
+        cancel_selection_fn,
+        getattr(watch_timer, "stop", None),
+        getattr(listener, "stop", None),
+        getattr(tray, "hide", None),
+    ):
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001, S110
+                pass
+    if overlay is not None:
+        try:
+            if hasattr(overlay, "_on_close_clicked"):
+                overlay._on_close_clicked()
+            else:
+                overlay.close()
+        except Exception:  # noqa: BLE001, S110
+            pass
+    if review_window is not None:
+        try:
+            session = getattr(review_window, "_session", None)
+            if session is not None and hasattr(session, "close"):
+                session.close()
+            if hasattr(review_window, "stop_refine"):
+                review_window.stop_refine()
+            review_window.close()
+        except Exception:  # noqa: BLE001, S110
+            pass
+    for obj in (explainer, vocab):
+        close_fn = getattr(obj, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+
 def main() -> int:
     if "--selftest" in sys.argv:
         return _selftest()
@@ -547,23 +670,37 @@ def main() -> int:
         # 비전 키 있으면 Gemini 비전 주력(+manga-ocr 지연 폴백), 없으면 manga-ocr 단독
         ocr = build_ocr()
 
-        # 오프라인 사전 (JMdict + KANJIDIC2)
+        # 오프라인 사전 (JMdict + KANJIDIC2 + 내장 한국어 한자 훈음 테이블)
         dictionary = None
         try:
             d = Dictionary()
-            dictionary = d if d.available() else None
+            if d.available() or d.has_hanja_kr():
+                dictionary = d
         except Exception as e:  # noqa: BLE001
             print("사전 로드 실패:", e)
-        if dictionary is None:
-            print("사전 없음 → `python tools/setup_jamdict_db.py` 실행 필요 (오프라인 뜻/한자 생략됨)")
+        if dictionary is None or not dictionary.available():
+            print(
+                "사전 DB 없음 → `python tools/setup_jamdict_db.py` 실행 필요 "
+                "(한자 음독/훈독 생략, 내장 한국어 훈음만 사용)"
+            )
 
-        # LLM 백엔드 (Gemini 3.5 Flash-Lite / OpenAI 호환)
+        # LLM 백엔드 (Gemini 3.5 Flash-Lite / OpenAI 호환) + SQLite 영속 캐시 연결
         explainer = build_explainer()
+        if explainer is not None and hasattr(explainer, "enable_persistent_cache"):
+            try:
+                explainer.enable_persistent_cache(APP_DIR / "llm_cache.db")
+            except Exception as e:  # noqa: BLE001
+                print(f"영속 LLM 캐시 초기화 실패(메모리 캐시만 사용): {e}", file=sys.stderr)
         vocab = VocabStore()
 
         mode_str = "원샷(1회호출)" if (ONE_SHOT_MODE and explainer) else "온디맨드/오프라인"
+        dict_str = (
+            "O"
+            if (dictionary and dictionary.available())
+            else ("훈음만" if dictionary else "X")
+        )
         print(
-            f"준비 완료.  사전:{'O' if dictionary else 'X'}  "
+            f"준비 완료.  사전:{dict_str}  "
             f"LLM:{'O' if explainer else 'X(.env API_KEY 설정)'}  "
             f"모드:{mode_str}  단어장:{vocab.count()}개"
         )
@@ -576,6 +713,25 @@ def main() -> int:
         review_window = {"w": None}
         bridge = Bridge()
         coordinator = CaptureCoordinator(overlay, ocr, explainer, bridge, one_shot=ONE_SHOT_MODE)
+        _tray = None
+        _watch_timer = None
+        listener = None
+        cleaned_up = {"done": False}
+
+        def cleanup_once() -> None:
+            if cleaned_up["done"]:
+                return
+            cleaned_up["done"] = True
+            _shutdown_resources(
+                cancel_selection_fn=cancel_active_selection,
+                watch_timer=_watch_timer,
+                listener=listener,
+                tray=_tray,
+                overlay=overlay,
+                review_window=review_window["w"],
+                vocab=vocab,
+                explainer=explainer,
+            )
 
         def open_review() -> None:
             if coordinator.busy:
@@ -588,14 +744,21 @@ def main() -> int:
             w.raise_()
             w.activateWindow()
 
+        def quit_app() -> None:
+            cleanup_once()
+            app.quit()
+
         bridge.capture.connect(coordinator.do_capture)
         bridge.recapture.connect(coordinator.do_recapture)
         bridge.review.connect(open_review)
-        bridge.quit.connect(app.quit)
+        bridge.quit.connect(quit_app)
 
-        _tray = _setup_tray(app, overlay, bridge, open_review)
+        def show_last_if_idle() -> None:
+            if not coordinator.busy:
+                overlay.show_last_result()
 
-        _watch_timer = None
+        _tray = _setup_tray(app, overlay, bridge, open_review, show_last_fn=show_last_if_idle)
+
         try:
             from PySide6.QtCore import QTimer
 
@@ -607,18 +770,23 @@ def main() -> int:
         except Exception:  # noqa: BLE001
             _watch_timer = None
 
-        hotkeys = {
-            CAPTURE_HOTKEY: _make_debounced(bridge.capture.emit),
-            RECAPTURE_HOTKEY: _make_debounced(bridge.recapture.emit),
-            REVIEW_HOTKEY: _make_debounced(bridge.review.emit),
-            QUIT_HOTKEY: bridge.quit.emit,
-        }
-        hotkeys.setdefault("<esc>", bridge.escape.emit)
+        hotkeys = _build_safe_hotkeys(
+            [
+                ("CAPTURE_HOTKEY", CAPTURE_HOTKEY, DEFAULT_CAPTURE_HOTKEY, _make_debounced(bridge.capture.emit)),
+                ("RECAPTURE_HOTKEY", RECAPTURE_HOTKEY, DEFAULT_RECAPTURE_HOTKEY, _make_debounced(bridge.recapture.emit)),
+                ("REVIEW_HOTKEY", REVIEW_HOTKEY, DEFAULT_REVIEW_HOTKEY, _make_debounced(bridge.review.emit)),
+                ("QUIT_HOTKEY", QUIT_HOTKEY, DEFAULT_QUIT_HOTKEY, bridge.quit.emit),
+            ],
+            escape_cb=bridge.escape.emit,
+        )
         listener = keyboard.GlobalHotKeys(hotkeys)
         listener.daemon = True
         listener.start()
 
-        return app.exec()
+        try:
+            return app.exec()
+        finally:
+            cleanup_once()
     finally:
         guard.release()
 

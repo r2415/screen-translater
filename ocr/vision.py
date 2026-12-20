@@ -17,6 +17,7 @@ from config import (
     DEFAULT_OPENAI_MODEL,
     GEMINI_TIMEOUT_MS,
     LLM_BACKEND,
+    _env_int,
 )
 from llm.backend import (
     SHARED_GEMINI_KEY_STATE,
@@ -47,7 +48,7 @@ class GeminiVisionOcr(OcrEngine):
         from google import genai
         from google.genai import types
 
-        timeout_ms = int(os.environ.get("GEMINI_VISION_TIMEOUT_MS", str(GEMINI_TIMEOUT_MS)))
+        timeout_ms = _env_int("GEMINI_VISION_TIMEOUT_MS", GEMINI_TIMEOUT_MS)
         self._client = genai.Client(
             api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms)
         )

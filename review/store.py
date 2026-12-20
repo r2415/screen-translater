@@ -13,7 +13,9 @@ from __future__ import annotations
 import csv
 import html
 import json
+import os
 import sqlite3
+import tempfile
 import threading
 import urllib.request
 from dataclasses import dataclass
@@ -45,7 +47,8 @@ CREATE TABLE IF NOT EXISTS saved_words (
   srs_ease     REAL DEFAULT 2.5,
   srs_reps     INTEGER DEFAULT 0,
   srs_lapses   INTEGER DEFAULT 0,
-  jlpt         TEXT DEFAULT ''
+  jlpt         TEXT DEFAULT '',
+  manual_edited INTEGER DEFAULT 0
 );
 """
 
@@ -56,6 +59,7 @@ _SRS_COLUMNS = [
     ("srs_reps", "INTEGER DEFAULT 0"),
     ("srs_lapses", "INTEGER DEFAULT 0"),
     ("jlpt", "TEXT DEFAULT ''"),
+    ("manual_edited", "INTEGER DEFAULT 0"),
 ]
 
 _ALLOWED_ORDERS = {
@@ -106,6 +110,51 @@ def _ankiconnect_invoke(
     return data.get("result")
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(val):
+    """Excel/스프레드시트 수식 주입(CSV Injection) 방지."""
+    if not isinstance(val, str) or not val:
+        return val
+    stripped = val.lstrip(" \t\r\n")
+    if val[0] in _CSV_FORMULA_PREFIXES or (stripped and stripped[0] in ("=", "+", "-", "@")):
+        return f"'{val}"
+    return val
+
+
+def _atomic_write_text(path: Path | str, writer_fn, *, encoding: str, newline: str) -> None:
+    """동일 디렉터리의 임시 파일에 작성한 뒤 os.replace()로 원자적 교체."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+            encoding=encoding,
+            newline=newline,
+        ) as f:
+            tmp_path = f.name
+            writer_fn(f)
+            f.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _is_structured_explanation(text: str | None) -> bool:
+    return any(tag in (text or "") for tag in ("[핵심]", "[문맥]", "[한자]"))
+
+
 def _merge_contexts(existing: str, incoming: str, limit: int = _MAX_CONTEXTS) -> str:
     """기존 예문과 새 예문을 중복 없이 최대 limit개까지 줄바꿈(\\n)으로 누적."""
     items: list[str] = []
@@ -144,19 +193,34 @@ class VocabStore:
                 self.conn.execute(f"ALTER TABLE saved_words ADD COLUMN {name} {decl}")
         self.conn.commit()
 
-    def save(self, e: Saved) -> None:
-        """있으면 seen_count+1·last_seen 갱신 및 새 예문 누적(최대 3개), 없으면 삽입(UPSERT)."""
+    def save(self, e: Saved, *, overwrite_explanation: bool = False) -> None:
+        """있으면 seen_count+1·last_seen 갱신 및 새 예문 누적(최대 3개), 없으면 삽입(UPSERT).
+
+        수동 편집(manual_edited=1)되거나 이미 구조화 정제된 설명은 비구조화 요약으로 덮어쓰지 않는다.
+        """
         now = _now()
         jlpt_val = getattr(e, "jlpt", "") or ""
+        new_exp = (e.explanation or "").strip()
         with self._lock:
             row = self.conn.execute(
-                "SELECT context FROM saved_words WHERE lemma = ?", (e.lemma,)
+                "SELECT context, explanation, manual_edited FROM saved_words WHERE lemma = ?",
+                (e.lemma,),
             ).fetchone()
-            merged_context = (
-                _merge_contexts(row["context"] or "", e.context or "")
-                if row is not None
-                else (e.context or "").strip()
-            )
+            if row is not None:
+                merged_context = _merge_contexts(row["context"] or "", e.context or "")
+                old_exp = (row["explanation"] or "").strip()
+                is_manual = bool(row["manual_edited"])
+                if overwrite_explanation:
+                    final_exp = new_exp or old_exp
+                elif is_manual and old_exp:
+                    final_exp = old_exp
+                elif _is_structured_explanation(old_exp) and not _is_structured_explanation(new_exp):
+                    final_exp = old_exp
+                else:
+                    final_exp = new_exp or old_exp
+            else:
+                merged_context = (e.context or "").strip()
+                final_exp = new_exp
             self.conn.execute(
                 """
                 INSERT INTO saved_words
@@ -182,7 +246,7 @@ class VocabStore:
                     e.reading,
                     e.pos,
                     e.gloss,
-                    e.explanation,
+                    final_exp,
                     merged_context,
                     now,
                     now,
@@ -225,6 +289,7 @@ class VocabStore:
         if explanation is not None:
             updates.append("explanation = ?")
             params.append(explanation.strip())
+            updates.append("manual_edited = 1")
         if context is not None:
             updates.append("context = ?")
             params.append(context.strip())
@@ -288,9 +353,21 @@ class VocabStore:
             return cur.rowcount > 0
 
     def get_unrefined_words(self, limit: int = 20) -> list[sqlite3.Row]:
-        """미정제(JLPT 정보가 없는) 단어 목록을 반환."""
+        """미정제(JLPT 누락 또는 비구조화 설명, 단 수동 편집 제외) 단어 목록을 반환."""
         with self._lock:
-            sql = "SELECT * FROM saved_words WHERE COALESCE(jlpt, '') = '' ORDER BY last_seen DESC"
+            sql = (
+                "SELECT * FROM saved_words "
+                "WHERE COALESCE(manual_edited, 0) = 0 "
+                "AND ("
+                "  COALESCE(TRIM(jlpt), '') = '' "
+                "  OR ("
+                "    COALESCE(explanation, '') NOT LIKE '%[핵심]%' "
+                "    AND COALESCE(explanation, '') NOT LIKE '%[문맥]%' "
+                "    AND COALESCE(explanation, '') NOT LIKE '%[한자]%'"
+                "  )"
+                ") "
+                "ORDER BY last_seen DESC"
+            )
             if limit > 0:
                 sql += " LIMIT ?"
                 return self.conn.execute(sql, (limit,)).fetchall()
@@ -311,7 +388,10 @@ class VocabStore:
 
         if jlpt_filter and jlpt_filter != "전체":
             if jlpt_filter == "기타":
-                conditions.append("(jlpt = '기타' OR (jlpt != '' AND UPPER(jlpt) NOT IN ('N1', 'N2', 'N3', 'N4', 'N5')))")
+                conditions.append(
+                    "(COALESCE(TRIM(jlpt), '') = '' OR jlpt = '기타' "
+                    "OR UPPER(TRIM(jlpt)) NOT IN ('N1', 'N2', 'N3', 'N4', 'N5'))"
+                )
             else:
                 conditions.append("jlpt = ? COLLATE NOCASE")
                 params.append(jlpt_filter)
@@ -341,7 +421,10 @@ class VocabStore:
 
         if jlpt_filter and jlpt_filter != "전체":
             if jlpt_filter == "기타":
-                conditions.append("(jlpt = '기타' OR (jlpt != '' AND UPPER(jlpt) NOT IN ('N1', 'N2', 'N3', 'N4', 'N5')))")
+                conditions.append(
+                    "(COALESCE(TRIM(jlpt), '') = '' OR jlpt = '기타' "
+                    "OR UPPER(TRIM(jlpt)) NOT IN ('N1', 'N2', 'N3', 'N4', 'N5'))"
+                )
             else:
                 conditions.append("jlpt = ? COLLATE NOCASE")
                 params.append(jlpt_filter)
@@ -413,11 +496,14 @@ class VocabStore:
             "explanation", "context", "seen_count", "first_seen", "last_seen", "starred",
             "jlpt",
         ]
-        with open(path, "w", newline="", encoding="utf-8-sig") as f:  # utf-8-sig: Excel 호환
+
+        def _write(f) -> None:
             w = csv.writer(f)
             w.writerow(cols)
             for r in rows:
-                w.writerow([r[c] for c in cols])
+                w.writerow([_sanitize_csv_cell(r[c]) for c in cols])
+
+        _atomic_write_text(path, _write, encoding="utf-8-sig", newline="")  # utf-8-sig: Excel 호환
         return len(rows)
 
     def export_anki_tsv(self, path: Path | str) -> int:
@@ -451,8 +537,12 @@ class VocabStore:
             ]
             lines.append("\t".join(fields))
 
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write("\n".join(lines) + "\n")
+        _atomic_write_text(
+            path,
+            lambda f: f.write("\n".join(lines) + "\n"),
+            encoding="utf-8",
+            newline="\n",
+        )
         return len(rows)
 
     def get_by_id(self, row_id: int) -> sqlite3.Row | None:

@@ -459,6 +459,23 @@ def _extract_json_dict(raw: str) -> dict | None:
     return None
 
 
+_VALID_JLPT = {"N1", "N2", "N3", "N4", "N5", "기타"}
+_JLPT_TOKEN_RE = re.compile(r"\b(N[1-5])\b")
+
+
+def _normalize_jlpt(raw: str | None, *, default: str = "") -> str:
+    """JLPT 등급 문자열을 N1~N5/기타 화이트리스트로 정규화."""
+    cleaned = str(raw or "").strip().upper()
+    if not cleaned:
+        return default
+    if cleaned in _VALID_JLPT:
+        return cleaned
+    m = _JLPT_TOKEN_RE.search(cleaned)
+    if m:
+        return m.group(1)
+    return default
+
+
 def parse_scene_json(raw: str, fallback_sentence: str = "", *, require_sentence: bool = False) -> SceneAnalysis:
     """원샷 JSON 문자열을 SceneAnalysis 로 파싱. 깨진 응답이어도 안전하게 복구."""
     data = _extract_json_dict(raw)
@@ -506,8 +523,7 @@ def parse_scene_json(raw: str, fallback_sentence: str = "", *, require_sentence:
             meaning = strip_english_glosses(
                 str(item.get("m") or item.get("meaning") or item.get("explanation") or "")
             ).strip()
-            jlpt_raw = str(item.get("j") or item.get("jlpt") or "").strip().upper()
-            jlpt = jlpt_raw if jlpt_raw in ("N1", "N2", "N3", "N4", "N5", "기타") else (jlpt_raw if jlpt_raw else "")
+            jlpt = _normalize_jlpt(item.get("j") or item.get("jlpt"), default="")
             punct = is_punct_token(surface, pos)
             morphs.append(
                 Morpheme(
@@ -535,7 +551,7 @@ def parse_refine_json(raw: str) -> dict[str, RefinedEntry]:
         if not word:
             continue
         if isinstance(val, dict):
-            jlpt = str(val.get("jlpt") or "").strip().upper() or "기타"
+            jlpt = _normalize_jlpt(val.get("jlpt"), default="기타")
             meaning = strip_english_glosses(str(val.get("meaning") or "")).strip()
             nuance = strip_english_glosses(str(val.get("nuance") or "")).strip()
             kanji = strip_english_glosses(str(val.get("kanji") or "")).strip()
@@ -594,12 +610,14 @@ class Explainer(ABC):
     @abstractmethod
     def translate(self, sentence: str) -> str: ...
 
-    def analyze_image(self, image) -> SceneAnalysis:
+    def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
         """캡처 이미지 → 원문 + 한국어 번역 + 단어 분석 (원샷). 미지원 백엔드는 NotImplementedError."""
         raise NotImplementedError
 
-    def analyze_image_stream(self, image, on_partial=None) -> SceneAnalysis:
+    def analyze_image_stream(self, image, on_partial=None, *, is_cancelled=None) -> SceneAnalysis:
         """스트리밍 원샷 분석: 원문/번역 조기 콜백 후 최종 SceneAnalysis 반환."""
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         return self.analyze_image(image)
 
     def analyze_text(self, sentence: str) -> SceneAnalysis:
@@ -744,8 +762,25 @@ class _CachedTextExplainer(Explainer):
         self._persistent_cache: PersistentLLMCache | None = None
 
     def enable_persistent_cache(self, db_path: Path | str) -> PersistentLLMCache:
+        if self._persistent_cache is not None:
+            try:
+                self._persistent_cache.close()
+            except Exception:  # noqa: BLE001, S110
+                pass
         self._persistent_cache = PersistentLLMCache(db_path)
         return self._persistent_cache
+
+    def _attach_persistent_cache(self, cache: PersistentLLMCache) -> None:
+        self._persistent_cache = cache
+
+    def close(self) -> None:
+        cache = self._persistent_cache
+        self._persistent_cache = None
+        if cache is not None:
+            try:
+                cache.close()
+            except Exception:  # noqa: BLE001, S110
+                pass
 
     def _lookup_cached_scene(self, img_hash: str) -> SceneAnalysis | None:
         cached = self._image_cache.get(img_hash)
@@ -950,9 +985,18 @@ class GeminiExplainer(_CachedTextExplainer):
     def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str:
         return self._gen(prompt, json_mode=json_mode)
 
-    def _gen(self, contents, model: str | None = None, json_mode: bool = False) -> str:
+    def _gen(
+        self,
+        contents,
+        model: str | None = None,
+        json_mode: bool = False,
+        *,
+        is_cancelled=None,
+    ) -> str:
         from google.genai import types
 
+        if is_cancelled is not None and is_cancelled():
+            return ""
         target_model = model or self._model
         if json_mode:
             try:
@@ -966,8 +1010,15 @@ class GeminiExplainer(_CachedTextExplainer):
                 )
                 return (r.text or "").strip()
             except Exception as e:
-                if _is_quota_error(e) or _is_auth_error(e):
+                if (
+                    _is_quota_error(e)
+                    or _is_auth_error(e)
+                    or _is_timeout_or_network_error(e)
+                    or (is_cancelled is not None and is_cancelled())
+                ):
                     raise
+        if is_cancelled is not None and is_cancelled():
+            return ""
         cfg = types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
             temperature=0.2,
@@ -977,9 +1028,11 @@ class GeminiExplainer(_CachedTextExplainer):
         )
         return (r.text or "").strip()
 
-    def analyze_image(self, image) -> SceneAnalysis:
+    def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
         from google.genai import types
 
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
         cached = self._lookup_cached_scene(img_hash)
@@ -987,15 +1040,27 @@ class GeminiExplainer(_CachedTextExplainer):
             return cached
 
         part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
-        raw = self._gen([part, ONE_SHOT_VISION_PROMPT], model=self._vision_model, json_mode=True)
+        if "_gen" in self.__dict__:
+            raw = self._gen([part, ONE_SHOT_VISION_PROMPT], model=self._vision_model, json_mode=True)
+        else:
+            raw = self._gen(
+                [part, ONE_SHOT_VISION_PROMPT],
+                model=self._vision_model,
+                json_mode=True,
+                is_cancelled=is_cancelled,
+            )
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         scene = parse_scene_json(raw, require_sentence=True)
         self._store_cached_scene(image, img_hash, scene)
         self._warm_cache(scene)
         return scene
 
-    def analyze_image_stream(self, image, on_partial=None) -> SceneAnalysis:
+    def analyze_image_stream(self, image, on_partial=None, *, is_cancelled=None) -> SceneAnalysis:
         from google.genai import types
 
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
         cached = self._lookup_cached_scene(img_hash)
@@ -1005,7 +1070,7 @@ class GeminiExplainer(_CachedTextExplainer):
         # 테스트 등에서 _gen을 직접 목킹했거나 스트림 API가 없으면 기존 analyze_image 사용
         stream_fn = getattr(self._client.models, "generate_content_stream", None)
         if "_gen" in self.__dict__ or not callable(stream_fn):
-            return self.analyze_image(image)
+            return self.analyze_image(image, is_cancelled=is_cancelled)
 
         part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
         cfg = types.GenerateContentConfig(
@@ -1015,12 +1080,16 @@ class GeminiExplainer(_CachedTextExplainer):
         )
         chunks: list[str] = []
         last_sent, last_trans = "", ""
+        stream_iter = None
         try:
-            for chunk in stream_fn(
+            stream_iter = stream_fn(
                 model=self._vision_model,
                 contents=[part, ONE_SHOT_VISION_PROMPT],
                 config=cfg,
-            ):
+            )
+            for chunk in stream_iter:
+                if is_cancelled is not None and is_cancelled():
+                    return SceneAnalysis()
                 txt = getattr(chunk, "text", None) or ""
                 if not txt:
                     continue
@@ -1032,13 +1101,27 @@ class GeminiExplainer(_CachedTextExplainer):
                         last_sent, last_trans = sent, trans
                         on_partial(sent, trans)
         except Exception as e:
-            if _is_quota_error(e) or _is_auth_error(e):
+            if is_cancelled is not None and is_cancelled():
+                return SceneAnalysis()
+            if (
+                _is_quota_error(e)
+                or _is_auth_error(e)
+                or _is_timeout_or_network_error(e)
+            ):
                 raise
-            return self.analyze_image(image)
+            return self.analyze_image(image, is_cancelled=is_cancelled)
+        finally:
+            if stream_iter is not None and hasattr(stream_iter, "close"):
+                try:
+                    stream_iter.close()
+                except Exception:  # noqa: BLE001, S110
+                    pass
 
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         raw = "".join(chunks).strip()
         if not raw:
-            return self.analyze_image(image)
+            return self.analyze_image(image, is_cancelled=is_cancelled)
         scene = parse_scene_json(raw, require_sentence=True)
         self._store_cached_scene(image, img_hash, scene)
         self._warm_cache(scene)
@@ -1095,7 +1178,9 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                 return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
             raise
 
-    def analyze_image(self, image) -> SceneAnalysis:
+    def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
         cached = self._lookup_cached_scene(img_hash)
@@ -1122,7 +1207,9 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         self._warm_cache(scene)
         return scene
 
-    def analyze_image_stream(self, image, on_partial=None) -> SceneAnalysis:
+    def analyze_image_stream(self, image, on_partial=None, *, is_cancelled=None) -> SceneAnalysis:
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         img_bytes, mime_type = encode_image_for_vision(image)
         img_hash = hashlib.md5(img_bytes).hexdigest()
         cached = self._lookup_cached_scene(img_hash)
@@ -1158,6 +1245,8 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                 self._base_url, self._api_key, payload, self._timeout
             ) as resp:
                 for raw_line in resp:
+                    if is_cancelled is not None and is_cancelled():
+                        return SceneAnalysis()
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line.startswith("data:"):
                         continue
@@ -1172,19 +1261,25 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                     if delta:
                         chunks.append(delta)
                         sent, trans = extract_partial_scene("".join(chunks))
+                        trans = strip_english_glosses(trans) if trans else ""
                         if (sent or trans) and (sent != last_sent or trans != last_trans):
                             last_sent, last_trans = sent, trans
                             on_partial(sent, trans)
         except Exception as e:
+            if is_cancelled is not None and is_cancelled():
+                return SceneAnalysis()
             if (
                 isinstance(e, ValueError)
                 or (isinstance(e, urllib.error.HTTPError) and 300 <= e.code < 400)
                 or _is_quota_error(e)
                 or _is_auth_error(e)
+                or _is_timeout_or_network_error(e)
             ):
                 raise
             return self.analyze_image(image)
 
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         raw = "".join(chunks).strip()
         if not raw:
             return self.analyze_image(image)
@@ -1249,7 +1344,9 @@ class GeminiKeyFallback:
                 return self._paid
             return self._free
 
-    def run(self, fn):
+    def run(self, fn, *, is_cancelled=None):
+        if is_cancelled is not None and is_cancelled():
+            return None
         with self._lock:
             use_paid = (self._paid is not None) and (
                 self._state.free_permanently_dead
@@ -1261,7 +1358,7 @@ class GeminiKeyFallback:
         try:
             return fn(self._free)
         except Exception as e:
-            if self._paid is None:
+            if self._paid is None or (is_cancelled is not None and is_cancelled()):
                 raise
             with self._lock:
                 if _is_auth_error(e):
@@ -1274,6 +1371,8 @@ class GeminiKeyFallback:
                         f"무료키 실패({reason}) → {int(self._cooldown_sec)}초간 유료키로 전환",
                         file=sys.stderr,
                     )
+            if is_cancelled is not None and is_cancelled():
+                raise
             return fn(self._paid)
 
 
@@ -1290,6 +1389,45 @@ class GeminiFallbackExplainer(Explainer):
         self._fb = GeminiKeyFallback(
             free, paid, cooldown_sec=cooldown_sec, shared_state=shared_state
         )
+        self._owned_persistent_cache: PersistentLLMCache | None = None
+
+    def _attach_persistent_cache(self, cache: PersistentLLMCache) -> None:
+        for child in (self._fb._free, self._fb._paid):
+            if child is None:
+                continue
+            attach_fn = getattr(child, "_attach_persistent_cache", None)
+            if callable(attach_fn):
+                attach_fn(cache)
+
+    def enable_persistent_cache(self, db_path: Path | str) -> PersistentLLMCache:
+        if self._owned_persistent_cache is not None:
+            try:
+                self._owned_persistent_cache.close()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        cache = PersistentLLMCache(db_path)
+        self._owned_persistent_cache = cache
+        self._attach_persistent_cache(cache)
+        return cache
+
+    def close(self) -> None:
+        cache = self._owned_persistent_cache
+        self._owned_persistent_cache = None
+        if cache is not None:
+            try:
+                cache.close()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        for child in (self._fb._free, self._fb._paid):
+            if child is None:
+                continue
+            if cache is not None and getattr(child, "_persistent_cache", None) is cache:
+                child._persistent_cache = None
+            elif hasattr(child, "close"):
+                try:
+                    child.close()
+                except Exception:  # noqa: BLE001, S110
+                    pass
 
     def explain(self, word: str, sentence: str) -> str:
         return self._fb.run(lambda b: b.explain(word, sentence))
@@ -1300,11 +1438,31 @@ class GeminiFallbackExplainer(Explainer):
     def translate(self, sentence: str) -> str:
         return self._fb.run(lambda b: b.translate(sentence))
 
-    def analyze_image(self, image) -> SceneAnalysis:
-        return self._fb.run(lambda b: b.analyze_image(image))
+    def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
 
-    def analyze_image_stream(self, image, on_partial=None) -> SceneAnalysis:
-        return self._fb.run(lambda b: b.analyze_image_stream(image, on_partial=on_partial))
+        def _call(b):
+            if isinstance(b, Explainer):
+                return b.analyze_image(image, is_cancelled=is_cancelled)
+            return b.analyze_image(image)
+
+        res = self._fb.run(_call, is_cancelled=is_cancelled)
+        return res if res is not None else SceneAnalysis()
+
+    def analyze_image_stream(self, image, on_partial=None, *, is_cancelled=None) -> SceneAnalysis:
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
+
+        def _call(b):
+            if isinstance(b, Explainer):
+                return b.analyze_image_stream(
+                    image, on_partial=on_partial, is_cancelled=is_cancelled
+                )
+            return b.analyze_image_stream(image, on_partial=on_partial)
+
+        res = self._fb.run(_call, is_cancelled=is_cancelled)
+        return res if res is not None else SceneAnalysis()
 
     def analyze_text(self, sentence: str) -> SceneAnalysis:
         return self._fb.run(lambda b: b.analyze_text(sentence))
@@ -1342,6 +1500,19 @@ def _is_auth_error(e: Exception) -> bool:
     code = getattr(e, "code", None)
     msg = str(e).upper()
     return code in (401, 403) or "API_KEY_INVALID" in msg or "PERMISSION_DENIED" in msg
+
+
+def _is_timeout_or_network_error(e: Exception) -> bool:
+    if isinstance(e, (TimeoutError, ConnectionError, urllib.error.URLError)):
+        return True
+    code = getattr(e, "code", None)
+    if code in (500, 502, 503, 504):
+        return True
+    msg = str(e).upper()
+    return any(
+        tok in msg
+        for tok in ("TIMED OUT", "TIMEOUT", "CONNECTION", "UNAVAILABLE", "503", "502", "504")
+    )
 
 
 def build_explainer() -> Explainer | None:

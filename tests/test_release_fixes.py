@@ -1,0 +1,702 @@
+"""최종 릴리즈 전 결함 수정 회귀 테스트 (P0 / P1)."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PIL import Image, ImageDraw
+from PySide6.QtCore import QRect
+from PySide6.QtWidgets import QApplication
+
+from dictionary.lookup import Dictionary
+from morph.tokenizer import Morpheme
+from ui.overlay import Overlay
+
+
+class P0ReleaseFixesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_p0_1_dictionary_without_jamdict_db_still_returns_korean_huneum(self) -> None:
+        from jamdict import Jamdict
+
+        missing_jam = Jamdict(db_file="C:/nonexistent/jamdict.db", auto_config=False)
+        d = Dictionary(jam=missing_jam)
+        self.assertFalse(d.available())
+        self.assertTrue(d.has_hanja_kr())
+        info = d.kanji_info("裏")
+        self.assertIsNotNone(info)
+        self.assertEqual(info["kr_huneum"], "속 리")
+        self.assertEqual(d.lookup_word("裏切り"), "")
+
+        # jamdict 조회 중 런타임 예외가 나도 내장 한국어 훈음은 버리지 않고 반환
+        broken_jam = MagicMock()
+        broken_jam.db_file = ":memory:"
+        broken_jam.ready = True
+        broken_jam.get_char.side_effect = RuntimeError("db locked")
+        d2 = Dictionary(jam=broken_jam)
+        self.assertTrue(d2.available())
+        info2 = d2.kanji_info("裏")
+        self.assertIsNotNone(info2)
+        self.assertEqual(info2["kr_huneum"], "속 리")
+
+    def test_p0_2_auto_watch_prevents_self_capture_and_disables_on_close(self) -> None:
+        from unittest.mock import patch
+
+        from main import Bridge, CaptureCoordinator
+
+        img = Image.new("RGB", (240, 80), (20, 24, 34))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([10, 15, 220, 35], fill=(240, 240, 240))
+        draw.rectangle([10, 45, 180, 65], fill=(200, 210, 230))
+
+        rect = QRect(100, 100, 240, 80)
+        ov = Overlay()
+        ov.show_result(
+            "テスト",
+            [Morpheme(surface="テスト", lemma="テスト", reading="てすと", pos="名詞")],
+            rect,
+            translation="테스트",
+        )
+        capture_calls = 0
+
+        def _fake_capture(target):
+            nonlocal capture_calls
+            capture_calls += 1
+            return img, target
+
+        coord = CaptureCoordinator(
+            ov, MagicMock(), None, Bridge(), capture_rect_fn=_fake_capture
+        )
+        # 1) 직전 캡처 직후 자동 감시 켜면 동일 프레임 중복 캡처 스킵
+        with patch("main.threading.Thread"), patch("main.QApplication.processEvents"):
+            coord._start_analysis(img, rect)
+            coord.busy = False
+            ov.move(100, 300)  # 겹치지 않는 위치
+            ov.toggle_auto_watch(True)
+            self.assertTrue(coord.auto_watch_enabled)
+            self.assertFalse(coord.poll_watch_region())
+
+        # 2) 오버레이가 감시 영역과 겹치면 자기 자신 캡처 스킵
+        ov.setGeometry(QRect(90, 90, 300, 120))
+        coord._last_watch_dhash = None
+        before = capture_calls
+        self.assertFalse(coord.poll_watch_region())
+        self.assertEqual(capture_calls, before)
+
+        # 3) 오버레이 닫기 시 자동 감시 자동 해제
+        ov._on_close_clicked()
+        self.assertFalse(ov._auto_watch)
+        self.assertFalse(coord.auto_watch_enabled)
+        ov.close()
+
+    def test_p0_3_shutdown_cancels_region_selector_and_cleans_resources(self) -> None:
+        from PySide6.QtCore import QTimer
+
+        from capture import region_select
+        from main import _shutdown_resources
+
+        sel = region_select.RegionSelector()
+        region_select._active_selector = sel
+        watch_timer = MagicMock()
+        listener = MagicMock()
+        tray = MagicMock()
+        overlay = MagicMock()
+        review_win = MagicMock()
+        review_win._session = MagicMock()
+        vocab = MagicMock()
+        explainer = MagicMock()
+
+        def _trigger_shutdown() -> None:
+            _shutdown_resources(
+                cancel_selection_fn=region_select.cancel_active_selection,
+                watch_timer=watch_timer,
+                listener=listener,
+                tray=tray,
+                overlay=overlay,
+                review_window=review_win,
+                vocab=vocab,
+                explainer=explainer,
+            )
+
+        QTimer.singleShot(30, _trigger_shutdown)
+        try:
+            res = sel.get_selection()
+        finally:
+            region_select._active_selector = None
+
+        self.assertIsNone(res)
+        watch_timer.stop.assert_called_once()
+        listener.stop.assert_called_once()
+        tray.hide.assert_called_once()
+        overlay._on_close_clicked.assert_called_once()
+        review_win.stop_refine.assert_called_once()
+        review_win._session.close.assert_called_once()
+        review_win.close.assert_called_once()
+        vocab.close.assert_called_once()
+        explainer.close.assert_called_once()
+
+    def test_p0_4_resave_preserves_manual_edit_and_structured_explanation(self) -> None:
+        from review.store import Saved, VocabStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "vocab.db")
+            try:
+                store.save(
+                    Saved(
+                        lemma="約束",
+                        surface="約束",
+                        reading="やくそく",
+                        explanation="약속",
+                        context="約束を守る。",
+                    )
+                )
+                row_id = store.get_by_lemma("約束")["id"]
+                # 1) 사용자가 수동으로 편집한 설명은 재저장 시 덮어쓰지 않음
+                store.update_word(row_id, explanation="내 메모: 중요한 약속")
+                store.save(
+                    Saved(
+                        lemma="約束",
+                        surface="約束",
+                        reading="やくそく",
+                        explanation="[핵심] 새 LLM 설명",
+                        context="新しい約束だ。",
+                    )
+                )
+                after = store.get_by_lemma("約束")
+                self.assertEqual(after["explanation"], "내 메모: 중요한 약속")
+                self.assertEqual(after["seen_count"], 2)
+                self.assertIn("新しい約束だ。", after["context"])
+
+                # 2) 구조화 정제된 설명은 비구조화 1줄 요약으로 강등되지 않음
+                store.save(
+                    Saved(
+                        lemma="裏切り",
+                        surface="裏切り",
+                        reading="うらぎり",
+                        explanation="[핵심] 배신\n[문맥] 동료를 버림",
+                        jlpt="N1",
+                    )
+                )
+                store.save(
+                    Saved(
+                        lemma="裏切り",
+                        surface="裏切り",
+                        reading="うらぎり",
+                        explanation="배신",
+                    )
+                )
+                after2 = store.get_by_lemma("裏切り")
+                self.assertEqual(after2["explanation"], "[핵심] 배신\n[문맥] 동료를 버림")
+            finally:
+                store.close()
+
+    def test_p0_5_jlpt_other_filter_includes_empty_and_unrefined_includes_unstructured(self) -> None:
+        from review.store import Saved, VocabStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "vocab.db")
+            try:
+                store.save(Saved(lemma="猫", surface="猫", reading="ねこ", explanation="고양이"))
+                store.save(Saved(lemma="犬", surface="犬", reading="いぬ", explanation="개", jlpt="N5"))
+                store.save(
+                    Saved(
+                        lemma="鳥",
+                        surface="鳥",
+                        reading="とり",
+                        explanation="[핵심] 새",
+                        jlpt="N5",
+                    )
+                )
+                # 1) 기타 탭은 빈 jlpt(미정제) 카드도 포함해야 함
+                other_all = store.all(jlpt_filter="기타")
+                self.assertEqual([r["lemma"] for r in other_all], ["猫"])
+                other_search = store.search("고양이", jlpt_filter="기타")
+                self.assertEqual([r["lemma"] for r in other_search], ["猫"])
+
+                # 2) JLPT는 있지만 비구조화 1줄 설명인 '犬'도 미정제 목록에 포함, 구조화 완료 '鳥'는 제외
+                unrefined_lemmas = {r["lemma"] for r in store.get_unrefined_words()}
+                self.assertEqual(unrefined_lemmas, {"猫", "犬"})
+
+                # 3) 수동 편집된 단어는 미정제 목록에서 제외
+                dog_id = store.get_by_lemma("犬")["id"]
+                store.update_word(dog_id, explanation="강아지 (내 메모)")
+                unrefined_after = {r["lemma"] for r in store.get_unrefined_words()}
+                self.assertEqual(unrefined_after, {"猫"})
+            finally:
+                store.close()
+
+
+class P1ReleaseFixesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_p1_1_cancellation_stops_stream_and_blocks_paid_fallback_and_cascading_timeout(self) -> None:
+        import sys
+        import types
+        from unittest.mock import patch
+
+        from llm.backend import GeminiExplainer, GeminiFallbackExplainer
+
+        # 1) 스트리밍 중 취소 시 루프 즉시 중단 + analyze_image 폴백 미호출
+        cancelled = {"v": False}
+        chunks_yielded = []
+        stream_closed = {"v": False}
+
+        class _Chunk:
+            def __init__(self, text: str):
+                self.text = text
+
+        class _FakeStream:
+            def __iter__(self):
+                chunks_yielded.append(1)
+                yield _Chunk('{"sentence":"最初"')
+                cancelled["v"] = True
+                chunks_yielded.append(2)
+                yield _Chunk(',"translation":"처음"}')
+                chunks_yielded.append(3)
+                yield _Chunk("should-not-read")
+
+            def close(self):
+                stream_closed["v"] = True
+
+        google_mod = types.ModuleType("google")
+        genai_mod = types.ModuleType("google.genai")
+        types_mod = types.ModuleType("google.genai.types")
+        types_mod.HttpOptions = lambda **kw: kw
+        types_mod.GenerateContentConfig = lambda **kw: kw
+        types_mod.Part = types.SimpleNamespace(from_bytes=lambda **kw: kw)
+        gen_calls = {"n": 0}
+
+        class _Models:
+            def generate_content(self, **_kw):
+                gen_calls["n"] += 1
+                raise TimeoutError("timed out")
+
+            def generate_content_stream(self, **_kw):
+                return _FakeStream()
+
+        genai_mod.Client = lambda **_kw: types.SimpleNamespace(models=_Models())
+        genai_mod.types = types_mod
+        google_mod.genai = genai_mod
+
+        img = Image.new("RGB", (32, 32), "white")
+        with patch.dict(
+            sys.modules,
+            {"google": google_mod, "google.genai": genai_mod, "google.genai.types": types_mod},
+        ):
+            expl = GeminiExplainer(api_key="free-key", model="m")
+            scene = expl.analyze_image_stream(img, is_cancelled=lambda: cancelled["v"])
+            self.assertEqual(scene.sentence, "")
+            self.assertTrue(stream_closed["v"])
+            self.assertEqual(gen_calls["n"], 0)
+            self.assertEqual(chunks_yielded, [1, 2])
+
+            # 2) 타임아웃 시 json_mode=False 로 연쇄 2차 재호출하지 않음
+            with self.assertRaises(TimeoutError):
+                expl.analyze_image(img)
+            self.assertEqual(gen_calls["n"], 1)
+
+        # 3) 무료키 실패 시점에 이미 취소되었으면 유료키로 전환하지 않음
+        free = MagicMock()
+        paid = MagicMock()
+        cancel_flag = {"v": False}
+
+        def _fail_after_cancel(*_args, **_kwargs):
+            cancel_flag["v"] = True
+            raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+        free.analyze_image_stream.side_effect = _fail_after_cancel
+        fb = GeminiFallbackExplainer(free, paid)
+        with self.assertRaises(RuntimeError):
+            fb.analyze_image_stream(img, is_cancelled=lambda: cancel_flag["v"])
+        paid.analyze_image_stream.assert_not_called()
+
+    def test_p1_2_invalid_hotkeys_and_blank_vision_timeout_fallback_safely(self) -> None:
+        import sys
+        import types
+        from unittest.mock import patch
+
+        from main import _build_safe_hotkeys
+        from ocr.vision import GeminiVisionOcr
+
+        cb1, cb2, cb3, cb4, esc = (lambda: 1, lambda: 2, lambda: 3, lambda: 4, lambda: 5)
+        hotkeys = _build_safe_hotkeys(
+            [
+                ("CAPTURE_HOTKEY", "", "<alt>+c", cb1),
+                ("RECAPTURE_HOTKEY", "invalid++key", "<alt>+r", cb2),
+                ("REVIEW_HOTKEY", "<alt>+v", "<alt>+v", cb3),
+                ("QUIT_HOTKEY", "<alt>+x", "<alt>+x", cb4),
+            ],
+            escape_cb=esc,
+        )
+        self.assertIn("<alt>+c", hotkeys)
+        self.assertIn("<alt>+r", hotkeys)
+        self.assertIn("<esc>", hotkeys)
+
+        # 빈 문자열/비정수 GEMINI_VISION_TIMEOUT_MS 에서도 크래시하지 않고 기본값 사용
+        captured = {}
+        google_mod = types.ModuleType("google")
+        genai_mod = types.ModuleType("google.genai")
+        types_mod = types.ModuleType("google.genai.types")
+        types_mod.HttpOptions = lambda **kw: captured.setdefault("http_options", kw)
+        genai_mod.Client = lambda **kw: types.SimpleNamespace(models=MagicMock())
+        genai_mod.types = types_mod
+        google_mod.genai = genai_mod
+
+        with (
+            patch.dict(os.environ, {"GEMINI_VISION_TIMEOUT_MS": ""}),
+            patch.dict(
+                sys.modules,
+                {"google": google_mod, "google.genai": genai_mod, "google.genai.types": types_mod},
+            ),
+        ):
+            ocr = GeminiVisionOcr(api_key="test-key")
+            self.assertIsNotNone(ocr)
+            self.assertEqual(captured["http_options"]["timeout"], 30000)
+
+    def test_p1_3_batch_refine_aborts_on_error_avoids_repeat_loop_and_restores_scroll(self) -> None:
+        from review.store import Saved, VocabStore
+        from review.view import ReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "vocab.db")
+            try:
+                for i in range(25):
+                    store.save(
+                        Saved(lemma=f"単語{i}", surface=f"単語{i}", reading=f"たんご{i}", explanation=f"뜻{i}")
+                    )
+                explainer = MagicMock()
+                explainer.refine_words_batch.side_effect = RuntimeError("401 API_KEY_INVALID")
+
+                win = ReviewWindow(store, explainer=explainer)
+                win.reload()
+                win.start_auto_refine()
+                win._refine_thread.join(timeout=2.0)
+                self._app.processEvents()
+
+                # 25개(3청크)여도 1청크 오류 시 즉시 중단
+                self.assertEqual(explainer.refine_words_batch.call_count, 1)
+                self.assertIn("중단", win._refine_status.text())
+                self.assertIn("401", win._refine_status.text())
+                self.assertFalse(win.is_refining())
+
+                # 이후 show() 재진입 시 이미 실패한 항목만 있으면 자동 재시도하지 않음
+                explainer.refine_words_batch.reset_mock()
+                win._failed_refine_ids = {r["id"] for r in store.all()}
+                win.show()
+                self._app.processEvents()
+                self.assertEqual(explainer.refine_words_batch.call_count, 0)
+
+                # 실제 Qt 레이아웃에서 스크롤 위치 복원 확인
+                sb = win._scroll_area.verticalScrollBar()
+                self._app.processEvents()
+                if sb.maximum() > 50:
+                    sb.setValue(50)
+                    win._on_refine_finished(0)
+                    self._app.processEvents()
+                    self.assertGreater(sb.value(), 0)
+                win.close()
+            finally:
+                store.close()
+
+    def test_p1_4_pagination_keeps_counts_and_filtered_rows_synced_on_delete(self) -> None:
+        from review.store import Saved, VocabStore
+        from review.view import PAGE_SIZE, ReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "vocab.db")
+            try:
+                total = PAGE_SIZE + 10
+                for i in range(total):
+                    store.save(
+                        Saved(lemma=f"語{i}", surface=f"語{i}", reading=f"ご{i}", explanation=f"뜻{i}")
+                    )
+                win = ReviewWindow(store)
+                win.reload()
+                self.assertEqual(len(win._card_widgets), PAGE_SIZE)
+                self.assertEqual(win._count.text(), f"총 {total}개")
+
+                first_id = win._card_widgets[0].row_id
+                second_id = win._card_widgets[1].row_id
+                win._delete(first_id)
+
+                self.assertEqual(len(win._card_widgets), PAGE_SIZE - 1)
+                self.assertEqual(len(win._filtered_rows), total - 1)
+                self.assertEqual(win._rendered_count, PAGE_SIZE - 1)
+                self.assertEqual(win._count.text(), f"총 {total - 1}개")
+                self.assertIn("10개 남음", win._btn_load_more.text())
+
+                # 인플레이스 수정 시 삭제 후에도 정확한 행을 갱신해야 함
+                store.update_word(second_id, explanation="수정됨")
+                self.assertTrue(win._update_card_widget_in_place(second_id))
+                matched = [r for r in win._filtered_rows if r["id"] == second_id]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0]["explanation"], "수정됨")
+                win.close()
+            finally:
+                store.close()
+
+    def test_p1_5_csv_formula_protection_atomic_export_and_single_study_session(self) -> None:
+        import csv
+        from unittest.mock import patch
+
+        from review.store import Saved, VocabStore
+        from review.view import ReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "vocab.db")
+            try:
+                store.save(
+                    Saved(
+                        lemma="式",
+                        surface="式",
+                        reading="しき",
+                        explanation="=CMD|' /C calc'!A0",
+                        context="+1+1",
+                    )
+                )
+                csv_path = Path(tmpdir) / "vocab.csv"
+                store.export_csv(csv_path)
+                with open(csv_path, encoding="utf-8-sig", newline="") as f:
+                    rows = list(csv.DictReader(f))
+                self.assertEqual(rows[0]["explanation"], "'=CMD|' /C calc'!A0")
+                self.assertEqual(rows[0]["context"], "'+1+1")
+
+                # 2) 원자적 쓰기 실패 시 기존 파일 보존
+                csv_path.write_text("KEEP_ORIGINAL", encoding="utf-8")
+                with (
+                    patch("review.store.csv.writer", side_effect=OSError("disk full")),
+                    self.assertRaises(OSError),
+                ):
+                    store.export_csv(csv_path)
+                self.assertEqual(csv_path.read_text(encoding="utf-8"), "KEEP_ORIGINAL")
+
+                # 3) UI 내보내기 오류 시 크래시 없이 상태 메시지 표시 + 복습 창 중복 생성 방지
+                win = ReviewWindow(store)
+                with (
+                    patch("review.view.QFileDialog.getSaveFileName", return_value=(str(csv_path), "")),
+                    patch.object(store, "export_csv", side_effect=PermissionError("locked")),
+                ):
+                    win._export_csv()
+                self.assertIn("내보내기 실패", win._count.text())
+
+                win._open_study()
+                first_session = win._session
+                win._open_study()
+                self.assertIs(win._session, first_session)
+                if first_session is not None:
+                    first_session.close()
+                win.close()
+            finally:
+                store.close()
+
+    def test_p1_6_persistent_cache_delegation_and_jlpt_normalization(self) -> None:
+        from llm.backend import (
+            GeminiFallbackExplainer,
+            OpenAICompatExplainer,
+            parse_refine_json,
+            parse_scene_json,
+        )
+
+        # 1) JLPT 화이트리스트 정규화
+        scene = parse_scene_json(
+            '{"sentence":"猫と犬","translation":"고양이와 개","words":['
+            '{"s":"猫","l":"猫","r":"ねこ","p":"名詞","m":"고양이","j":"N/A"},'
+            '{"s":"犬","l":"犬","r":"いぬ","p":"名詞","m":"개","j":"N4 (초급)"}'
+            "]}"
+        )
+        self.assertEqual(scene.morphs[0].jlpt, "")
+        self.assertEqual(scene.morphs[1].jlpt, "N4")
+
+        refined = parse_refine_json(
+            '{"猫":{"jlpt":"NONE","meaning":"고양이"},"犬":{"jlpt":"N5 수준","meaning":"개"}}'
+        )
+        self.assertEqual(refined["猫"].jlpt, "기타")
+        self.assertEqual(refined["犬"].jlpt, "N5")
+
+        # 2) GeminiFallbackExplainer 중첩 구조에서 영속 캐시 공유 및 close()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "llm_cache.db"
+            c1 = OpenAICompatExplainer(api_key="k1", model="m1")
+            c2 = OpenAICompatExplainer(api_key="k2", model="m2")
+            fb = GeminiFallbackExplainer(c1, c2)
+            cache = fb.enable_persistent_cache(db_path)
+            try:
+                self.assertIs(c1._persistent_cache, cache)
+                self.assertIs(c2._persistent_cache, cache)
+                cache.put_text("tr:猫", "고양이")
+                self.assertEqual(c2.translate("猫"), "고양이")
+            finally:
+                fb.close()
+            self.assertIsNone(c1._persistent_cache)
+            self.assertIsNone(c2._persistent_cache)
+
+    def test_p1_7_overlay_close_event_cancels_loading_and_region_selector_handles_no_screen(self) -> None:
+        from unittest.mock import patch
+
+        from capture.region_select import RegionSelector
+        from main import Bridge, CaptureCoordinator
+
+        ov = Overlay()
+        coord = CaptureCoordinator(ov, MagicMock(), None, Bridge())
+        coord.busy = True
+        ov.show_loading(QRect(10, 10, 200, 60))
+        ov.toggle_auto_watch(True)
+        self.assertTrue(coord.busy)
+        self.assertTrue(coord.auto_watch_enabled)
+
+        # Alt+F4 등으로 closeEvent 발생 시 cancelled 발행 → busy 해제 및 auto_watch 해제
+        ov.close()
+        self._app.processEvents()
+        self.assertFalse(coord.busy)
+        self.assertFalse(coord.auto_watch_enabled)
+        self.assertTrue(ov._cancelled)
+
+        # 모니터가 None인 환경에서도 RegionSelector 가 크래시하지 않고 None 반환
+        with (
+            patch("capture.region_select.QGuiApplication.screenAt", return_value=None),
+            patch("capture.region_select.QGuiApplication.primaryScreen", return_value=None),
+        ):
+            sel = RegionSelector()
+            self.assertIsNone(sel.get_selection())
+
+    def test_p1_8_ocr_fallback_retries_after_transient_init_failure_but_stops_on_import_error(self) -> None:
+        from ocr.fallback import OcrWithFallback
+
+        now = [100.0]
+        primary = MagicMock()
+        primary.ocr.side_effect = RuntimeError("vision offline")
+
+        # 1) 네트워크 등 일시적 초기화 실패 → 쿨다운 동안 스킵 후 복구 시 재시도 성공
+        attempts = {"n": 0}
+        fb_engine = MagicMock()
+        fb_engine.ocr.return_value = "복구성공"
+
+        def _transient_factory():
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise ConnectionError("download interrupted")
+            return fb_engine
+
+        wrapper = OcrWithFallback(
+            primary,
+            _transient_factory,
+            retry_sec=60.0,
+            fallback_retry_sec=30.0,
+            clock=lambda: now[0],
+        )
+        self.assertEqual(wrapper.ocr("img"), "")
+        self.assertEqual(attempts["n"], 1)
+        # 쿨다운 중 재호출 안 함
+        now[0] += 10.0
+        self.assertEqual(wrapper.ocr("img"), "")
+        self.assertEqual(attempts["n"], 1)
+        # 쿨다운 만료 후 재시도 성공
+        now[0] += 25.0
+        self.assertEqual(wrapper.ocr("img"), "복구성공")
+        self.assertEqual(attempts["n"], 2)
+
+        # 2) ImportError 등 영구 실패는 세션 내 재시도하지 않음
+        perm_attempts = {"n": 0}
+
+        def _missing_pkg_factory():
+            perm_attempts["n"] += 1
+            raise ModuleNotFoundError("manga_ocr")
+
+        wrapper2 = OcrWithFallback(
+            primary,
+            _missing_pkg_factory,
+            retry_sec=60.0,
+            fallback_retry_sec=10.0,
+            clock=lambda: now[0],
+        )
+        self.assertEqual(wrapper2.ocr("img"), "")
+        now[0] += 100.0
+        self.assertEqual(wrapper2.ocr("img"), "")
+        self.assertEqual(perm_attempts["n"], 1)
+
+    def test_p1_9_setup_jamdict_db_verifies_integrity_sha256_timeout_and_atomic_replace(self) -> None:
+        import hashlib
+        import io
+        import json
+        import lzma
+        import sqlite3
+        import tarfile
+        from unittest.mock import patch
+
+        from tools import setup_jamdict_db
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # 1) 손상된 기존 DB는 크기와 무관하게 정상으로 오인하지 않음
+            corrupt_db = tmp / "jamdict.db"
+            corrupt_db.write_bytes(b"NOT A SQLITE DB" * 100)
+            self.assertFalse(setup_jamdict_db.verify_jamdict_db(corrupt_db))
+
+            # 정상 미니 SQLite DB 생성 → .xz → .tar.gz sdist 패키지 구성
+            src_db = tmp / "src.db"
+            conn = sqlite3.connect(str(src_db))
+            conn.execute("CREATE TABLE character (literal TEXT)")
+            conn.execute("INSERT INTO character VALUES ('裏')")
+            conn.commit()
+            conn.close()
+
+            xz_bytes = lzma.compress(src_db.read_bytes())
+            tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=tar_buf, mode="w:gz") as tar:
+                info = tarfile.TarInfo("jamdict-data-1.5/jamdict_data/jamdict.db.xz")
+                info.size = len(xz_bytes)
+                tar.addfile(info, io.BytesIO(xz_bytes))
+            sdist_bytes = tar_buf.getvalue()
+            good_sha = hashlib.sha256(sdist_bytes).hexdigest()
+
+            # 2) SHA-256 불일치 시 즉시 차단 + 기존 파일 미훼손
+            with (
+                patch.object(setup_jamdict_db, "_fetch_bytes", return_value=sdist_bytes),
+                self.assertRaises(ValueError),
+            ):
+                setup_jamdict_db.download_and_verify_sdist(
+                    "https://example.com/a.tar.gz", expected_sha256="0" * 64
+                )
+
+            # 3) 손상된 기존 파일을 정상 sdist로 원자적 교체 + 타임아웃 인자 전달 확인
+            meta_json = json.dumps(
+                {
+                    "urls": [
+                        {
+                            "packagetype": "sdist",
+                            "url": "https://example.com/jamdict-data-1.5.tar.gz",
+                            "digests": {"sha256": good_sha},
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            seen_timeouts: list[float] = []
+
+            def _fake_fetch(url: str, *, timeout: float) -> bytes:
+                seen_timeouts.append(timeout)
+                return meta_json if url.endswith("/json") else sdist_bytes
+
+            with patch.object(setup_jamdict_db, "_fetch_bytes", side_effect=_fake_fetch):
+                installed = setup_jamdict_db.install_jamdict_db(
+                    corrupt_db, meta_timeout=15.0, download_timeout=45.0
+                )
+            self.assertEqual(installed, corrupt_db)
+            self.assertTrue(setup_jamdict_db.verify_jamdict_db(corrupt_db))
+            self.assertEqual(seen_timeouts, [15.0, 45.0])
+            # 임시 파일이 남아있지 않아야 함
+            leftovers = list(tmp.glob(".jamdict.db.*.tmp"))
+            self.assertEqual(leftovers, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

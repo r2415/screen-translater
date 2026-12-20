@@ -44,10 +44,14 @@ APP_DIR = Path.home() / ".screen-translater"
 
 # 전역 핫키 (pynput GlobalHotKeys 표기법)
 # Ctrl 미사용 — 미연시 스킵이 보통 Ctrl 이라 겹침. Alt+Shift 도 회피(윈도우 언어전환).
-CAPTURE_HOTKEY = os.environ.get("CAPTURE_HOTKEY", "<alt>+c")
-RECAPTURE_HOTKEY = os.environ.get("RECAPTURE_HOTKEY", "<alt>+r")
-REVIEW_HOTKEY = os.environ.get("REVIEW_HOTKEY", "<alt>+v")
-QUIT_HOTKEY = os.environ.get("QUIT_HOTKEY", "<alt>+x")
+DEFAULT_CAPTURE_HOTKEY = "<alt>+c"
+DEFAULT_RECAPTURE_HOTKEY = "<alt>+r"
+DEFAULT_REVIEW_HOTKEY = "<alt>+v"
+DEFAULT_QUIT_HOTKEY = "<alt>+x"
+CAPTURE_HOTKEY = os.environ.get("CAPTURE_HOTKEY", "").strip() or DEFAULT_CAPTURE_HOTKEY
+RECAPTURE_HOTKEY = os.environ.get("RECAPTURE_HOTKEY", "").strip() or DEFAULT_RECAPTURE_HOTKEY
+REVIEW_HOTKEY = os.environ.get("REVIEW_HOTKEY", "").strip() or DEFAULT_REVIEW_HOTKEY
+QUIT_HOTKEY = os.environ.get("QUIT_HOTKEY", "").strip() or DEFAULT_QUIT_HOTKEY
 
 
 def _env_bool(name: str, default: bool = True) -> bool:
