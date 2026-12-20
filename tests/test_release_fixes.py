@@ -1,4 +1,4 @@
-"""최종 릴리즈 전 결함 수정 회귀 테스트 (P0 / P1)."""
+"""최종 릴리즈 전 결함 수정 회귀 테스트 (P0 / P1 / P2)."""
 
 from __future__ import annotations
 
@@ -1311,6 +1311,71 @@ class P1ReleaseFixesTests(unittest.TestCase):
         self.assertEqual(scene3.sentence, "")
         free3.analyze_text.assert_not_called()
         paid3.analyze_text.assert_not_called()
+
+
+class P2ReleaseFixesTests(unittest.TestCase):
+    def test_auth_error_blocks_auto_refine_on_reopen_until_manual_retry(self) -> None:
+        from urllib.error import HTTPError
+
+        from llm.backend import RefinedEntry
+        from review.store import Saved, VocabStore
+        from review.view import ReviewWindow
+
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        explainer = MagicMock()
+        refine = explainer.refine_words_batch
+        refine.side_effect = HTTPError("https://example.invalid", 401, "Unauthorized", None, None)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "vocab.db")
+            win = None
+            try:
+                for i in range(25):
+                    store.save(Saved(lemma=f"単語{i}", surface=f"単語{i}", explanation="뜻"))
+                win = ReviewWindow(store, explainer=explainer)
+                win.reload()
+
+                def finish_refine() -> None:
+                    if win._refine_thread is not None:
+                        win._refine_thread.join(timeout=2.0)
+                        self.assertFalse(win._refine_thread.is_alive())
+                    app.processEvents()
+                    self.assertFalse(win.is_refining())
+
+                win.show()
+                finish_refine()
+                self.assertEqual(refine.call_count, 1)
+                self.assertIn("401", win._refine_status.text())
+
+                win.close()
+                app.processEvents()
+                win.show()
+                finish_refine()
+                self.assertEqual(refine.call_count, 1)
+
+                refine.side_effect = lambda items: {
+                    word: RefinedEntry(jlpt="N5", meaning="정제된 뜻") for word, _ in items
+                }
+                win._btn_refine.click()
+                finish_refine()
+                self.assertEqual(refine.call_count, 4)
+                self.assertFalse(win.has_unrefined_words())
+
+                win.close()
+                app.processEvents()
+                store.save(Saved(lemma="新語", surface="新語", explanation="뜻"))
+                win.reload()
+                win.show()
+                finish_refine()
+                self.assertEqual(refine.call_count, 5)
+                self.assertFalse(win.has_unrefined_words())
+            finally:
+                if win is not None:
+                    win.close()
+                    if win._refine_thread is not None:
+                        win._refine_thread.join(timeout=2.0)
+                    app.processEvents()
+                store.close()
 
 
 if __name__ == "__main__":

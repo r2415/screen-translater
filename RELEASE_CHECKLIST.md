@@ -38,6 +38,7 @@
 - [x] **P1-3** `review/view.py` — AI 일괄 정제 오류 시 즉시 중단·안내 표시, 실패 단어 무한 재호출 방지, 스크롤 위치 비동기 복원
   - 인증(401/403)/할당량(429)/네트워크 오류 시 즉시 청크 루프 중단 및 `_refine_status`에 오류 사유 표시.
   - 세션 내 정제 실패·누락 `row_id`를 추적해 `showEvent`마다 동일 단어 반복 API 호출 방지.
+  - 인증 오류 뒤 창을 다시 열어도 남은 청크의 자동 요청을 보류하고, 수동 일괄 정제가 응답을 받으면 자동 정제를 재개.
   - `_on_refine_finished`에서 `reload()` 후 레이아웃 반영 뒤 스크롤 위치 복원.
 - [x] **P1-4** `review/view.py` — 페이지네이션(50개+) 상태에서 삭제/별표/수정 시 `_filtered_rows`·`_rendered_count`·총 개수 동기화
   - `_remove_card_widget()` 시 `_filtered_rows`와 `_rendered_count`를 함께 동기화하고 `_update_counts_and_due()`가 필터링된 전체 건수(`len(self._filtered_rows)`)와 `더 보기` 남은 개수를 정확히 갱신하도록 수정.

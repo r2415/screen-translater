@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from llm.backend import _is_auth_error
 from review.card import WordCardWidget
 from review.study import ReviewSession
 
@@ -189,6 +190,7 @@ class ReviewWindow(QWidget):
         self._cancel_refine = False
         self._refine_thread: threading.Thread | None = None
         self._failed_refine_ids: set[int] = set()
+        self._auto_refine_blocked_by_auth = False
         self._last_refine_error: str = ""
         self._refine_signals = _RefineSignal()
         self._refine_signals.progress.connect(self._on_refine_progress)
@@ -709,6 +711,8 @@ class ReviewWindow(QWidget):
             return
         if self._is_refining:
             return
+        if not include_failed and self._auto_refine_blocked_by_auth:
+            return
         targets = self._pending_unrefined_words(include_failed=include_failed)
         total = len(targets)
         if total == 0:
@@ -747,6 +751,9 @@ class ReviewWindow(QWidget):
                     except Exception as ex:  # noqa: BLE001
                         print(f"AI 일괄 정제 실패: {ex}")
                         self._last_refine_error = f"AI 정제 중단: {ex}"
+                        if _is_auth_error(ex):
+                            self._auto_refine_blocked_by_auth = True
+                            break
                         for r in chunk:
                             try:
                                 rid = r["id"]
@@ -756,6 +763,7 @@ class ReviewWindow(QWidget):
                                 self._failed_refine_ids.add(rid)
                         break
 
+                    self._auto_refine_blocked_by_auth = False
                     if not isinstance(res_dict, dict):
                         res_dict = {}
 
@@ -843,12 +851,7 @@ class ReviewWindow(QWidget):
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
-        if (
-            self._explainer is not None
-            and self.has_unrefined_words(include_failed=False)
-            and not self._is_refining
-        ):
-            self.start_auto_refine(include_failed=False)
+        self.start_auto_refine(include_failed=False)
 
     def hideEvent(self, e) -> None:
         self._cancel_refine = True
