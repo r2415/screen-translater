@@ -2,7 +2,22 @@
 
 Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개발·리뷰 지침은 [AGENTS.md](AGENTS.md)에, 릴리즈 점검은 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)에 있습니다.
 
-## 미해결 리뷰 항목
+## 미해결 리뷰 항목 — `2f2d10c..19d1559`
+
+- [x] **P1 · 업그레이드 경로에 따라 수동 설명이 자동 정제로 덮어써짐** ([review/store.py](review/store.py))
+  `2f2d10c`에서 직접 작성한 무등급 설명은 백필 대상에서 빠집니다. `2d2143d`를 거쳐 업그레이드하면 `manual_edited` 열이 이미 있어 JLPT가 지정된 수동 설명도 백필에서 빠집니다. 두 버전에서 만든 임시 DB를 HEAD로 열어 AI 결과가 수동 설명을 덮어쓰는 것을 확인했습니다.
+  - 수정 및 검증: `_migrate()`에 `PRAGMA user_version` (`_SCHEMA_VERSION = 1`) 기반 1회성 멱등 마이그레이션을 도입해 `2f2d10c` 직행 및 `2d2143d` 경유 업그레이드 모두에서 기존 비어 있지 않은 비구조화 설명(무등급 포함)에 `manual_edited = 1`을 백필하도록 수정. `test_p1_review_5_upgrade_paths_protect_ungraded_and_intermediate_manual_explanations` 및 `tests/test_release_fixes.py`·`tests/test_vocab_store.py` 23/23 통과 확인.
+- [x] **P1 · Esc 취소 뒤 Gemini OCR이 유료 키를 호출함** ([main.py](main.py), [ocr/vision.py](ocr/vision.py), [llm/backend.py](llm/backend.py))
+  무료 Gemini 비전 OCR 요청 중 취소한 뒤 429가 오면 OCR 경로가 취소 콜백 없이 유료 키로 재호출합니다. 모의 무료·유료 OCR로 결과가 폐기되기 전에 유료 키가 한 번 호출되는 것을 확인했습니다.
+  - 수정 및 검증: `ocr/base.py`에 `is_cancelled` 지원 시그니처 호환 호출 헬퍼(`call_ocr`)를 추가하고 `main._analyze_capture()`, `OcrWithFallback.ocr()`, `GeminiVisionFallbackOcr.ocr()`, `GeminiVisionOcr.ocr()`, `OpenAIVisionOcr.ocr()`까지 `is_cancelled`를 전파해 `GeminiKeyFallback.run()`의 취소 가드가 OCR 경로에도 적용되도록 수정(취소 후 유료 키 호출·쿨다운 오염·로컬 `manga-ocr` 폴백 진입 모두 차단). `test_p1_review_6_cancelled_gemini_vision_ocr_does_not_call_paid_key_or_local_fallback` 및 관련 38개 테스트 전체 통과 확인.
+- [ ] **P2 · OpenAI 스트리밍 HTTP 400에서 비스트리밍 전환이 생략됨** ([llm/backend.py](llm/backend.py))
+  `HTTPError`도 `URLError`이므로 일반 HTTP 400이 네트워크 장애로 처리됩니다. 같은 모의 응답에서 기준 커밋은 비스트리밍 원샷을 한 번 호출해 성공했고, HEAD는 HTTP 400을 그대로 전달했습니다.
+- [ ] **P2 · 기존 원샷 단어가 수동 편집으로 분류되어 일괄 정제에서 누락됨** ([review/store.py](review/store.py))
+  `2f2d10c`에서 원샷 요약과 JLPT만 저장한 단어에도 `manual_edited = 1`이 적용됩니다. 같은 구버전 DB를 열었을 때 `2d2143d`에서는 목록에 들어가던 단어가 HEAD에서 빠지는 것을 확인했습니다.
+
+아래 기존 목록의 미완료 3건도 HEAD에서 재현했습니다. 자동 감시 영역이 겹치면 캡처가 0회였고, 25개 단어의 일괄 정제에서 네트워크 타임아웃이 발생해도 3개 청크를 모두 호출했습니다. 중복 기본 핫키는 기존 콜백을 덮어썼습니다.
+
+## 직전 리뷰 항목 — `2f2d10c..2d2143d`
 
 리뷰 범위는 `2f2d10c..2d2143d`입니다. 이 범위의 릴리즈 회귀 테스트 14개가 통과했으며, 아래 사례는 해당 테스트에서 다루지 않았습니다.
 

@@ -737,7 +737,7 @@ class P1ReleaseFixesTests(unittest.TestCase):
             )
             conn.execute(
                 "INSERT INTO saved_words (lemma, surface, explanation, jlpt) "
-                "VALUES ('猫', '猫', '고양이', '')"
+                "VALUES ('猫', '猫', '', '')"
             )
             conn.execute(
                 "INSERT INTO saved_words (lemma, surface, explanation, jlpt) "
@@ -890,6 +890,191 @@ class P1ReleaseFixesTests(unittest.TestCase):
 
         self.assertEqual(calls["n"], 1)
         self.assertEqual(scene.sentence, "")
+
+    def test_p1_review_5_upgrade_paths_protect_ungraded_and_intermediate_manual_explanations(
+        self,
+    ) -> None:
+        import sqlite3
+
+        from review.store import Saved, VocabStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 경로 A: 2f2d10c (manual_edited 열 없음, user_version=0) -> HEAD
+            db_a = Path(tmpdir) / "from_2f2d10c.db"
+            conn = sqlite3.connect(str(db_a))
+            conn.execute(
+                """
+                CREATE TABLE saved_words (
+                  id INTEGER PRIMARY KEY,
+                  lemma TEXT UNIQUE,
+                  surface TEXT,
+                  reading TEXT,
+                  pos TEXT,
+                  gloss TEXT,
+                  explanation TEXT,
+                  context TEXT,
+                  seen_count INTEGER DEFAULT 1,
+                  first_seen TEXT,
+                  last_seen TEXT,
+                  starred INTEGER DEFAULT 0,
+                  srs_due TEXT,
+                  srs_interval INTEGER DEFAULT 0,
+                  srs_ease REAL DEFAULT 2.5,
+                  srs_reps INTEGER DEFAULT 0,
+                  srs_lapses INTEGER DEFAULT 0,
+                  jlpt TEXT DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt) "
+                "VALUES ('約束', '約束', '내가 직접 쓴 무등급 설명', '')"
+            )
+            conn.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt) "
+                "VALUES ('空', '空', '', '')"
+            )
+            conn.commit()
+            conn.close()
+
+            store_a = VocabStore(db_a)
+            try:
+                self.assertEqual([r["lemma"] for r in store_a.get_unrefined_words()], ["空"])
+                orig_a = store_a.get_by_lemma("約束")
+                self.assertFalse(
+                    store_a.update_refined_if_unchanged(orig_a, "N3", "[핵심] 덮어쓰기")
+                )
+                self.assertEqual(
+                    store_a.get_by_lemma("約束")["explanation"], "내가 직접 쓴 무등급 설명"
+                )
+            finally:
+                store_a.close()
+
+            # 경로 B: 2d2143d 경유 (manual_edited 열은 이미 존재·값 0, user_version=0) -> HEAD
+            db_b = Path(tmpdir) / "from_2d2143d.db"
+            conn = sqlite3.connect(str(db_b))
+            conn.execute(
+                """
+                CREATE TABLE saved_words (
+                  id INTEGER PRIMARY KEY,
+                  lemma TEXT UNIQUE,
+                  surface TEXT,
+                  reading TEXT,
+                  pos TEXT,
+                  gloss TEXT,
+                  explanation TEXT,
+                  context TEXT,
+                  seen_count INTEGER DEFAULT 1,
+                  first_seen TEXT,
+                  last_seen TEXT,
+                  starred INTEGER DEFAULT 0,
+                  srs_due TEXT,
+                  srs_interval INTEGER DEFAULT 0,
+                  srs_ease REAL DEFAULT 2.5,
+                  srs_reps INTEGER DEFAULT 0,
+                  srs_lapses INTEGER DEFAULT 0,
+                  jlpt TEXT DEFAULT '',
+                  manual_edited INTEGER DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt, manual_edited) "
+                "VALUES ('約束', '約束', '직접 쓴 N3 메모', 'N3', 0)"
+            )
+            conn.execute(
+                "INSERT INTO saved_words (lemma, surface, explanation, jlpt, manual_edited) "
+                "VALUES ('無印', '無印', '직접 쓴 무등급 메모', '', 0)"
+            )
+            conn.commit()
+            conn.close()
+
+            store_b = VocabStore(db_b)
+            try:
+                self.assertEqual(store_b.get_unrefined_words(), [])
+                for lemma in ("約束", "無印"):
+                    orig = store_b.get_by_lemma(lemma)
+                    self.assertFalse(
+                        store_b.update_refined_if_unchanged(orig, "N1", "[핵심] 덮어쓰기")
+                    )
+                # 마이그레이션 완료 후 새로 저장된 원샷 비구조화 단어는 정상적으로 정제 대상에 포함
+                store_b.save(Saved(lemma="犬", surface="犬", explanation="개", jlpt="N5"))
+                self.assertEqual([r["lemma"] for r in store_b.get_unrefined_words()], ["犬"])
+            finally:
+                store_b.close()
+
+            # 멱등 재오픈 시 새로 저장된 '犬'이 수동 편집으로 오분류되지 않아야 함
+            store_b2 = VocabStore(db_b)
+            try:
+                self.assertEqual([r["lemma"] for r in store_b2.get_unrefined_words()], ["犬"])
+            finally:
+                store_b2.close()
+
+    def test_p1_review_6_cancelled_gemini_vision_ocr_does_not_call_paid_key_or_local_fallback(
+        self,
+    ) -> None:
+        from main import _analyze_capture
+        from ocr.fallback import OcrWithFallback
+        from ocr.vision import GeminiVisionFallbackOcr
+
+        img = Image.new("RGB", (32, 32), "white")
+
+        # 1) 무료 OCR 요청 중 Esc 취소 후 429 발생 → 유료 OCR 호출 차단
+        cancelled = {"v": False}
+        free = MagicMock()
+        paid = MagicMock()
+
+        def _free_fail(_img):
+            cancelled["v"] = True
+            err = RuntimeError("429 RESOURCE_EXHAUSTED")
+            err.code = 429
+            raise err
+
+        free.ocr.side_effect = _free_fail
+        vision_fb = GeminiVisionFallbackOcr(free, paid)
+        text, morphs, trans = _analyze_capture(
+            img,
+            vision_fb,
+            explainer=None,
+            one_shot=False,
+            is_cancelled=lambda: cancelled["v"],
+        )
+        self.assertEqual((text, morphs, trans), ("", [], ""))
+        paid.ocr.assert_not_called()
+
+        # 2) 실제 build_ocr() 구조(OcrWithFallback 래핑)에서도 유료 OCR·로컬 폴백·쿨다운 오염 모두 차단
+        cancelled2 = {"v": False}
+        free2 = MagicMock()
+        paid2 = MagicMock()
+        local_factory = MagicMock()
+
+        def _free_fail2(_img):
+            cancelled2["v"] = True
+            err = RuntimeError("429 RESOURCE_EXHAUSTED")
+            err.code = 429
+            raise err
+
+        free2.ocr.side_effect = _free_fail2
+        wrapped = OcrWithFallback(GeminiVisionFallbackOcr(free2, paid2), local_factory)
+        text2, morphs2, trans2 = _analyze_capture(
+            img,
+            wrapped,
+            explainer=None,
+            one_shot=False,
+            is_cancelled=lambda: cancelled2["v"],
+        )
+        self.assertEqual((text2, morphs2, trans2), ("", [], ""))
+        paid2.ocr.assert_not_called()
+        local_factory.assert_not_called()
+        self.assertEqual(wrapped._primary_blocked_until, 0.0)
+
+        # 3) 사전 취소 상태에서는 무료/유료 모두 호출하지 않음
+        free3 = MagicMock()
+        paid3 = MagicMock()
+        vision_fb3 = GeminiVisionFallbackOcr(free3, paid3)
+        self.assertEqual(vision_fb3.ocr(img, is_cancelled=lambda: True), "")
+        free3.ocr.assert_not_called()
+        paid3.ocr.assert_not_called()
 
 
 if __name__ == "__main__":

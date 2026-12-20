@@ -146,6 +146,7 @@ def _make_debounced(
     return _wrapped
 from morph.tokenizer import tokenize
 from ocr import build_ocr
+from ocr.base import call_ocr
 from review.store import VocabStore
 from review.view import ReviewWindow
 from ui.overlay import Overlay
@@ -546,7 +547,12 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, 
 
     if is_cancelled():
         return "", [], ""
-    text = (ocr.ocr(image) or "").strip()
+    try:
+        text = (call_ocr(ocr, image, is_cancelled=is_cancelled) or "").strip()
+    except Exception:
+        if is_cancelled():
+            return "", [], ""
+        raise
     if not text or is_cancelled():
         return "", [], ""
 

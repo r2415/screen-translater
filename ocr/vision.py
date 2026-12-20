@@ -27,7 +27,7 @@ from llm.backend import (
     validate_openai_base_url,
 )
 
-from .base import OcrEngine
+from .base import OcrEngine, call_ocr
 
 OCR_PROMPT = (
     "이미지에 보이는 일본어 텍스트를 한 글자도 빠짐없이 그대로 전사(transcribe)해줘.\n"
@@ -59,10 +59,14 @@ class GeminiVisionOcr(OcrEngine):
             or DEFAULT_GEMINI_MODEL
         )
 
-    def ocr(self, image) -> str:
+    def ocr(self, image, *, is_cancelled=None) -> str:
         from google.genai import types
 
+        if is_cancelled is not None and is_cancelled():
+            return ""
         img_bytes, mime_type = encode_image_for_vision(image)
+        if is_cancelled is not None and is_cancelled():
+            return ""
         part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
         r = self._client.models.generate_content(
             model=self._model, contents=[part, OCR_PROMPT]
@@ -94,8 +98,12 @@ class OpenAIVisionOcr(OcrEngine):
         )
         self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
 
-    def ocr(self, image) -> str:
+    def ocr(self, image, *, is_cancelled=None) -> str:
+        if is_cancelled is not None and is_cancelled():
+            return ""
         img_bytes, mime_type = encode_image_for_vision(image)
+        if is_cancelled is not None and is_cancelled():
+            return ""
         b64 = base64.b64encode(img_bytes).decode("ascii")
         payload = {
             "model": self._model,
@@ -124,8 +132,14 @@ class GeminiVisionFallbackOcr(OcrEngine):
     def __init__(self, free: OcrEngine, paid: OcrEngine, shared_state=None):
         self._fb = GeminiKeyFallback(free, paid, shared_state=shared_state)
 
-    def ocr(self, image) -> str:
-        return self._fb.run(lambda b: b.ocr(image))
+    def ocr(self, image, *, is_cancelled=None) -> str:
+        if is_cancelled is not None and is_cancelled():
+            return ""
+        res = self._fb.run(
+            lambda b: call_ocr(b, image, is_cancelled=is_cancelled),
+            is_cancelled=is_cancelled,
+        )
+        return res or ""
 
 
 def build_vision_ocr() -> OcrEngine | None:

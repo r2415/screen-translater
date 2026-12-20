@@ -17,7 +17,7 @@ import sys
 import time
 from collections.abc import Callable
 
-from .base import OcrEngine
+from .base import OcrEngine, call_ocr
 
 # 주력/폴백 일시 실패 후 이 시간(초) 동안은 재시도를 유예.
 _PRIMARY_RETRY_SEC = 60.0
@@ -42,21 +42,29 @@ class OcrWithFallback(OcrEngine):
         self._primary_blocked_until = 0.0    # monotonic 시각; 그 전까진 주력 건너뜀
         self._fallback_blocked_until = 0.0   # 일시적 폴백 초기화 장애 재시도 쿨다운
 
-    def ocr(self, image) -> str:
+    def ocr(self, image, *, is_cancelled=None) -> str:
+        if is_cancelled is not None and is_cancelled():
+            return ""
         # 1) 주력(비전). 최근에 실패했으면 쿨다운 동안 건너뜀.
         if self._clock() >= self._primary_blocked_until:
             try:
-                text = self._primary.ocr(image)
+                text = call_ocr(self._primary, image, is_cancelled=is_cancelled)
             except Exception as e:  # noqa: BLE001 — 비전 실패해도 폴백으로 인식 계속
+                if is_cancelled is not None and is_cancelled():
+                    return ""
                 print(f"비전 OCR 실패 → manga-ocr 폴백: {e}", file=sys.stderr)
                 self._primary_blocked_until = self._clock() + self._retry_sec
             else:
+                if is_cancelled is not None and is_cancelled():
+                    return ""
                 if text.strip():
                     return text
                 # HTTP 200 인데 빈 결과(안전필터 차단·오탐 등)는 예외가 안 난다.
                 # 주력이 죽은 건 아니니 쿨다운은 안 걸고, 폴백으로 한 번 더 시도.
                 print("비전 OCR 빈 결과 → manga-ocr 폴백 시도", file=sys.stderr)
 
+        if is_cancelled is not None and is_cancelled():
+            return ""
         # 2) 폴백(manga-ocr). 최초 1회만 모델 로드.
         return self._fallback_ocr(image)
 
