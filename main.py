@@ -40,7 +40,7 @@ from config import (
     RECAPTURE_HOTKEY,
     REVIEW_HOTKEY,
 )
-from dictionary.lookup import Dictionary, build_local_word_chips, format_kanji_breakdown
+from dictionary.lookup import Dictionary, build_local_word_chips, enrich_morphs_kanji
 from llm.backend import (
     Explainer,
     build_explainer,
@@ -141,7 +141,7 @@ def _make_debounced(
         fn()
 
     return _wrapped
-from morph.tokenizer import has_kanji, tokenize
+from morph.tokenizer import tokenize
 from ocr import build_ocr
 from review.store import VocabStore
 from review.view import ReviewWindow
@@ -443,18 +443,6 @@ def _setup_tray(app: QApplication, overlay: Overlay, bridge: Bridge, open_review
         return None
 
 
-def _enrich_morphs_kanji(morphs: list, dictionary=None) -> list:
-    for m in morphs:
-        if getattr(m, "is_punct", False) or getattr(m, "kanji", ""):
-            continue
-        lemma = (getattr(m, "lemma", "") or "").strip()
-        surface = (getattr(m, "surface", "") or "").strip()
-        target = lemma if (lemma and has_kanji(lemma)) else (surface if has_kanji(surface) else "")
-        if target:
-            m.kanji = format_kanji_breakdown(target, dictionary)
-    return morphs
-
-
 def _analyze_capture(
     image,
     ocr,
@@ -484,9 +472,10 @@ def _analyze_capture(
 
     early_state: dict[str, object] = {"sent": "", "morphs": None}
 
-    def _stream_partial(sent: str, trans: str, sent_done: bool = False) -> None:
+    def _stream_partial(sent: str, trans: str, sent_done: bool | None = None) -> None:
         sent_clean = (sent or "").strip()
-        if sent_clean and (sent_done or sent_clean) and not early_state["sent"]:
+        is_ready = (sent_done is True) or (sent_done is None)
+        if sent_clean and is_ready and not early_state["sent"]:
             early_morphs = build_local_word_chips(sent_clean, dictionary)
             early_state["sent"] = sent_clean
             early_state["morphs"] = early_morphs
@@ -508,7 +497,7 @@ def _analyze_capture(
             if scene and scene.sentence.strip():
                 final_sent = scene.sentence.strip()
                 if scene.morphs:
-                    morphs = _enrich_morphs_kanji(scene.morphs, dictionary)
+                    morphs = enrich_morphs_kanji(scene.morphs, dictionary)
                 elif early_state["morphs"] is not None and early_state["sent"] == final_sent:
                     morphs = early_state["morphs"]  # type: ignore[assignment]
                 else:
@@ -531,7 +520,7 @@ def _analyze_capture(
             if scene:
                 final_text = scene.sentence.strip() or text
                 if scene.morphs:
-                    morphs = _enrich_morphs_kanji(scene.morphs, dictionary)
+                    morphs = enrich_morphs_kanji(scene.morphs, dictionary)
                 elif final_text == text:
                     morphs = local_morphs
                 else:

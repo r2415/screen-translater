@@ -480,6 +480,190 @@ class TestTop1PipelineImprovements(unittest.TestCase):
             self.assertTrue(key_high.startswith(f"{CACHE_SCHEMA_VERSION}:high:"))
             self.assertNotEqual(key_med, key_high)
 
+    def test_cancel_during_streaming_chips_emits_cancelled_and_ignores_late_result(self) -> None:
+        ov = Overlay(dictionary=None, explainer=None)
+        bridge = Bridge()
+        coord = CaptureCoordinator(
+            overlay=ov,
+            ocr=MagicMock(),
+            explainer=MagicMock(),
+            bridge=bridge,
+            select_fn=lambda: None,
+            capture_rect_fn=lambda r: None,
+            one_shot=True,
+        )
+        cancelled_events: list[bool] = []
+        ov.cancelled.connect(lambda: cancelled_events.append(True))
+
+        rect = QRect(10, 20, 220, 60)
+        coord.busy = True
+        coord.req_id = 7
+        ov.show_loading(rect)
+        coord.on_sentence_ready(
+            7,
+            "食べちゃった",
+            [Morpheme(surface="食べちゃった", lemma="食べる", reading="たべる", pos="動詞")],
+            rect,
+        )
+        self.assertTrue(ov._stream_chips_sentence)
+
+        # 스트리밍 중 새 캡처/재캡처 클릭은 무시되어야 함
+        cap_emitted: list[bool] = []
+        recap_emitted: list[object] = []
+        ov.capture_requested.connect(lambda: cap_emitted.append(True))
+        ov.recapture_requested.connect(lambda r: recap_emitted.append(r))
+        ov._on_new_capture_clicked()
+        ov._on_recapture_clicked()
+        self.assertEqual(cap_emitted, [])
+        self.assertEqual(recap_emitted, [])
+
+        # Esc/닫기 클릭 → cancelled 발행 및 busy 해제
+        ov._on_close_clicked()
+        self.assertEqual(cancelled_events, [True])
+        self.assertFalse(coord.busy)
+        self.assertEqual(ov._stream_chips_sentence, "")
+        self.assertFalse(ov.isVisible())
+
+        # 늦게 도착한 최종 결과는 무시되어야 함
+        coord.on_result(
+            7,
+            "食べちゃった",
+            [Morpheme(surface="食べちゃった", lemma="食べる", reading="たべる", pos="動詞")],
+            rect,
+            "늦은 번역",
+        )
+        self.assertFalse(ov.isVisible())
+        ov.close()
+
+    def test_reuse_chips_refreshes_when_final_morphs_add_metadata(self) -> None:
+        ov = Overlay(dictionary=None, explainer=None)
+        rect = QRect(10, 20, 220, 60)
+        ov.show_loading(rect)
+        early = [Morpheme(surface="食べちゃった", lemma="食べる", reading="たべる", pos="動詞")]
+        ov.show_sentence_chips("食べちゃった", early, rect)
+
+        final = [
+            Morpheme(
+                surface="食べちゃった",
+                lemma="食べる",
+                reading="たべる",
+                pos="動詞",
+                meaning="다 먹어버렸다",
+                jlpt="N5",
+            )
+        ]
+        ov.show_result("食べちゃった", final, rect, translation="다 먹어버렸어.")
+        self.assertEqual(ov._current_morphs[0].meaning, "다 먹어버렸다")
+        self.assertEqual(ov._current_morphs[0].jlpt, "N5")
+        ov.close()
+
+    def test_repetition_guard_preserves_digits_and_sanitizes_broken_json_fallback(self) -> None:
+        self.assertEqual(sanitize_repetition_loop("100000円"), "100000円")
+        self.assertEqual(sanitize_repetition_loop("100000000"), "100000000")
+        self.assertEqual(sanitize_repetition_loop("999999"), "999999")
+        self.assertEqual(sanitize_repetition_loop("12121212"), "12121212")
+
+        broken = '{"sentence": "' + ("無理だ" * 5)
+        parsed = parse_scene_json(broken)
+        self.assertEqual(parsed.sentence, '{"sentence": "無理だ')
+
+        broken_fb = "안돼" * 6 + " (bad)"
+        parsed_fb = parse_scene_json(broken_fb, fallback_sentence="ダメだ")
+        self.assertEqual(parsed_fb.sentence, "ダメだ")
+        self.assertEqual(parsed_fb.translation, "안돼")
+
+    def test_stream_partial_does_not_emit_sentence_ready_when_sent_done_is_false(self) -> None:
+        class _FalseThenTrueExplainer(llm_backend.Explainer):
+            def explain(self, word: str, sentence: str) -> str:
+                return ""
+
+            def translate(self, sentence: str) -> str:
+                return ""
+
+            def analyze_image_stream(self, image, on_partial=None, *, bypass_cache: bool = False):
+                if on_partial is not None:
+                    on_partial("途中", "", False)
+                    assert not ready_events, "sent_done=False must not trigger on_sentence_ready"
+                    on_partial("途中だ", "", True)
+                return SceneAnalysis(sentence="途中だ", translation="도중이다")
+
+        ready_events: list[tuple[str, list]] = []
+        fake_tagger = MagicMock(
+            return_value=[
+                types.SimpleNamespace(
+                    surface="途中",
+                    feature=types.SimpleNamespace(pos1="名詞", pos2="一般", lemma="途中", kana="トチュウ"),
+                ),
+                types.SimpleNamespace(
+                    surface="だ",
+                    feature=types.SimpleNamespace(pos1="助動詞", pos2="*", lemma="だ", kana="ダ"),
+                ),
+            ]
+        )
+        with patch("morph.tokenizer._get_tagger", return_value=fake_tagger):
+            text, _morphs, trans = _analyze_capture(
+                Image.new("RGB", (60, 20), "white"),
+                ocr=MagicMock(),
+                explainer=_FalseThenTrueExplainer(),
+                one_shot=True,
+                on_sentence_ready=lambda s, m: ready_events.append((s, m)),
+                dictionary=None,
+            )
+        self.assertEqual(text, "途中だ")
+        self.assertEqual(trans, "도중이다")
+        self.assertEqual(len(ready_events), 1)
+        self.assertEqual(ready_events[0][0], "途中だ")
+
+    def test_build_gemini_config_falls_back_on_value_error(self) -> None:
+        recorded_configs: list[dict] = []
+
+        class _StrictThinkingConfig:
+            def __init__(self, thinking_level=None):
+                raise ValueError(f"unsupported thinking_level: {thinking_level}")
+
+        class _StrictGenConfig:
+            def __init__(self, **kwargs):
+                if "response_json_schema" in kwargs:
+                    raise ValueError("response_json_schema rejected by pydantic")
+                self.kwargs = dict(kwargs)
+                recorded_configs.append(dict(kwargs))
+
+        fake_types = types.SimpleNamespace(
+            ThinkingConfig=_StrictThinkingConfig,
+            GenerateContentConfig=_StrictGenConfig,
+        )
+        cfg = llm_backend.build_gemini_config(
+            fake_types,
+            "gemini-3.5-flash-lite",
+            json_mode=True,
+            response_json_schema=ONE_SHOT_SCENE_SCHEMA,
+        )
+        self.assertEqual(cfg.kwargs["thinking_config"], {"thinking_level": "minimal"})
+        self.assertNotIn("response_json_schema", cfg.kwargs)
+        self.assertEqual(cfg.kwargs["response_schema"], ONE_SHOT_SCENE_SCHEMA)
+        self.assertEqual(len(recorded_configs), 1)
+
+    def test_dictionary_kanji_info_returns_offline_huneum_on_lookup_error_without_caching(self) -> None:
+        class _FailingJamdict:
+            def is_available(self):
+                return True
+
+            def lookup(self, *_args, **_kwargs):
+                raise RuntimeError("sqlite temporary failure")
+
+        fake_jamdict_mod = types.ModuleType("jamdict")
+        fake_jamdict_mod.Jamdict = _FailingJamdict
+        with (
+            patch.dict(sys.modules, {"jamdict": fake_jamdict_mod}),
+            patch("dictionary.lookup.lookup_kanji_kr", return_value="밥 식"),
+        ):
+            d = Dictionary()
+            info = d.kanji_info("食")
+            self.assertIsNotNone(info)
+            self.assertEqual(info["kr_huneum"], "밥 식")
+            self.assertEqual(info["literal"], "食")
+            self.assertNotIn("食", d._kanji_cache)
+
 
 if __name__ == "__main__":
     unittest.main()

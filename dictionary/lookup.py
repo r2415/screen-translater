@@ -87,6 +87,15 @@ class Dictionary:
         try:
             res = self._get_jam().lookup(ch, lookup_chars=True, lookup_ne=False)
         except Exception:
+            if kr_huneum:
+                return {
+                    "literal": ch,
+                    "on": [],
+                    "kun": [],
+                    "korean": [],
+                    "kr_huneum": kr_huneum,
+                    "meanings": [],
+                }
             return None  # 일시적 오류는 캐시하지 않음 (복구 후 재조회 가능)
         if not res.chars:
             if kr_huneum:
@@ -230,20 +239,27 @@ def format_kanji_breakdown(text: str, dictionary: Dictionary | None = None) -> s
     return "\n".join(lines)
 
 
+def enrich_morphs_kanji(morphs: list, dictionary: Dictionary | None = None) -> list:
+    """형태소 리스트의 각 항목에 로컬 사전 한자 훈음/음독/훈독 요약을 채운다."""
+    from morph.tokenizer import has_kanji
+
+    for m in morphs:
+        if getattr(m, "is_punct", False) or getattr(m, "kanji", ""):
+            continue
+        lemma = (getattr(m, "lemma", "") or "").strip()
+        surface = (getattr(m, "surface", "") or "").strip()
+        target = lemma if (lemma and has_kanji(lemma)) else (surface if has_kanji(surface) else "")
+        if target:
+            m.kanji = format_kanji_breakdown(target, dictionary)
+    return morphs
+
+
 def build_local_word_chips(
     sentence: str,
     dictionary: Dictionary | None = None,
 ) -> list:
     """로컬 형태소 분석(활용형 병합) + 한자 훈음/음독/훈독을 결합해 오버레이 칩용 리스트를 생성한다."""
-    from morph.tokenizer import has_kanji, tokenize
+    from morph.tokenizer import tokenize
 
     morphs = tokenize(sentence)
-    for m in morphs:
-        if getattr(m, "is_punct", False):
-            continue
-        lemma = (getattr(m, "lemma", "") or "").strip()
-        surface = (getattr(m, "surface", "") or "").strip()
-        target = lemma if (lemma and has_kanji(lemma)) else (surface if has_kanji(surface) else "")
-        if target and not getattr(m, "kanji", ""):
-            m.kanji = format_kanji_breakdown(target, dictionary)
-    return morphs
+    return enrich_morphs_kanji(morphs, dictionary)

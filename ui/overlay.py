@@ -710,11 +710,18 @@ class Overlay(QWidget):
             self._stream_chips_sentence = ""
             return
         was_visible = self.isVisible()
+        incoming_has_meta = any(
+            getattr(m, "meaning", "") or getattr(m, "jlpt", "") for m in morphs
+        )
+        current_has_meta = any(
+            getattr(m, "meaning", "") or getattr(m, "jlpt", "") for m in self._current_morphs
+        )
         reuse_chips = (
             (not _from_history)
             and bool(self._stream_chips_sentence)
             and (self._stream_chips_sentence == text)
             and bool(self._chips)
+            and not (incoming_has_meta and not current_has_meta)
         )
         self._is_loading = False
         self._cancelled = False
@@ -1284,26 +1291,26 @@ class Overlay(QWidget):
         return True
 
     def _on_new_capture_clicked(self) -> None:
-        if self._is_loading:
+        if self._is_loading or self._stream_chips_sentence:
             return
         self.capture_requested.emit()
 
     def _on_recapture_clicked(self) -> None:
-        if self._is_loading or self._last_anchor_rect is None:
+        if self._is_loading or self._stream_chips_sentence or self._last_anchor_rect is None:
             return
         self.recapture_requested.emit(self._last_anchor_rect)
 
     # ---------- 배치 · 화면 경계 보정 · 자유 크기 조절 ----------
     def _on_close_clicked(self) -> None:
-        was_loading = self._is_loading
-        if self._is_loading:
+        was_active = self._is_loading or bool(self._stream_chips_sentence)
+        if was_active:
             self._cancelled = True
             self._is_loading = False
         self._stream_chips_sentence = ""
         self._end_resize()
         self._drag_off = None
         self.hide()
-        if was_loading:
+        if was_active:
             self.cancelled.emit()
 
     @staticmethod
@@ -1659,6 +1666,7 @@ class Overlay(QWidget):
 
     def hideEvent(self, e):
         self._is_loading = False
+        self._stream_chips_sentence = ""
         self._end_resize()
         self._drag_off = None
         super().hideEvent(e)

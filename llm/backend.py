@@ -141,22 +141,30 @@ VOCAB_REFINE_PROMPT = (
 )
 
 _EN_PAREN_RE = re.compile(r"\s*[(\（]([A-Za-z0-9\s,;:/'\"~!?.\-+=&]+)[)\）]")
-_CHAR_REPEAT_RE = re.compile(r"(.)\1{4,}", re.DOTALL)
+_CHAR_REPEAT_RE = re.compile(r"([^\d\s])\1{4,}", re.DOTALL)
 _PHRASE_REPEAT_RE = re.compile(
     r"(.{2,80}?)(?:[ \t\r\n、。！？,.!?]*\1){3,}",
     re.DOTALL,
 )
+_NON_REPEAT_GUARD_CHARS = set(" \t\r\n、。！？,.!?…―─-")
 
 
 def sanitize_repetition_loop(text: str) -> str:
     """VLM 반복 루프(2자 이상 구절 4회 이상 또는 동일 문자 5회 이상 연속 반복)를 절단한다.
 
-    일본어 의성어·의태어(わくわく, どんどん, あああ 등 2~3회 정상 반복)는 유지한다.
+    일본어 의성어·의태어(わくわく, どんどん, あああ 등 2~3회 정상 반복)와 숫자·공백·구두점만의 반복은 유지한다.
     """
     if not text:
         return ""
     cleaned = _CHAR_REPEAT_RE.sub(r"\1\1\1", str(text))
-    cleaned = _PHRASE_REPEAT_RE.sub(r"\1", cleaned)
+
+    def _phrase_repl(match: re.Match[str]) -> str:
+        phrase = match.group(1)
+        if all(ch.isdigit() or ch in _NON_REPEAT_GUARD_CHARS for ch in phrase):
+            return match.group(0)
+        return phrase
+
+    cleaned = _PHRASE_REPEAT_RE.sub(_phrase_repl, cleaned)
     return cleaned
 
 
@@ -456,8 +464,12 @@ def parse_scene_json(raw: str, fallback_sentence: str = "") -> SceneAnalysis:
     if data is None:
         cleaned = (raw or "").strip()
         if fallback_sentence:
-            return SceneAnalysis(sentence=fallback_sentence, translation=cleaned, morphs=[])
-        return SceneAnalysis(sentence=cleaned, translation="", morphs=[])
+            return SceneAnalysis(
+                sentence=fallback_sentence,
+                translation=sanitize_repetition_loop(strip_english_glosses(cleaned)),
+                morphs=[],
+            )
+        return SceneAnalysis(sentence=sanitize_repetition_loop(cleaned), translation="", morphs=[])
 
     raw_sentence = str(data.get("sentence") or fallback_sentence or "").replace("\\n", "\n").strip()
     lines = [ln.strip() for ln in raw_sentence.splitlines() if ln.strip()]
@@ -1003,7 +1015,7 @@ def build_gemini_image_part(
     if supports_media_res:
         try:
             return from_bytes(data=img_bytes, mime_type=mime_type, media_resolution=res_obj)
-        except TypeError:
+        except (TypeError, ValueError):
             pass
 
     blob_cls = getattr(types_mod, "Blob", None)
@@ -1036,11 +1048,13 @@ def build_gemini_config(
     thinking_level = "low" if model_l.startswith("gemini-4") else "minimal"
 
     thinking_cls = getattr(types_mod, "ThinkingConfig", None)
-    thinking_cfg = (
-        thinking_cls(thinking_level=thinking_level)
-        if thinking_cls is not None
-        else {"thinking_level": thinking_level}
-    )
+    if thinking_cls is not None:
+        try:
+            thinking_cfg = thinking_cls(thinking_level=thinking_level)
+        except (TypeError, ValueError):
+            thinking_cfg = {"thinking_level": thinking_level}
+    else:
+        thinking_cfg = {"thinking_level": thinking_level}
 
     kwargs: dict = {"thinking_config": thinking_cfg}
     if system_instruction is not None:
@@ -1052,7 +1066,7 @@ def build_gemini_config(
 
     try:
         return types_mod.GenerateContentConfig(**kwargs)
-    except TypeError:
+    except (TypeError, ValueError):
         if "response_json_schema" in kwargs:
             schema = kwargs.pop("response_json_schema")
             kwargs["response_schema"] = schema
