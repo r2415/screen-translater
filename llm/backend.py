@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -288,14 +290,81 @@ def encode_image_for_vision(
         return buf.getvalue(), "image/png"
 
 
-def post_openai_chat(
+def _is_loopback_host(hostname: str) -> bool:
+    """호스트명이 루프백 주소(localhost, 127.0.0.0/8, ::1 등)인지 판별."""
+    host = hostname.strip().rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    ipv4_mapped = getattr(addr, "ipv4_mapped", None)
+    return bool(ipv4_mapped is not None and ipv4_mapped.is_loopback)
+
+
+def validate_openai_base_url(base_url: str) -> str:
+    """OpenAI 호환 API base URL 검증 (원격은 https://만, http://는 루프백만 허용)."""
+    cleaned = (base_url or "").strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("OPENAI_BASE_URL이 비어 있습니다.")
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise ValueError(
+            f"지원하지 않는 OPENAI_BASE_URL 스킴입니다: {parsed.scheme!r} (https:// 또는 루프백 http://만 허용)."
+        )
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError(f"유효하지 않은 OPENAI_BASE_URL 호스트입니다: {cleaned!r}")
+
+    # 잘못된 포트 형식/범위면 ValueError 발생
+    _ = parsed.port
+
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("OPENAI_BASE_URL에는 인증정보(user:pass@)를 포함할 수 없습니다.")
+
+    if parsed.query or parsed.fragment:
+        raise ValueError("OPENAI_BASE_URL에는 쿼리(?)나 프래그먼트(#)를 포함할 수 없습니다.")
+
+    if scheme == "http" and not _is_loopback_host(hostname):
+        raise ValueError(
+            "원격 OPENAI_BASE_URL은 https://만 허용됩니다 "
+            "(http://는 localhost, 127.0.0.1, ::1 등 루프백 주소만 허용)."
+        )
+
+    return cleaned
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """인증정보 및 캡처 데이터 유출 방지를 위해 HTTP 리다이렉트를 차단."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect ({code}) is not allowed for OpenAI API requests",
+            headers,
+            fp,
+        )
+
+
+_OPENAI_URL_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _open_openai_request(
     base_url: str,
     api_key: str,
     payload: dict,
     timeout: float,
-) -> str:
-    """OpenAI 호환 /chat/completions HTTP POST 공통 헬퍼."""
-    url = f"{base_url.rstrip('/')}/chat/completions"
+):
+    """URL 검증 및 리다이렉트 차단을 적용한 OpenAI 호환 /chat/completions POST 요청."""
+    validated_base = validate_openai_base_url(base_url)
+    url = f"{validated_base}/chat/completions"
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key}",
@@ -303,7 +372,17 @@ def post_openai_chat(
     }
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    return _OPENAI_URL_OPENER.open(req, timeout=timeout)
+
+
+def post_openai_chat(
+    base_url: str,
+    api_key: str,
+    payload: dict,
+    timeout: float,
+) -> str:
+    """OpenAI 호환 /chat/completions HTTP POST 공통 헬퍼."""
+    with _open_openai_request(base_url, api_key, payload, timeout) as resp:
         resp_obj = json.loads(resp.read().decode("utf-8"))
     choices = resp_obj.get("choices") or []
     if not choices:
@@ -978,10 +1057,11 @@ class OpenAICompatExplainer(_CachedTextExplainer):
     ):
         super().__init__()
         self._api_key = api_key.strip()
-        self._base_url = (
+        raw_base_url = (
             base_url
             or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
-        ).strip().rstrip("/")
+        )
+        self._base_url = validate_openai_base_url(raw_base_url)
         self._model = (
             model
             or os.environ.get("OPENAI_MODEL", "").strip()
@@ -1071,19 +1151,12 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                 },
             ],
         }
-        url = f"{self._base_url}/chat/completions"
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self._api_key}",
-            "User-Agent": "screen-translater/2.0",
-        }
         chunks: list[str] = []
         last_sent, last_trans = "", ""
         try:
-            req = urllib.request.Request(
-                url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
-            )
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with _open_openai_request(
+                self._base_url, self._api_key, payload, self._timeout
+            ) as resp:
                 for raw_line in resp:
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line.startswith("data:"):
@@ -1103,7 +1176,12 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                             last_sent, last_trans = sent, trans
                             on_partial(sent, trans)
         except Exception as e:
-            if _is_quota_error(e) or _is_auth_error(e):
+            if (
+                isinstance(e, ValueError)
+                or (isinstance(e, urllib.error.HTTPError) and 300 <= e.code < 400)
+                or _is_quota_error(e)
+                or _is_auth_error(e)
+            ):
                 raise
             return self.analyze_image(image)
 

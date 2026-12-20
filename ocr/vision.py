@@ -23,6 +23,7 @@ from llm.backend import (
     GeminiKeyFallback,
     encode_image_for_vision,
     post_openai_chat,
+    validate_openai_base_url,
 )
 
 from .base import OcrEngine
@@ -80,10 +81,11 @@ class OpenAIVisionOcr(OcrEngine):
         timeout_sec: float | None = None,
     ):
         self._api_key = api_key.strip()
-        self._base_url = (
+        raw_base_url = (
             base_url
             or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
-        ).strip().rstrip("/")
+        )
+        self._base_url = validate_openai_base_url(raw_base_url)
         self._model = (
             model
             or os.environ.get("OPENAI_MODEL", "").strip()
