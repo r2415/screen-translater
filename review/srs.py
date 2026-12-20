@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date, timedelta
 
@@ -26,25 +27,67 @@ class CardState:
     lapses: int = 0          # 실패 누적 횟수
 
 
+class BaseScheduler(ABC):
+    """차세대 신경망 SRS(RWKV-P / RWKV-Curve / FSRS-7) 대비 스케줄러 추상 인터페이스.
+
+    예정일 기반(SM-2/FSRS) 및 동적 회상확률 큐 기반(RWKV-P/RWKV-Curve) 모두 수용.
+    """
+
+    @abstractmethod
+    def schedule(self, state: CardState, q: int) -> CardState:
+        """현재 카드 상태와 채점 품질 q(0~5)를 받아 새 CardState를 반환."""
+
+    def next_due(self, state: CardState, q: int, today: date) -> tuple[CardState, str]:
+        """채점 결과 새 상태와 다음 복습일 ISO 문자열(YYYY-MM-DD) 반환."""
+        ns = self.schedule(state, q)
+        return ns, due_iso(today, ns.interval)
+
+    def predict_recall(self, state: CardState, elapsed_days: float) -> float:
+        """경과일 기준 추정 회상 확률(0.0~1.0). 기본 지수 감쇠 근사."""
+        if state.interval <= 0:
+            return 0.0
+        elapsed = max(0.0, float(elapsed_days))
+        # interval 시점에 대략 0.9가 되도록 하는 단순 근사치
+        import math
+
+        rate = -math.log(0.9) / float(state.interval)
+        return max(0.0, min(1.0, math.exp(-rate * elapsed)))
+
+    def rank_queue(self, cards: list, today: date) -> list:
+        """동적 회상확률/예정일 기반 복습 큐 정렬 훅 (기본은 입력 순서 유지)."""
+        return list(cards)
+
+
+class SM2Scheduler(BaseScheduler):
+    """기본 SM-2 간격반복 스케줄러 구현체."""
+
+    def schedule(self, state: CardState, q: int) -> CardState:
+        """현재 상태 + 품질 q(0~5) → 새 상태 (SM-2). 순수함수, 날짜 무관."""
+        if q < 3:  # 실패 — 처음부터 다시, interval 1일로 리셋
+            reps = 0
+            lapses = state.lapses + 1
+            interval = 1
+        else:      # 통과 — reps 단계별 간격
+            if state.reps == 0:
+                interval = 1
+            elif state.reps == 1:
+                interval = 6
+            else:
+                interval = round(state.interval * state.ease)  # 이전 간격 × 용이도
+            reps = state.reps + 1
+            lapses = state.lapses
+        # 용이도 갱신 (통과·실패 공통). q 낮을수록 더 깎임. 하한 1.3.
+        ease = state.ease + (0.1 - (5 - q) * (0.08 + (5 - q) * 0.02))
+        ease = max(MIN_EASE, ease)
+        return CardState(interval=interval, ease=ease, reps=reps, lapses=lapses)
+
+
+DEFAULT_SCHEDULER: BaseScheduler = SM2Scheduler()
+
+
 def schedule(state: CardState, q: int) -> CardState:
     """현재 상태 + 품질 q(0~5) → 새 상태 (SM-2). 순수함수, 날짜 무관."""
-    if q < 3:  # 실패 — 처음부터 다시, interval 1일로 리셋
-        reps = 0
-        lapses = state.lapses + 1
-        interval = 1
-    else:      # 통과 — reps 단계별 간격
-        if state.reps == 0:
-            interval = 1
-        elif state.reps == 1:
-            interval = 6
-        else:
-            interval = round(state.interval * state.ease)  # 이전 간격 × 용이도
-        reps = state.reps + 1
-        lapses = state.lapses
-    # 용이도 갱신 (통과·실패 공통). q 낮을수록 더 깎임. 하한 1.3.
-    ease = state.ease + (0.1 - (5 - q) * (0.08 + (5 - q) * 0.02))
-    ease = max(MIN_EASE, ease)
-    return CardState(interval=interval, ease=ease, reps=reps, lapses=lapses)
+    return DEFAULT_SCHEDULER.schedule(state, q)
 
 
 # ---------- 날짜 헬퍼 (ISO 문자열 ↔ date) ----------

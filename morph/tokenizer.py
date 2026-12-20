@@ -37,6 +37,7 @@ class Morpheme:
     jlpt: str = ""        # JLPT 등급 (N1~N5 또는 기타, 원샷 LLM 연동용)
     is_punct: bool = False
     kanji: str = ""       # 로컬 사전 한자 훈음/음독/훈독 요약
+    wsd_sense: str = ""   # 문맥 WSD 1순위 승격 뜻
 
 
 _KATA_TO_HIRA_OFFSET = ord("ぁ") - ord("ァ")

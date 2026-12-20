@@ -12,6 +12,8 @@ from __future__ import annotations
 import subprocess
 import sys
 import threading
+import time
+from collections.abc import Callable
 from datetime import date
 
 from PySide6.QtCore import Qt, Signal
@@ -24,9 +26,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from config import SEMANTIC_BURY_ENABLED, SEMANTIC_BURY_THRESHOLD
+from dictionary.wsd import RuriEmbeddingBackend, cosine_similarity
 from review import srs
 from review.card import expand_context_targets, get_jlpt_color, parse_card_explanation
-from review.store import LEECH_LAPSE_THRESHOLD
+from review.store import LEECH_LAPSE_THRESHOLD, compute_sibling_group_id
 
 
 def format_review_meaning(raw_explanation: str | None, include_kanji: bool = True) -> str:
@@ -46,11 +50,72 @@ def format_review_meaning(raw_explanation: str | None, include_kanji: bool = Tru
 
 SESSION_CAP = 20        # 한 세션 최대 신규/due 카드 수
 MAX_REQUEUE_PER_CARD = 2  # 한 세션 내 오답 카드 최대 재출제 횟수
+
+_DEFAULT_EMBEDDER_LOCK = threading.Lock()
+_DEFAULT_EMBEDDER: RuriEmbeddingBackend | None = None
+
+
+def _get_default_embedder() -> RuriEmbeddingBackend:
+    global _DEFAULT_EMBEDDER
+    if _DEFAULT_EMBEDDER is None:
+        with _DEFAULT_EMBEDDER_LOCK:
+            if _DEFAULT_EMBEDDER is None:
+                _DEFAULT_EMBEDDER = RuriEmbeddingBackend()
+    return _DEFAULT_EMBEDDER
 STUDY_MODES = [
     ("standard", "일→한"),
     ("cloze", "빈칸 채우기"),
     ("reverse", "한→일"),
 ]
+
+
+def _row_field(row, key: str, default=""):
+    try:
+        val = row[key]
+        return default if val is None else val
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+def apply_semantic_burying(
+    cards: list,
+    *,
+    embedder=None,
+    threshold: float = SEMANTIC_BURY_THRESHOLD,
+    enabled: bool = SEMANTIC_BURY_ENABLED,
+) -> tuple[list, list]:
+    """유의어/동일 의미 군집 카드가 같은 세션에 몰리지 않도록 유사도 임계치 이상 카드를 다음 세션으로 분산.
+
+    반환값: (kept_cards, buried_cards). 비활성화 또는 임베딩 미사용 시 (list(cards), []) 즉시 반환.
+    """
+    if not enabled or not cards or embedder is None:
+        return list(cards), []
+    avail_fn = getattr(embedder, "available", None)
+    if callable(avail_fn) and not avail_fn():
+        return list(cards), []
+    encode_fn = getattr(embedder, "encode", None)
+    if not callable(encode_fn):
+        return list(cards), []
+
+    kept: list = []
+    kept_vecs: list[list[float]] = []
+    buried: list = []
+
+    for card in cards:
+        lemma = str(_row_field(card, "lemma", "") or _row_field(card, "surface", "")).strip()
+        meaning = str(_row_field(card, "explanation", "") or _row_field(card, "gloss", "")).strip()
+        text = f"{lemma} {meaning}".strip() if meaning else lemma
+        vec = encode_fn(text) if text else None
+        if vec is None:
+            kept.append(card)
+            continue
+        is_similar = any(cosine_similarity(vec, prev_vec) >= threshold for prev_vec in kept_vecs)
+        if is_similar:
+            buried.append(card)
+        else:
+            kept.append(card)
+            kept_vecs.append(vec)
+    return kept, buried
 
 
 def mask_cloze_context(context: str, surface: str, lemma: str = "") -> str:
@@ -122,20 +187,51 @@ _GRADE_OBJ = {1: "gForgot", 3: "gVague", 5: "gKnew"}
 class ReviewSession(QWidget):
     closed = Signal()  # 닫힐 때 → ReviewWindow.reload() 로 표 갱신
 
-    def __init__(self, vocab):
+    def __init__(
+        self,
+        vocab,
+        *,
+        scheduler: srs.BaseScheduler | None = None,
+        clock_ms: Callable[[], int] | None = None,
+        embedder=None,
+        semantic_bury_enabled: bool = SEMANTIC_BURY_ENABLED,
+        semantic_bury_threshold: float = SEMANTIC_BURY_THRESHOLD,
+    ):
         super().__init__()
         self._vocab = vocab
         self._today = date.today()
+        self._scheduler: srs.BaseScheduler = (
+            scheduler if scheduler is not None else srs.DEFAULT_SCHEDULER
+        )
+        self._clock_ms: Callable[[], int] = (
+            clock_ms if clock_ms is not None else (lambda: int(time.monotonic() * 1000))
+        )
+        self._embedder = embedder if embedder is not None else _get_default_embedder()
+        self._semantic_bury_enabled = bool(semantic_bury_enabled)
+        self._semantic_bury_threshold = float(semantic_bury_threshold)
+        self._front_shown_ms: int | None = None
+        self._revealed_ms: int | None = None
+        self._last_answer_time_ms: int = 0
+
         self.setWindowTitle("단어 복습")
         self.resize(660, 480)
 
         self._total_due = vocab.due_count()
-        self._queue = list(vocab.due_cards(limit=SESSION_CAP))
+        raw_queue = list(vocab.due_cards(limit=SESSION_CAP * 3))
+        ranked_queue = self._scheduler.rank_queue(raw_queue, self._today)
+        kept_queue, self._buried_cards = apply_semantic_burying(
+            ranked_queue,
+            embedder=self._embedder,
+            threshold=self._semantic_bury_threshold,
+            enabled=self._semantic_bury_enabled,
+        )
+        self._queue = kept_queue[:SESSION_CAP]
         self._initial_count = len(self._queue)
         self._idx = 0
         self._reviewed = 0
         self._requeue_counts: dict[int, int] = {}  # row_id -> 당일 재출제 횟수
         self._db_updated_ids: set[int] = set()     # 첫 채점 시에만 DB SRS 업데이트
+        self._scheduled_days_by_id: dict[int, int] = {}
         self._leech_ids: set[int] = set()          # 반복 오답(Leech) 감지 카드
         self._showing_back = False
         self._mode = "standard"
@@ -292,7 +388,7 @@ class ReviewSession(QWidget):
             elif is_requeued:
                 sub = "통과"
             else:
-                ns = srs.schedule(state, q)
+                ns = self._scheduler.schedule(state, q)
                 sub = f"{ns.interval}일"
             btn.setText(f"{idx_btn}. {label} ({sub})")
 
@@ -320,6 +416,9 @@ class ReviewSession(QWidget):
 
     def _show_front(self) -> None:
         self._showing_back = False
+        self._front_shown_ms = int(self._clock_ms())
+        self._revealed_ms = None
+        self._last_answer_time_ms = 0
         row = self._queue[self._idx]
         surf = row["lemma"] or row["surface"] or ""
         if self._mode == "cloze":
@@ -365,6 +464,12 @@ class ReviewSession(QWidget):
         if self._showing_back or not self._queue:
             return
         self._showing_back = True
+        now_ms = int(self._clock_ms())
+        self._revealed_ms = now_ms
+        if self._front_shown_ms is not None:
+            self._last_answer_time_ms = max(0, now_ms - self._front_shown_ms)
+        else:
+            self._last_answer_time_ms = 0
         row = self._queue[self._idx]
         # Cloze / Reverse 모드에서도 뒷면엔 사전 기본형 일본어 단어를 명확히 복원하고 맥락/예문은 숨김
         self._surface.setStyleSheet("")
@@ -410,12 +515,32 @@ class ReviewSession(QWidget):
             return
         row = self._queue[self._idx]
         row_id = row["id"]
-
-        # DB SRS 스케줄 갱신은 카드당 첫 채점 시에만 수행 (당일 재출제 통과로 간격이 부풀려지는 것 방지)
-        if row_id not in self._db_updated_ids:
+        now_ms = int(self._clock_ms())
+        answer_time_ms = max(0, int(self._last_answer_time_ms))
+        grade_time_ms = (
+            max(0, now_ms - self._revealed_ms) if self._revealed_ms is not None else 0
+        )
+        prev_interval = int(_row_field(row, "srs_interval", 0) or 0)
+        prev_due = _row_field(row, "srs_due", None)
+        is_requeued = row_id in self._db_updated_ids
+        if is_requeued:
+            is_new_card = False
+            elapsed_days = 0.0
+            scheduled_days = self._scheduled_days_by_id.get(row_id, 1)
+        else:
+            is_new_card = prev_due is None and int(_row_field(row, "srs_reps", 0) or 0) == 0
+            elapsed_days = 0.0
+            if prev_due:
+                try:
+                    due_d = srs.parse_date(str(prev_due))
+                    elapsed_days = max(0.0, float((self._today - due_d).days + prev_interval))
+                except Exception:
+                    elapsed_days = float(prev_interval)
+            # DB SRS 스케줄 갱신은 카드당 첫 채점 시에만 수행 (당일 재출제 통과로 간격이 부풀려지는 것 방지)
             state = self._card_state(row)
-            ns = srs.schedule(state, q)
-            due = srs.due_iso(self._today, ns.interval)
+            ns, due = self._scheduler.next_due(state, q, self._today)
+            scheduled_days = ns.interval
+            self._scheduled_days_by_id[row_id] = scheduled_days
             self._vocab.update_srs(row_id, due, ns.interval, ns.ease, ns.reps, ns.lapses)
             self._db_updated_ids.add(row_id)
             self._reviewed += 1
@@ -423,6 +548,26 @@ class ReviewSession(QWidget):
                 self._leech_ids.add(row_id)
                 if hasattr(self._vocab, "set_star"):
                     self._vocab.set_star(row_id, True)
+
+        if hasattr(self._vocab, "log_review"):
+            try:
+                sibling_id = compute_sibling_group_id(
+                    str(_row_field(row, "context", "") or ""),
+                    str(_row_field(row, "lemma", "") or _row_field(row, "surface", "") or ""),
+                )
+                self._vocab.log_review(
+                    row_id,
+                    q,
+                    reviewed_at_ms=int(time.time() * 1000),
+                    elapsed_days=elapsed_days,
+                    scheduled_days=scheduled_days,
+                    answer_time_ms=answer_time_ms,
+                    grade_time_ms=grade_time_ms,
+                    sibling_group_id=sibling_id,
+                    is_new_card=is_new_card,
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
         # '몰랐음(q<3)' 선택 시 현재 세션 큐 끝에 재추가 (최대 MAX_REQUEUE_PER_CARD 회)
         if q < 3 and self._requeue_counts.get(row_id, 0) < MAX_REQUEUE_PER_CARD:

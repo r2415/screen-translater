@@ -34,11 +34,16 @@ from pynput import keyboard
 
 from capture.region_select import cancel_active_selection, capture_rect, select_and_capture
 from config import (
+    AUTO_WATCH_INTERVAL_MS as CFG_AUTO_WATCH_INTERVAL_MS,
+    AUTO_WATCH_STABLE_FRAMES,
     CAPTURE_HOTKEY,
+    NARRATIVE_MEMORY_ENABLED,
+    NARRATIVE_WINDOW_TURNS,
     ONE_SHOT_MODE,
     QUIT_HOTKEY,
     RECAPTURE_HOTKEY,
     REVIEW_HOTKEY,
+    SUPABASE_SYNC_ENABLED,
 )
 from dictionary.lookup import Dictionary, build_local_word_chips, enrich_morphs_kanji
 from llm.backend import (
@@ -49,7 +54,7 @@ from llm.backend import (
     needs_prefetch,
 )
 
-AUTO_WATCH_INTERVAL_MS = 1200
+AUTO_WATCH_INTERVAL_MS = CFG_AUTO_WATCH_INTERVAL_MS
 AUTO_WATCH_DIFF_THRESHOLD = 6
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\ScreenTranslaterSingleInstance"
 CAPTURE_HOTKEY_DEBOUNCE_SEC = 0.35
@@ -203,12 +208,15 @@ class CaptureCoordinator:
         capture_cooldown_sec: float = CAPTURE_HOTKEY_DEBOUNCE_SEC,
         clock=time.monotonic,
         dictionary=None,
+        narrative_memory=None,
+        watch_stable_frames: int = 1,
     ):
         self.overlay = overlay
         self.ocr = ocr
         self.explainer = explainer
         self.bridge = bridge
         self.dictionary = dictionary if dictionary is not None else getattr(overlay, "_dict", None)
+        self.narrative_memory = narrative_memory
         self._select_fn = select_fn
         self._capture_rect_fn = capture_rect_fn
         self._one_shot = one_shot
@@ -220,6 +228,9 @@ class CaptureCoordinator:
         self.req_id = 0
         self.auto_watch_enabled = False
         self._last_watch_dhash: int | None = None
+        self._pending_watch_dhash: int | None = None
+        self._pending_watch_count: int = 0
+        self._watch_stable_frames: int = max(1, int(watch_stable_frames))
 
         self.bridge.partial_result.connect(self.on_partial_result)
         if hasattr(self.bridge, "sentence_ready"):
@@ -307,9 +318,11 @@ class CaptureCoordinator:
         self.auto_watch_enabled = bool(enabled)
         if not self.auto_watch_enabled:
             self._last_watch_dhash = None
+            self._pending_watch_dhash = None
+            self._pending_watch_count = 0
 
     def poll_watch_region(self) -> bool:
-        """고정 대사창 영역을 주기 폴링해 화면 변화(dHash 차이)가 있을 때만 자동 재번역."""
+        """고정 대사창 영역을 주기 폴링해 화면 변화 안정화(디바운스) 후 자동 재번역."""
         if not self.auto_watch_enabled or self.busy:
             return False
         target = getattr(self.overlay, "_last_anchor_rect", None)
@@ -327,8 +340,23 @@ class CaptureCoordinator:
             self._last_watch_dhash is not None
             and hamming_distance(cur_dhash, self._last_watch_dhash) < AUTO_WATCH_DIFF_THRESHOLD
         ):
+            self._pending_watch_dhash = None
+            self._pending_watch_count = 0
             return False
+        if self._watch_stable_frames > 1:
+            if (
+                self._pending_watch_dhash is not None
+                and hamming_distance(cur_dhash, self._pending_watch_dhash) < AUTO_WATCH_DIFF_THRESHOLD
+            ):
+                self._pending_watch_count += 1
+            else:
+                self._pending_watch_dhash = cur_dhash
+                self._pending_watch_count = 1
+            if self._pending_watch_count < self._watch_stable_frames:
+                return False
         self._last_watch_dhash = cur_dhash
+        self._pending_watch_dhash = None
+        self._pending_watch_count = 0
         self.busy = True
         self._start_analysis(image, rect)
         return True
@@ -363,12 +391,18 @@ class CaptureCoordinator:
                 bypass_cache=bypass_cache,
                 on_sentence_ready=_on_sentence_ready,
                 dictionary=self.dictionary,
+                narrative_memory=self.narrative_memory,
             )
             if req_id != self.req_id:
                 return
             if not text.strip():
                 self.bridge.capture_failed.emit(req_id, "")
                 return
+            if self.narrative_memory is not None:
+                try:
+                    self.narrative_memory.append_turn(text, translation)
+                except Exception:  # noqa: BLE001
+                    pass
             self.bridge.result.emit(req_id, text, morphs, rect, translation)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
@@ -452,6 +486,7 @@ def _analyze_capture(
     bypass_cache: bool = False,
     on_sentence_ready=None,
     dictionary=None,
+    narrative_memory=None,
 ):
     """워커 스레드용 분석 파이프라인: (text, morphs, translation) 반환.
 
@@ -460,15 +495,48 @@ def _analyze_capture(
     2순위: 비전 원샷이 실패하거나 텍스트 전용 백엔드면 ocr.ocr(image) 로 원문을 읽은 뒤,
           로컬 칩 선표시 후 one_shot 텍스트 분석(analyze_text) 또는 로컬 fugashi 로 폴백한다.
     """
-    def _call_analysis(fn, *args, **kwargs):
+    narrative_ctx = None
+    if narrative_memory is not None:
+        try:
+            narrative_ctx = narrative_memory.build_prompt_context(
+                "", window_turns=NARRATIVE_WINDOW_TURNS
+            )
+        except Exception:  # noqa: BLE001
+            narrative_ctx = None
+
+    def _call_analysis(fn, *args, ctx=None, **kwargs):
+        call_kwargs = dict(kwargs)
         if bypass_cache:
+            call_kwargs["bypass_cache"] = True
+        if ctx is not None and not (hasattr(ctx, "is_empty") and ctx.is_empty()):
+            call_kwargs["narrative_context"] = ctx
+        for _ in range(3):
             try:
-                return fn(*args, bypass_cache=True, **kwargs)
+                return fn(*args, **call_kwargs)
             except TypeError as exc:
                 msg = str(exc)
-                if "bypass_cache" not in msg and "unexpected keyword" not in msg:
+                removed = False
+                if (
+                    "narrative_context" in call_kwargs
+                    and (
+                        "unexpected keyword argument 'narrative_context'" in msg
+                        or 'unexpected keyword argument "narrative_context"' in msg
+                    )
+                ):
+                    call_kwargs.pop("narrative_context", None)
+                    removed = True
+                if (
+                    "bypass_cache" in call_kwargs
+                    and (
+                        "unexpected keyword argument 'bypass_cache'" in msg
+                        or 'unexpected keyword argument "bypass_cache"' in msg
+                    )
+                ):
+                    call_kwargs.pop("bypass_cache", None)
+                    removed = True
+                if not removed:
                     raise
-        return fn(*args, **kwargs)
+        return fn(*args, **call_kwargs)
 
     early_state: dict[str, object] = {"sent": "", "morphs": None}
 
@@ -484,16 +552,20 @@ def _analyze_capture(
         if on_partial is not None:
             on_partial(sent, trans)
 
-    if one_shot and explainer is not None:
+    prefer_ocr = getattr(explainer, "prefer_ocr_before_translate", False) is True
+    if one_shot and explainer is not None and not prefer_ocr:
         try:
             if (on_partial is not None or on_sentence_ready is not None) and isinstance(
                 explainer, Explainer
             ):
                 scene = _call_analysis(
-                    explainer.analyze_image_stream, image, on_partial=_stream_partial
+                    explainer.analyze_image_stream,
+                    image,
+                    on_partial=_stream_partial,
+                    ctx=narrative_ctx,
                 )
             else:
-                scene = _call_analysis(explainer.analyze_image, image)
+                scene = _call_analysis(explainer.analyze_image, image, ctx=narrative_ctx)
             if scene and scene.sentence.strip():
                 final_sent = scene.sentence.strip()
                 if scene.morphs:
@@ -516,7 +588,15 @@ def _analyze_capture(
 
     if one_shot and explainer is not None:
         try:
-            scene = _call_analysis(explainer.analyze_text, text)
+            text_ctx = narrative_ctx
+            if narrative_memory is not None:
+                try:
+                    text_ctx = narrative_memory.build_prompt_context(
+                        text, window_turns=NARRATIVE_WINDOW_TURNS
+                    )
+                except Exception:  # noqa: BLE001
+                    text_ctx = narrative_ctx
+            scene = _call_analysis(explainer.analyze_text, text, ctx=text_ctx)
             if scene:
                 final_text = scene.sentence.strip() or text
                 if scene.morphs:
@@ -563,9 +643,33 @@ def main() -> int:
         if dictionary is None:
             print("사전 없음 → `python tools/setup_jamdict_db.py` 실행 필요 (오프라인 뜻/한자 생략됨)")
 
-        # LLM 백엔드 (Gemini 3.5 Flash-Lite / OpenAI 호환)
+        # LLM 백엔드 (Gemini 3.5 Flash-Lite / PLaMo 로컬 / 하이브리드 / OpenAI 호환)
         explainer = build_explainer()
         vocab = VocabStore()
+
+        # 서사 메모리 (SQLite FTS5 + Bi-Temporal, 쓰기 API 비용 0)
+        narrative_memory = None
+        if NARRATIVE_MEMORY_ENABLED:
+            try:
+                from memory.narrative import NarrativeMemory
+
+                narrative_memory = NarrativeMemory()
+            except Exception as e:  # noqa: BLE001
+                print(f"서사 메모리 초기화 실패(비활성 계속): {e}", file=sys.stderr)
+
+        # Supabase Local-First 백그라운드 동기화 (기본 비활성)
+        sync_manager = None
+        if SUPABASE_SYNC_ENABLED:
+            try:
+                from sync.supabase_sync import SupabaseSyncManager
+
+                sync_manager = SupabaseSyncManager(
+                    vocab_store=vocab,
+                    narrative_memory=narrative_memory,
+                )
+                sync_manager.start_background()
+            except Exception as e:  # noqa: BLE001
+                print(f"Supabase 동기화 초기화 실패(로컬 전용 계속): {e}", file=sys.stderr)
 
         mode_str = "원샷(1회호출)" if (ONE_SHOT_MODE and explainer) else "온디맨드/오프라인"
         print(
@@ -588,6 +692,8 @@ def main() -> int:
             bridge,
             one_shot=ONE_SHOT_MODE,
             dictionary=dictionary,
+            narrative_memory=narrative_memory,
+            watch_stable_frames=AUTO_WATCH_STABLE_FRAMES,
         )
 
         def open_review() -> None:
@@ -633,6 +739,16 @@ def main() -> int:
 
         return app.exec()
     finally:
+        if "sync_manager" in locals() and sync_manager is not None:
+            try:
+                sync_manager.stop_background(flush=True)
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if "narrative_memory" in locals() and narrative_memory is not None:
+            try:
+                narrative_memory.close()
+            except Exception:  # noqa: BLE001, S110
+                pass
         guard.release()
 
 

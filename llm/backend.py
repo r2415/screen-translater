@@ -40,6 +40,12 @@ from config import (
     FREE_KEY_COOLDOWN_SEC,
     GEMINI_TIMEOUT_MS,
     LLM_BACKEND,
+    LOCAL_LLM_BASE_URL,
+    LOCAL_TONE_MODE,
+    LOCAL_TRANSLATE_MODEL,
+    LOCAL_TRANSLATE_TIMEOUT_SEC,
+    QUALITY_GATE_ENABLED,
+    TRANSLATION_PROVIDER,
     VALID_VISION_MEDIA_RESOLUTIONS,
     VISION_MAX_DIM,
     VISION_MEDIA_RESOLUTION,
@@ -581,6 +587,52 @@ def needs_prefetch(words: list[Morpheme]) -> bool:
     return False
 
 
+def _extract_context_meta(narrative_context) -> tuple[str, str]:
+    """NarrativeContext(또는 dict/str)에서 (context_signature, formatted_prompt) 안전 추출."""
+    if narrative_context is None:
+        return "", ""
+    if isinstance(narrative_context, str):
+        txt = narrative_context.strip()
+        if not txt:
+            return "", ""
+        return hashlib.sha256(txt.encode("utf-8")).hexdigest()[:12], txt
+    if isinstance(narrative_context, dict):
+        sig = str(narrative_context.get("context_signature") or "").strip()
+        prompt = str(narrative_context.get("formatted_prompt") or "").strip()
+        if prompt and not sig:
+            sig = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:12]
+        return sig, prompt
+    sig = str(getattr(narrative_context, "context_signature", "") or "").strip()
+    prompt = str(getattr(narrative_context, "formatted_prompt", "") or "").strip()
+    if prompt and not sig:
+        sig = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:12]
+    return sig, prompt
+
+
+def _inject_narrative_context(prompt: str, narrative_context) -> str:
+    """번역/원샷 프롬프트 상단에 압축된 서사 문맥 블록을 주입."""
+    _, block = _extract_context_meta(narrative_context)
+    if not block:
+        return prompt
+    return f"{block}\n\n{prompt}"
+
+
+def _build_translate_cache_key(
+    sentence: str, narrative_context=None, *, namespace: str = ""
+) -> str:
+    sig, _ = _extract_context_meta(narrative_context)
+    ns = (namespace or "").strip()
+    prefix = f"tr:{ns}:" if ns else "tr:"
+    return f"{prefix}{sig}:{sentence}" if sig else f"{prefix}{sentence}"
+
+
+def _build_scene_cache_key(sentence: str, narrative_context=None) -> str:
+    sig, _ = _extract_context_meta(narrative_context)
+    if sig:
+        return f"scene:{CACHE_SCHEMA_VERSION}:{sig}:{sentence}"
+    return f"scene:{CACHE_SCHEMA_VERSION}:{sentence}"
+
+
 class Explainer(ABC):
     @abstractmethod
     def explain(self, word: str, sentence: str) -> str: ...
@@ -590,21 +642,33 @@ class Explainer(ABC):
         return self.explain(word, sentence)
 
     @abstractmethod
-    def translate(self, sentence: str) -> str: ...
+    def translate(self, sentence: str, *, narrative_context=None) -> str: ...
 
-    def analyze_image(self, image, *, bypass_cache: bool = False) -> SceneAnalysis:
+    def analyze_image(
+        self, image, *, bypass_cache: bool = False, narrative_context=None
+    ) -> SceneAnalysis:
         """캡처 이미지 → 원문 + 한국어 번역 + 단어 분석 (원샷). 미지원 백엔드는 NotImplementedError."""
         raise NotImplementedError
 
     def analyze_image_stream(
-        self, image, on_partial=None, *, bypass_cache: bool = False
+        self,
+        image,
+        on_partial=None,
+        *,
+        bypass_cache: bool = False,
+        narrative_context=None,
     ) -> SceneAnalysis:
         """스트리밍 원샷 분석: 원문/번역 조기 콜백 후 최종 SceneAnalysis 반환."""
+        kwargs: dict = {}
         if bypass_cache:
-            return self.analyze_image(image, bypass_cache=True)
-        return self.analyze_image(image)
+            kwargs["bypass_cache"] = True
+        if narrative_context is not None:
+            kwargs["narrative_context"] = narrative_context
+        return self.analyze_image(image, **kwargs)
 
-    def analyze_text(self, sentence: str, *, bypass_cache: bool = False) -> SceneAnalysis:
+    def analyze_text(
+        self, sentence: str, *, bypass_cache: bool = False, narrative_context=None
+    ) -> SceneAnalysis:
         """일본어 문장 텍스트 → 한국어 번역 + 단어 분석 (원샷)."""
         raise NotImplementedError
 
@@ -741,7 +805,9 @@ class _CachedTextExplainer(Explainer):
         self._persistent_cache = PersistentLLMCache(db_path)
         return self._persistent_cache
 
-    def _lookup_cached_scene(self, image, img_hash: str) -> tuple[SceneAnalysis | None, int]:
+    def _lookup_cached_scene(
+        self, image, img_hash: str, *, narrative_context=None
+    ) -> tuple[SceneAnalysis | None, int]:
         cached = self._image_cache.get(img_hash)
         if isinstance(cached, SceneAnalysis):
             return cached, 0
@@ -749,18 +815,26 @@ class _CachedTextExplainer(Explainer):
             persisted = self._persistent_cache.get_scene(img_hash)
             if persisted is not None and (persisted.sentence or persisted.translation):
                 self._image_cache.put(img_hash, persisted)
-                self._warm_cache(persisted)
+                self._warm_cache(persisted, narrative_context=narrative_context)
                 return persisted, 0
         return None, 0
 
     def _prepare_vision_cache(
-        self, image, bypass_cache: bool
+        self, image, bypass_cache: bool, narrative_context=None
     ) -> tuple[bytes, str, str, SceneAnalysis | None]:
         img_bytes, mime_type = encode_image_for_vision(image)
         res_lvl = resolve_vision_media_resolution()
-        img_hash = f"{CACHE_SCHEMA_VERSION}:{res_lvl}:{hashlib.md5(img_bytes).hexdigest()}"
+        ctx_sig, _ = _extract_context_meta(narrative_context)
+        digest = hashlib.md5(img_bytes).hexdigest()
+        img_hash = (
+            f"{CACHE_SCHEMA_VERSION}:{res_lvl}:{ctx_sig}:{digest}"
+            if ctx_sig
+            else f"{CACHE_SCHEMA_VERSION}:{res_lvl}:{digest}"
+        )
         if not bypass_cache:
-            cached, _ = self._lookup_cached_scene(image, img_hash)
+            cached, _ = self._lookup_cached_scene(
+                image, img_hash, narrative_context=narrative_context
+            )
             if cached is not None:
                 return img_bytes, mime_type, img_hash, cached
         return img_bytes, mime_type, img_hash, None
@@ -783,12 +857,16 @@ class _CachedTextExplainer(Explainer):
                     self._persistent_cache.delete_text(d_key)
 
     def _finalize_vision_scene(
-        self, img_hash: str, scene: SceneAnalysis, bypass_cache: bool
+        self,
+        img_hash: str,
+        scene: SceneAnalysis,
+        bypass_cache: bool,
+        narrative_context=None,
     ) -> SceneAnalysis:
         if bypass_cache:
             self._invalidate_detail_cache(scene)
         self._store_cached_scene(img_hash, 0, scene)
-        self._warm_cache(scene)
+        self._warm_cache(scene, narrative_context=narrative_context)
         return scene
 
     @abstractmethod
@@ -839,14 +917,17 @@ class _CachedTextExplainer(Explainer):
         self._put_cached_text(cache_key, res)
         return res
 
-    def translate(self, sentence: str) -> str:
-        cache_key = f"tr:{sentence}"
+    def translate(self, sentence: str, *, narrative_context=None) -> str:
+        cache_key = _build_translate_cache_key(sentence, narrative_context)
         cached = self._get_cached_text(cache_key)
         if cached:
             return cached
+        prompt = _inject_narrative_context(
+            TRANSLATE_PROMPT.format(sentence=sentence), narrative_context
+        )
         res = sanitize_repetition_loop(
             strip_english_glosses(
-                self._call_text_llm(TRANSLATE_PROMPT.format(sentence=sentence), json_mode=False)
+                self._call_text_llm(prompt, json_mode=False)
             )
         )
         self._put_cached_text(cache_key, res)
@@ -919,29 +1000,34 @@ class _CachedTextExplainer(Explainer):
     def _call_one_shot_text_llm(self, prompt: str) -> str:
         return self._call_text_llm(prompt, json_mode=True)
 
-    def analyze_text(self, sentence: str, *, bypass_cache: bool = False) -> SceneAnalysis:
+    def analyze_text(
+        self, sentence: str, *, bypass_cache: bool = False, narrative_context=None
+    ) -> SceneAnalysis:
         sentence = (sentence or "").strip()
         if not sentence:
             return SceneAnalysis()
-        cache_key = f"scene:{CACHE_SCHEMA_VERSION}:{sentence}"
+        cache_key = _build_scene_cache_key(sentence, narrative_context)
         if not bypass_cache:
             cached = self._text_cache.get(cache_key)
             if isinstance(cached, SceneAnalysis):
                 return cached
-        raw = self._call_one_shot_text_llm(ONE_SHOT_TEXT_PROMPT.format(sentence=sentence))
+        prompt = _inject_narrative_context(
+            ONE_SHOT_TEXT_PROMPT.format(sentence=sentence), narrative_context
+        )
+        raw = self._call_one_shot_text_llm(prompt)
         scene = parse_scene_json(raw, fallback_sentence=sentence)
         if bypass_cache:
             self._invalidate_detail_cache(scene)
         if scene.translation or scene.morphs:
             self._text_cache.put(cache_key, scene)
-            self._warm_cache(scene)
+            self._warm_cache(scene, narrative_context=narrative_context)
         return scene
 
-    def _warm_cache(self, scene: SceneAnalysis) -> None:
+    def _warm_cache(self, scene: SceneAnalysis, narrative_context=None) -> None:
         if not scene.sentence:
             return
         if scene.translation:
-            tr_key = f"tr:{scene.sentence}"
+            tr_key = _build_translate_cache_key(scene.sentence, narrative_context)
             self._text_cache.put(tr_key, scene.translation)
             if self._persistent_cache is not None:
                 self._persistent_cache.put_text(tr_key, scene.translation)
@@ -1155,37 +1241,57 @@ class GeminiExplainer(_CachedTextExplainer):
         )
         return (r.text or "").strip()
 
-    def analyze_image(self, image, *, bypass_cache: bool = False) -> SceneAnalysis:
+    def analyze_image(
+        self, image, *, bypass_cache: bool = False, narrative_context=None
+    ) -> SceneAnalysis:
         from google.genai import types
 
-        img_bytes, mime_type, img_hash, cached = self._prepare_vision_cache(image, bypass_cache)
+        img_bytes, mime_type, img_hash, cached = self._prepare_vision_cache(
+            image, bypass_cache, narrative_context=narrative_context
+        )
         if cached is not None:
             return cached
 
         part = build_gemini_image_part(types, img_bytes, mime_type)
+        prompt = _inject_narrative_context(ONE_SHOT_VISION_PROMPT, narrative_context)
         raw = self._gen(
-            [ONE_SHOT_VISION_PROMPT, part],
+            [prompt, part],
             model=self._vision_model,
             json_mode=True,
             response_json_schema=ONE_SHOT_SCENE_SCHEMA,
         )
-        return self._finalize_vision_scene(img_hash, parse_scene_json(raw), bypass_cache)
+        return self._finalize_vision_scene(
+            img_hash,
+            parse_scene_json(raw),
+            bypass_cache,
+            narrative_context=narrative_context,
+        )
 
     def analyze_image_stream(
-        self, image, on_partial=None, *, bypass_cache: bool = False
+        self,
+        image,
+        on_partial=None,
+        *,
+        bypass_cache: bool = False,
+        narrative_context=None,
     ) -> SceneAnalysis:
         from google.genai import types
 
-        img_bytes, mime_type, img_hash, cached = self._prepare_vision_cache(image, bypass_cache)
+        img_bytes, mime_type, img_hash, cached = self._prepare_vision_cache(
+            image, bypass_cache, narrative_context=narrative_context
+        )
         if cached is not None:
             return cached
 
         # 테스트 등에서 _gen을 직접 목킹했거나 스트림 API가 없으면 기존 analyze_image 사용
         stream_fn = getattr(self._client.models, "generate_content_stream", None)
         if "_gen" in self.__dict__ or not callable(stream_fn):
-            return self.analyze_image(image, bypass_cache=bypass_cache)
+            return self.analyze_image(
+                image, bypass_cache=bypass_cache, narrative_context=narrative_context
+            )
 
         part = build_gemini_image_part(types, img_bytes, mime_type)
+        prompt = _inject_narrative_context(ONE_SHOT_VISION_PROMPT, narrative_context)
         cfg = build_gemini_config(
             types,
             self._vision_model,
@@ -1198,7 +1304,7 @@ class GeminiExplainer(_CachedTextExplainer):
         try:
             for chunk in stream_fn(
                 model=self._vision_model,
-                contents=[ONE_SHOT_VISION_PROMPT, part],
+                contents=[prompt, part],
                 config=cfg,
             ):
                 txt = getattr(chunk, "text", None) or ""
@@ -1216,12 +1322,21 @@ class GeminiExplainer(_CachedTextExplainer):
         except Exception as e:
             if _is_quota_error(e) or _is_auth_error(e):
                 raise
-            return self.analyze_image(image, bypass_cache=bypass_cache)
+            return self.analyze_image(
+                image, bypass_cache=bypass_cache, narrative_context=narrative_context
+            )
 
         raw = "".join(chunks).strip()
         if not raw:
-            return self.analyze_image(image, bypass_cache=bypass_cache)
-        return self._finalize_vision_scene(img_hash, parse_scene_json(raw), bypass_cache)
+            return self.analyze_image(
+                image, bypass_cache=bypass_cache, narrative_context=narrative_context
+            )
+        return self._finalize_vision_scene(
+            img_hash,
+            parse_scene_json(raw),
+            bypass_cache,
+            narrative_context=narrative_context,
+        )
 
 
 class OpenAICompatExplainer(_CachedTextExplainer):
@@ -1288,18 +1403,23 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                 return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
             raise
 
-    def analyze_image(self, image, *, bypass_cache: bool = False) -> SceneAnalysis:
-        img_bytes, mime_type, img_hash, cached = self._prepare_vision_cache(image, bypass_cache)
+    def analyze_image(
+        self, image, *, bypass_cache: bool = False, narrative_context=None
+    ) -> SceneAnalysis:
+        img_bytes, mime_type, img_hash, cached = self._prepare_vision_cache(
+            image, bypass_cache, narrative_context=narrative_context
+        )
         if cached is not None:
             return cached
 
         b64 = base64.b64encode(img_bytes).decode("ascii")
+        prompt = _inject_narrative_context(ONE_SHOT_VISION_PROMPT, narrative_context)
         messages = [
             {"role": "system", "content": SYSTEM_INSTRUCTION},
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": ONE_SHOT_VISION_PROMPT},
+                    {"type": "text", "text": prompt},
                     {
                         "type": "image_url",
                         "image_url": {"url": f"data:{mime_type};base64,{b64}"},
@@ -1308,18 +1428,33 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             },
         ]
         raw = self._chat(messages, json_mode=True)
-        return self._finalize_vision_scene(img_hash, parse_scene_json(raw), bypass_cache)
+        return self._finalize_vision_scene(
+            img_hash,
+            parse_scene_json(raw),
+            bypass_cache,
+            narrative_context=narrative_context,
+        )
 
     def analyze_image_stream(
-        self, image, on_partial=None, *, bypass_cache: bool = False
+        self,
+        image,
+        on_partial=None,
+        *,
+        bypass_cache: bool = False,
+        narrative_context=None,
     ) -> SceneAnalysis:
-        img_bytes, mime_type, img_hash, cached = self._prepare_vision_cache(image, bypass_cache)
+        img_bytes, mime_type, img_hash, cached = self._prepare_vision_cache(
+            image, bypass_cache, narrative_context=narrative_context
+        )
         if cached is not None:
             return cached
         if "_chat" in self.__dict__ or on_partial is None:
-            return self.analyze_image(image, bypass_cache=bypass_cache)
+            return self.analyze_image(
+                image, bypass_cache=bypass_cache, narrative_context=narrative_context
+            )
 
         b64 = base64.b64encode(img_bytes).decode("ascii")
+        prompt = _inject_narrative_context(ONE_SHOT_VISION_PROMPT, narrative_context)
         payload = {
             "model": self._model,
             "temperature": 0.2,
@@ -1330,7 +1465,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": ONE_SHOT_VISION_PROMPT},
+                        {"type": "text", "text": prompt},
                         {
                             "type": "image_url",
                             "image_url": {"url": f"data:{mime_type};base64,{b64}"},
@@ -1376,12 +1511,21 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         except Exception as e:
             if _is_quota_error(e) or _is_auth_error(e):
                 raise
-            return self.analyze_image(image, bypass_cache=bypass_cache)
+            return self.analyze_image(
+                image, bypass_cache=bypass_cache, narrative_context=narrative_context
+            )
 
         raw = "".join(chunks).strip()
         if not raw:
-            return self.analyze_image(image, bypass_cache=bypass_cache)
-        return self._finalize_vision_scene(img_hash, parse_scene_json(raw), bypass_cache)
+            return self.analyze_image(
+                image, bypass_cache=bypass_cache, narrative_context=narrative_context
+            )
+        return self._finalize_vision_scene(
+            img_hash,
+            parse_scene_json(raw),
+            bypass_cache,
+            narrative_context=narrative_context,
+        )
 
 
 class _SharedKeyState:
@@ -1487,27 +1631,45 @@ class GeminiFallbackExplainer(Explainer):
     def explain_detail(self, word: str, sentence: str) -> str:
         return self._fb.run(lambda b: b.explain_detail(word, sentence))
 
-    def translate(self, sentence: str) -> str:
+    def translate(self, sentence: str, *, narrative_context=None) -> str:
+        if narrative_context is not None:
+            return self._fb.run(lambda b: b.translate(sentence, narrative_context=narrative_context))
         return self._fb.run(lambda b: b.translate(sentence))
 
-    def analyze_image(self, image, *, bypass_cache: bool = False) -> SceneAnalysis:
+    def analyze_image(
+        self, image, *, bypass_cache: bool = False, narrative_context=None
+    ) -> SceneAnalysis:
+        kwargs: dict = {}
         if bypass_cache:
-            return self._fb.run(lambda b: b.analyze_image(image, bypass_cache=True))
-        return self._fb.run(lambda b: b.analyze_image(image))
+            kwargs["bypass_cache"] = True
+        if narrative_context is not None:
+            kwargs["narrative_context"] = narrative_context
+        return self._fb.run(lambda b: b.analyze_image(image, **kwargs))
 
     def analyze_image_stream(
-        self, image, on_partial=None, *, bypass_cache: bool = False
+        self,
+        image,
+        on_partial=None,
+        *,
+        bypass_cache: bool = False,
+        narrative_context=None,
     ) -> SceneAnalysis:
+        kwargs: dict = {"on_partial": on_partial}
         if bypass_cache:
-            return self._fb.run(
-                lambda b: b.analyze_image_stream(image, on_partial=on_partial, bypass_cache=True)
-            )
-        return self._fb.run(lambda b: b.analyze_image_stream(image, on_partial=on_partial))
+            kwargs["bypass_cache"] = True
+        if narrative_context is not None:
+            kwargs["narrative_context"] = narrative_context
+        return self._fb.run(lambda b: b.analyze_image_stream(image, **kwargs))
 
-    def analyze_text(self, sentence: str, *, bypass_cache: bool = False) -> SceneAnalysis:
+    def analyze_text(
+        self, sentence: str, *, bypass_cache: bool = False, narrative_context=None
+    ) -> SceneAnalysis:
+        kwargs: dict = {}
         if bypass_cache:
-            return self._fb.run(lambda b: b.analyze_text(sentence, bypass_cache=True))
-        return self._fb.run(lambda b: b.analyze_text(sentence))
+            kwargs["bypass_cache"] = True
+        if narrative_context is not None:
+            kwargs["narrative_context"] = narrative_context
+        return self._fb.run(lambda b: b.analyze_text(sentence, **kwargs))
 
     def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
         return self._fb.run(lambda b: b.prefetch_explanations(sentence, words))
@@ -1542,6 +1704,553 @@ class GeminiFallbackExplainer(Explainer):
         return cache
 
 
+# =====================================================================
+# 품질 게이트 (Phase 2 COMETKiwi 플러그인 대비 추상 인터페이스 + 휴리스틱)
+# =====================================================================
+
+
+@dataclass
+class QualityCheckResult:
+    """번역 품질 검사 결과. passed=False면 상위 클라우드 LLM으로 에스컬레이션."""
+
+    passed: bool
+    reasons: list[str] = field(default_factory=list)
+    score: float | None = None
+
+
+class TranslationQualityGate(ABC):
+    """번역 품질 평가 인터페이스 (추후 COMETKiwi QE 모델 플러그인 가능)."""
+
+    @abstractmethod
+    def evaluate(
+        self,
+        source: str,
+        translation: str,
+        *,
+        proper_nouns: list[str] | None = None,
+    ) -> QualityCheckResult: ...
+
+
+_JP_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
+_PUNCT_STRIP_RE = re.compile(r"[\s。、！？…―─「」『』（）()\[\]【】,.!?~〜\-]+")
+
+
+class HeuristicQualityGate(TranslationQualityGate):
+    """1차 경량 휴리스틱 게이트 (0ms CPU).
+
+    에스컬레이션 조건:
+    - 빈 번역문
+    - 반복 루프 검출 (`sanitize_repetition_loop` 변경 발생)
+    - 일본어 가나 잔류 비율 초과 (기본 0.25)
+    - 문맥 의존 단문 (구두점 제거 후 3음절/3자 이하)
+    - 지정된 고유명사 누락
+    """
+
+    def __init__(
+        self,
+        *,
+        max_kana_ratio: float = 0.25,
+        short_source_len: int = 3,
+    ):
+        self.max_kana_ratio = max(0.0, float(max_kana_ratio))
+        self.short_source_len = max(0, int(short_source_len))
+
+    def evaluate(
+        self,
+        source: str,
+        translation: str,
+        *,
+        proper_nouns: list[str] | None = None,
+    ) -> QualityCheckResult:
+        reasons: list[str] = []
+        src = (source or "").strip()
+        tr = (translation or "").strip()
+
+        if not tr:
+            reasons.append("empty_translation")
+            return QualityCheckResult(passed=False, reasons=reasons, score=0.0)
+
+        if sanitize_repetition_loop(tr) != tr:
+            reasons.append("repetition_loop")
+
+        compact_tr = _PUNCT_STRIP_RE.sub("", tr)
+        if compact_tr:
+            kana_cnt = len(_JP_KANA_RE.findall(compact_tr))
+            kana_ratio = kana_cnt / float(len(compact_tr))
+            if kana_ratio > self.max_kana_ratio:
+                reasons.append(f"japanese_residual:{kana_ratio:.2f}")
+
+        compact_src = _PUNCT_STRIP_RE.sub("", src)
+        if 0 < len(compact_src) <= self.short_source_len:
+            reasons.append(f"short_context_dependent:{len(compact_src)}")
+
+        if proper_nouns:
+            for noun in proper_nouns:
+                if isinstance(noun, tuple) and len(noun) == 2:
+                    src_term = (noun[0] or "").strip()
+                    tgt_term = (noun[1] or "").strip()
+                    if src_term and tgt_term and src_term in src and tgt_term not in tr:
+                        reasons.append(f"missing_proper_noun:{src_term}->{tgt_term}")
+                else:
+                    clean = (str(noun) if noun is not None else "").strip()
+                    if clean and clean in src and clean not in tr:
+                        reasons.append(f"missing_proper_noun:{clean}")
+
+        passed = not reasons
+        score = 1.0 if passed else max(0.0, 1.0 - 0.3 * len(reasons))
+        return QualityCheckResult(passed=passed, reasons=reasons, score=score)
+
+
+# =====================================================================
+# 로컬 경량 번역 백엔드 (PLaMo 3 Translate 2B / Index-Translate 격리 슬롯)
+# =====================================================================
+
+
+def _extract_narrative_parts(narrative_context) -> tuple[list[dict], dict[str, str]]:
+    if narrative_context is None:
+        return [], {}
+    if isinstance(narrative_context, dict):
+        turns = list(narrative_context.get("recent_turns") or [])
+        gloss = dict(narrative_context.get("glossary") or {})
+        return turns, gloss
+    turns = list(getattr(narrative_context, "recent_turns", None) or [])
+    gloss = dict(getattr(narrative_context, "glossary", None) or {})
+    return turns, gloss
+
+
+class PLaMoLocalExplainer(_CachedTextExplainer):
+    """PLaMo 3 Translate 2B (~1.8GB GGUF) OpenAI 호환 `llama.cpp` 어댑터.
+
+    Galaxy Book 4 Pro 16인치 (Meteor Lake Intel Arc iGPU) 권장 실행 플래그:
+        llama-server -m plamo-3-translate-2b-Q4_K_M.gguf --ngl 99 -c 2048 --port 8080
+    (Vulkan iGPU 오프로드는 긴 프롬프트 TTFT 기준 CPU 대비 ~5.5배 빠르며 컨텍스트를 2048로 절제해 공유 RAM을 보호한다.)
+    """
+
+    prefer_ocr_before_translate: bool = True
+
+    def __init__(
+        self,
+        base_url: str = LOCAL_LLM_BASE_URL,
+        model: str = LOCAL_TRANSLATE_MODEL,
+        tone_mode: str = LOCAL_TONE_MODE,
+        timeout_sec: float = LOCAL_TRANSLATE_TIMEOUT_SEC,
+        api_key: str = "local",
+        general_explainer: Explainer | None = None,
+    ):
+        super().__init__()
+        self._base_url = (base_url or LOCAL_LLM_BASE_URL).strip().rstrip("/")
+        self._model = (model or LOCAL_TRANSLATE_MODEL).strip()
+        self._tone_mode = (tone_mode or LOCAL_TONE_MODE).strip().lower()
+        if self._tone_mode not in ("auto", "plain", "polite"):
+            self._tone_mode = "auto"
+        self._timeout = max(1.0, float(timeout_sec))
+        self._api_key = (api_key or "local").strip()
+        self._general_explainer = general_explainer
+
+    def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str:
+        payload = {
+            "model": self._model,
+            "temperature": 0.1,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
+
+    def build_plamo_payload(
+        self,
+        sentence: str,
+        *,
+        narrative_context=None,
+        tone_mode: str | None = None,
+    ) -> dict:
+        """PLaMo 3 Translate 네이티브 문맥(surrounding context)·용어집(glossary)·어투(plain/polite) 포맷 구성."""
+        tone = (tone_mode or self._tone_mode).strip().lower()
+        if tone not in ("auto", "plain", "polite"):
+            tone = "auto"
+
+        turns, glossary = _extract_narrative_parts(narrative_context)
+        surrounding_lines: list[str] = []
+        for t in turns:
+            src = str(t.get("source_text") or "").strip()
+            tr = str(t.get("translated_text") or "").strip()
+            spk = str(t.get("speaker_id") or "").strip()
+            if src:
+                head = f"{spk}: " if spk else ""
+                surrounding_lines.append(f"{head}{src} -> {tr}" if tr else f"{head}{src}")
+
+        sections = [
+            f"<|plamo:op|>dataset\ntranslation\n<|plamo:op|>input lang=Japanese",
+        ]
+        if tone in ("plain", "polite"):
+            sections.append(f"tone={tone}")
+        if glossary:
+            glossary_lines = [f"{k} => {v}" for k, v in glossary.items() if k and v]
+            if glossary_lines:
+                sections.append("glossary:\n" + "\n".join(glossary_lines))
+        if surrounding_lines:
+            sections.append("context:\n" + "\n".join(surrounding_lines))
+        sections.append(sentence.strip())
+        prompt_text = "\n".join(sections) + "\n<|plamo:op|>output lang=Korean\n"
+
+        metadata: dict = {
+            "source_lang": "Japanese",
+            "target_lang": "Korean",
+            "tone": tone,
+        }
+        if surrounding_lines:
+            metadata["context"] = surrounding_lines
+        if glossary:
+            metadata["glossary"] = glossary
+
+        return {
+            "model": self._model,
+            "temperature": 0.1,
+            "messages": [{"role": "user", "content": prompt_text}],
+            "plamo_metadata": metadata,
+        }
+
+    def _post_plamo(self, payload: dict) -> str:
+        # OpenAI 호환 서버(llama.cpp)에 표준 필드만 전달
+        wire_payload = {
+            k: v for k, v in payload.items() if k != "plamo_metadata"
+        }
+        return post_openai_chat(self._base_url, self._api_key, wire_payload, self._timeout)
+
+    def translate(
+        self, sentence: str, *, narrative_context=None, bypass_cache: bool = False
+    ) -> str:
+        clean = (sentence or "").strip()
+        if not clean:
+            return ""
+        ns = f"plamo:{self._model}:{self._tone_mode}"
+        cache_key = _build_translate_cache_key(clean, narrative_context, namespace=ns)
+        if not bypass_cache:
+            cached = self._get_cached_text(cache_key)
+            if cached:
+                return cached
+        payload = self.build_plamo_payload(clean, narrative_context=narrative_context)
+        raw = self._post_plamo(payload)
+        res = sanitize_repetition_loop(strip_english_glosses(raw))
+        self._put_cached_text(cache_key, res)
+        return res
+
+    def analyze_text(
+        self, sentence: str, *, bypass_cache: bool = False, narrative_context=None
+    ) -> SceneAnalysis:
+        clean = (sentence or "").strip()
+        if not clean:
+            return SceneAnalysis()
+        cache_key = _build_scene_cache_key(clean, narrative_context)
+        if not bypass_cache:
+            cached = self._text_cache.get(cache_key)
+            if isinstance(cached, SceneAnalysis):
+                return cached
+        tr = self.translate(
+            clean, narrative_context=narrative_context, bypass_cache=bypass_cache
+        )
+        scene = SceneAnalysis(sentence=clean, translation=tr, morphs=[])
+        if tr:
+            self._text_cache.put(cache_key, scene)
+        return scene
+
+    def explain(self, word: str, sentence: str) -> str:
+        if self._general_explainer is not None:
+            return self._general_explainer.explain(word, sentence)
+        return ""
+
+    def explain_detail(self, word: str, sentence: str) -> str:
+        if self._general_explainer is not None:
+            return self._general_explainer.explain_detail(word, sentence)
+        return ""
+
+    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
+        if self._general_explainer is not None:
+            return self._general_explainer.prefetch_explanations(sentence, words)
+        return {}
+
+    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
+        if self._general_explainer is not None:
+            return self._general_explainer.get_cached_explanation(word, sentence)
+        return None
+
+    def get_cached_detail_explanation(self, word: str, sentence: str) -> str | None:
+        if self._general_explainer is not None:
+            return self._general_explainer.get_cached_detail_explanation(word, sentence)
+        return None
+
+    def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
+        if self._general_explainer is not None:
+            return self._general_explainer.refine_words_batch(items)
+        return {}
+
+
+class IndexTranslateLocalExplainer(_CachedTextExplainer):
+    """Index-Translate 옵션 슬롯 (32GB+ RAM 권장, 기본 비활성).
+
+    엄격한 역할 격리: 번역 전용 모델이므로 explain_detail / refine_words_batch 는
+    절대 Index-Translate 엔드포인트로 전송하지 않고 general_explainer 로만 라우팅한다.
+    """
+
+    prefer_ocr_before_translate: bool = True
+
+    def __init__(
+        self,
+        base_url: str = LOCAL_LLM_BASE_URL,
+        model: str = "index-translate-9b",
+        timeout_sec: float = LOCAL_TRANSLATE_TIMEOUT_SEC,
+        api_key: str = "local",
+        general_explainer: Explainer | None = None,
+    ):
+        super().__init__()
+        self._base_url = (base_url or LOCAL_LLM_BASE_URL).strip().rstrip("/")
+        self._model = (model or "index-translate-9b").strip()
+        self._timeout = max(1.0, float(timeout_sec))
+        self._api_key = (api_key or "local").strip()
+        self._general_explainer = general_explainer
+
+    def _call_text_llm(self, prompt: str, json_mode: bool = False) -> str:
+        payload = {
+            "model": self._model,
+            "temperature": 0.1,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
+
+    def translate(
+        self, sentence: str, *, narrative_context=None, bypass_cache: bool = False
+    ) -> str:
+        clean = (sentence or "").strip()
+        if not clean:
+            return ""
+        ns = f"index:{self._model}"
+        cache_key = _build_translate_cache_key(clean, narrative_context, namespace=ns)
+        if not bypass_cache:
+            cached = self._get_cached_text(cache_key)
+            if cached:
+                return cached
+        prompt = _inject_narrative_context(
+            TRANSLATE_PROMPT.format(sentence=clean), narrative_context
+        )
+        res = sanitize_repetition_loop(strip_english_glosses(self._call_text_llm(prompt)))
+        self._put_cached_text(cache_key, res)
+        return res
+
+    def analyze_text(
+        self, sentence: str, *, bypass_cache: bool = False, narrative_context=None
+    ) -> SceneAnalysis:
+        clean = (sentence or "").strip()
+        if not clean:
+            return SceneAnalysis()
+        tr = self.translate(
+            clean, narrative_context=narrative_context, bypass_cache=bypass_cache
+        )
+        return SceneAnalysis(sentence=clean, translation=tr, morphs=[])
+
+    def explain(self, word: str, sentence: str) -> str:
+        if self._general_explainer is not None:
+            return self._general_explainer.explain(word, sentence)
+        return ""
+
+    def explain_detail(self, word: str, sentence: str) -> str:
+        # 번역 전용 모델 호출 금지 — 범용 LLM 경로로 강제 격리
+        if self._general_explainer is not None:
+            return self._general_explainer.explain_detail(word, sentence)
+        return ""
+
+    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
+        if self._general_explainer is not None:
+            return self._general_explainer.prefetch_explanations(sentence, words)
+        return {}
+
+    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
+        if self._general_explainer is not None:
+            return self._general_explainer.get_cached_explanation(word, sentence)
+        return None
+
+    def get_cached_detail_explanation(self, word: str, sentence: str) -> str | None:
+        if self._general_explainer is not None:
+            return self._general_explainer.get_cached_detail_explanation(word, sentence)
+        return None
+
+    def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
+        # 번역 전용 모델 호출 금지 — 범용 LLM 경로로 강제 격리
+        if self._general_explainer is not None:
+            return self._general_explainer.refine_words_batch(items)
+        return {}
+
+
+class HybridTranslationExplainer(Explainer):
+    """로컬 번역기 + 품질 게이트 + 클라우드 범용 LLM 에스컬레이션 하이브리드 백엔드."""
+
+    prefer_ocr_before_translate: bool = True
+
+    def __init__(
+        self,
+        local_translator: Explainer,
+        cloud_explainer: Explainer | None = None,
+        quality_gate: TranslationQualityGate | None = None,
+    ):
+        self._local = local_translator
+        self._cloud = cloud_explainer
+        self._gate = quality_gate if quality_gate is not None else HeuristicQualityGate()
+        self._status_lock = threading.Lock()
+        self.last_escalated: bool = False
+        self.last_escalation_reasons: list[str] = []
+
+    def _set_escalation_status(self, escalated: bool, reasons: list[str]) -> None:
+        with self._status_lock:
+            self.last_escalated = escalated
+            self.last_escalation_reasons = list(reasons)
+
+    def _proper_nouns_from_context(self, narrative_context) -> list[tuple[str, str]]:
+        if narrative_context is None:
+            return []
+        glossary = (
+            narrative_context.get("glossary")
+            if isinstance(narrative_context, dict)
+            else getattr(narrative_context, "glossary", None)
+        ) or {}
+        pairs: list[tuple[str, str]] = []
+        if isinstance(glossary, dict):
+            for src_term, tgt_term in glossary.items():
+                s = str(src_term or "").strip()
+                t = str(tgt_term or "").strip()
+                if s and t and "→" not in s and "(" not in s:
+                    pair = (s, t)
+                    if pair not in pairs:
+                        pairs.append(pair)
+        return pairs
+
+    def _call_translate(
+        self, expl: Explainer, sentence: str, *, narrative_context=None, bypass_cache: bool = False
+    ) -> str:
+        if bypass_cache:
+            try:
+                return expl.translate(
+                    sentence, narrative_context=narrative_context, bypass_cache=True
+                )
+            except TypeError as exc:
+                if "bypass_cache" not in str(exc):
+                    raise
+        return expl.translate(sentence, narrative_context=narrative_context)
+
+    def translate(
+        self, sentence: str, *, narrative_context=None, bypass_cache: bool = False
+    ) -> str:
+        self._set_escalation_status(False, [])
+        local_tr = ""
+        try:
+            local_tr = self._call_translate(
+                self._local,
+                sentence,
+                narrative_context=narrative_context,
+                bypass_cache=bypass_cache,
+            )
+        except Exception as e:  # noqa: BLE001
+            reasons = [f"local_error:{type(e).__name__}"]
+            if self._cloud is not None:
+                self._set_escalation_status(True, reasons)
+                return self._call_translate(
+                    self._cloud,
+                    sentence,
+                    narrative_context=narrative_context,
+                    bypass_cache=bypass_cache,
+                )
+            self._set_escalation_status(False, reasons)
+            return ""
+
+        check = self._gate.evaluate(
+            sentence,
+            local_tr,
+            proper_nouns=self._proper_nouns_from_context(narrative_context),
+        )
+        if not check.passed and self._cloud is not None:
+            self._set_escalation_status(True, list(check.reasons))
+            return self._call_translate(
+                self._cloud,
+                sentence,
+                narrative_context=narrative_context,
+                bypass_cache=bypass_cache,
+            )
+        return local_tr
+
+    def analyze_text(
+        self, sentence: str, *, bypass_cache: bool = False, narrative_context=None
+    ) -> SceneAnalysis:
+        tr = self.translate(
+            sentence, narrative_context=narrative_context, bypass_cache=bypass_cache
+        )
+        return SceneAnalysis(sentence=(sentence or "").strip(), translation=tr, morphs=[])
+
+    def analyze_image(
+        self, image, *, bypass_cache: bool = False, narrative_context=None
+    ) -> SceneAnalysis:
+        if self._cloud is not None:
+            return self._cloud.analyze_image(
+                image, bypass_cache=bypass_cache, narrative_context=narrative_context
+            )
+        raise NotImplementedError("하이브리드 로컬 전용 모드에서는 비전 원샷 분석 미지원")
+
+    def analyze_image_stream(
+        self,
+        image,
+        on_partial=None,
+        *,
+        bypass_cache: bool = False,
+        narrative_context=None,
+    ) -> SceneAnalysis:
+        if self._cloud is not None:
+            return self._cloud.analyze_image_stream(
+                image,
+                on_partial=on_partial,
+                bypass_cache=bypass_cache,
+                narrative_context=narrative_context,
+            )
+        raise NotImplementedError("하이브리드 로컬 전용 모드에서는 비전 스트림 분석 미지원")
+
+    def explain(self, word: str, sentence: str) -> str:
+        if self._cloud is not None:
+            return self._cloud.explain(word, sentence)
+        return self._local.explain(word, sentence)
+
+    def explain_detail(self, word: str, sentence: str) -> str:
+        if self._cloud is not None:
+            return self._cloud.explain_detail(word, sentence)
+        return self._local.explain_detail(word, sentence)
+
+    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
+        if self._cloud is not None:
+            return self._cloud.prefetch_explanations(sentence, words)
+        return {}
+
+    def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
+        if self._cloud is not None:
+            return self._cloud.refine_words_batch(items)
+        return self._local.refine_words_batch(items)
+
+    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
+        if self._cloud is not None:
+            return self._cloud.get_cached_explanation(word, sentence)
+        return None
+
+    def get_cached_detail_explanation(self, word: str, sentence: str) -> str | None:
+        if self._cloud is not None:
+            return self._cloud.get_cached_detail_explanation(word, sentence)
+        return None
+
+    def enable_persistent_cache(self, db_path: Path | str):
+        # Hybrid 모드에서는 검증 전 로컬 번역이 공유 캐시에 저장되지 않도록 클라우드에만 연결한다.
+        if self._cloud is not None:
+            fn = getattr(self._cloud, "enable_persistent_cache", None)
+            if callable(fn):
+                return fn(db_path)
+        fn = getattr(self._local, "enable_persistent_cache", None)
+        if callable(fn):
+            return fn(db_path)
+        return None
+
+
 def _is_quota_error(e: Exception) -> bool:
     code = getattr(e, "code", None)
     msg = str(e).upper()
@@ -1555,7 +2264,7 @@ def _is_auth_error(e: Exception) -> bool:
 
 
 def build_explainer() -> Explainer | None:
-    """환경변수의 키로 Explainer 구성 (Gemini 우선 또는 LLM_BACKEND 설정에 따름)."""
+    """환경변수의 키 및 TRANSLATION_PROVIDER 설정으로 Explainer 구성."""
 
     def _attach_cache(expl):
         if expl is not None:
@@ -1584,6 +2293,14 @@ def build_explainer() -> Explainer | None:
             return None
 
     backend_pref = os.environ.get("LLM_BACKEND", LLM_BACKEND).strip().lower()
+    provider = os.environ.get("TRANSLATION_PROVIDER", TRANSLATION_PROVIDER).strip().lower()
+    local_base = os.environ.get("LOCAL_LLM_BASE_URL", LOCAL_LLM_BASE_URL).strip()
+    local_model = os.environ.get("LOCAL_TRANSLATE_MODEL", LOCAL_TRANSLATE_MODEL).strip()
+    local_tone = os.environ.get("LOCAL_TONE_MODE", LOCAL_TONE_MODE).strip().lower()
+    gate_enabled = os.environ.get("QUALITY_GATE_ENABLED", str(QUALITY_GATE_ENABLED)).strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
     gemini_free = _make_gemini(os.environ.get("GEMINI_API_KEY"))
     gemini_paid = _make_gemini(os.environ.get("GEMINI_API_KEY_PAID"))
     gemini_exp: Explainer | None = (
@@ -1596,10 +2313,53 @@ def build_explainer() -> Explainer | None:
     openai_exp = _make_openai(os.environ.get("OPENAI_API_KEY"))
 
     if backend_pref == "openai":
-        return openai_exp or gemini_exp
-    if backend_pref == "gemini":
-        return gemini_exp or openai_exp
+        cloud_exp: Explainer | None = openai_exp or gemini_exp
+    elif backend_pref == "gemini":
+        cloud_exp = gemini_exp or openai_exp
+    elif gemini_exp and openai_exp:
+        cloud_exp = GeminiFallbackExplainer(gemini_exp, openai_exp)
+    else:
+        cloud_exp = gemini_exp or openai_exp
 
-    if gemini_exp and openai_exp:
-        return GeminiFallbackExplainer(gemini_exp, openai_exp)
-    return gemini_exp or openai_exp
+    if provider == "local_plamo":
+        return _attach_cache(
+            PLaMoLocalExplainer(
+                base_url=local_base,
+                model=local_model,
+                tone_mode=local_tone,
+                general_explainer=cloud_exp,
+            )
+        )
+    if provider == "local_index":
+        index_model = os.environ.get("LOCAL_TRANSLATE_MODEL", "").strip() or "index-translate-9b"
+        return _attach_cache(
+            IndexTranslateLocalExplainer(
+                base_url=local_base,
+                model=index_model,
+                general_explainer=cloud_exp,
+            )
+        )
+    if provider == "hybrid":
+        local_exp = PLaMoLocalExplainer(
+            base_url=local_base,
+            model=local_model,
+            tone_mode=local_tone,
+            general_explainer=cloud_exp,
+        )
+        if cloud_exp is None:
+            return _attach_cache(local_exp)
+        gate = HeuristicQualityGate() if gate_enabled else _AlwaysPassGate()
+        return HybridTranslationExplainer(local_exp, cloud_exp, quality_gate=gate)
+
+    return cloud_exp
+
+
+class _AlwaysPassGate(TranslationQualityGate):
+    def evaluate(
+        self,
+        source: str,
+        translation: str,
+        *,
+        proper_nouns: list[str] | None = None,
+    ) -> QualityCheckResult:
+        return QualityCheckResult(passed=bool((translation or "").strip()), score=1.0)

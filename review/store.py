@@ -11,13 +11,16 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import html
 import json
 import sqlite3
 import threading
+import time
 import urllib.request
+import uuid
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from config import APP_DIR
@@ -46,7 +49,28 @@ CREATE TABLE IF NOT EXISTS saved_words (
   srs_reps     INTEGER DEFAULT 0,
   srs_lapses   INTEGER DEFAULT 0,
   jlpt         TEXT DEFAULT '',
-  refined      INTEGER DEFAULT 0
+  refined      INTEGER DEFAULT 0,
+  sync_id      TEXT UNIQUE,
+  updated_at   TEXT DEFAULT '',
+  deleted_at   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS review_logs (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  sync_id            TEXT UNIQUE,
+  card_id            INTEGER NOT NULL,
+  card_sync_id       TEXT NOT NULL DEFAULT '',
+  reviewed_at_ms     INTEGER NOT NULL,
+  rating             INTEGER NOT NULL,
+  elapsed_days       REAL DEFAULT 0.0,
+  scheduled_days     INTEGER DEFAULT 0,
+  answer_time_ms     INTEGER DEFAULT 0,
+  grade_time_ms      INTEGER DEFAULT 0,
+  daily_review_count INTEGER DEFAULT 0,
+  daily_new_count    INTEGER DEFAULT 0,
+  sibling_group_id   TEXT DEFAULT '',
+  updated_at         TEXT NOT NULL,
+  deleted_at         TEXT
 );
 """
 
@@ -58,6 +82,9 @@ _SRS_COLUMNS = [
     ("srs_lapses", "INTEGER DEFAULT 0"),
     ("jlpt", "TEXT DEFAULT ''"),
     ("refined", "INTEGER DEFAULT 0"),
+    ("sync_id", "TEXT"),
+    ("updated_at", "TEXT DEFAULT ''"),
+    ("deleted_at", "TEXT"),
 ]
 
 _ALLOWED_ORDERS = {
@@ -85,6 +112,25 @@ class Saved:
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def compute_sibling_group_id(context: str = "", lemma: str = "") -> str:
+    """동일 출처 문장 또는 동일 핵심 한자를 공유하는 형제 카드 식별자 생성."""
+    ctx_first = (context or "").strip().splitlines()[0].strip() if (context or "").strip() else ""
+    if ctx_first:
+        return "ctx:" + hashlib.sha256(ctx_first.encode("utf-8")).hexdigest()[:12]
+    kanji_chars = sorted(
+        {ch for ch in (lemma or "") if "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf"}
+    )
+    if kanji_chars:
+        return "kanji:" + hashlib.sha256("".join(kanji_chars).encode("utf-8")).hexdigest()[:12]
+    if lemma and lemma.strip():
+        return "lemma:" + hashlib.sha256(lemma.strip().encode("utf-8")).hexdigest()[:12]
+    return ""
 
 
 _MAX_CONTEXTS = 3
@@ -184,6 +230,61 @@ class VocabStore:
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_saved_words_jlpt ON saved_words(jlpt)"
         )
+        missing_words = self.conn.execute(
+            "SELECT id FROM saved_words WHERE sync_id IS NULL OR sync_id = ''"
+        ).fetchall()
+        for r in missing_words:
+            self.conn.execute(
+                "UPDATE saved_words SET sync_id = ? WHERE id = ?",
+                (str(uuid.uuid4()), r["id"]),
+            )
+        missing_updated = self.conn.execute(
+            "SELECT id FROM saved_words WHERE updated_at IS NULL OR updated_at = '' ORDER BY id ASC"
+        ).fetchall()
+        base_dt = datetime.now(timezone.utc)
+        for i, r in enumerate(missing_updated):
+            ts_str = (
+                (base_dt + timedelta(milliseconds=i))
+                .isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z")
+            )
+            self.conn.execute(
+                "UPDATE saved_words SET updated_at = ? WHERE id = ?",
+                (ts_str, r["id"]),
+            )
+        rl_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(review_logs)")}
+        if "card_sync_id" not in rl_cols:
+            self.conn.execute(
+                "ALTER TABLE review_logs ADD COLUMN card_sync_id TEXT NOT NULL DEFAULT ''"
+            )
+        self.conn.execute(
+            """
+            UPDATE review_logs
+            SET card_sync_id = COALESCE(
+                (SELECT sw.sync_id FROM saved_words sw WHERE sw.id = review_logs.card_id),
+                ''
+            )
+            WHERE card_sync_id IS NULL OR card_sync_id = ''
+            """
+        )
+        self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_words_sync_id ON saved_words(sync_id)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_saved_words_updated_at ON saved_words(updated_at)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_review_logs_card_id ON review_logs(card_id)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_review_logs_card_sync_id ON review_logs(card_sync_id)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_review_logs_reviewed_at ON review_logs(reviewed_at_ms)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_review_logs_updated_at ON review_logs(updated_at)"
+        )
         self.conn.commit()
 
     def save(self, e: Saved) -> None:
@@ -193,18 +294,24 @@ class VocabStore:
             raise ValueError("lemma must not be empty")
         surface = (e.surface or "").strip() or lemma
         now = _now()
+        now_utc = _utc_now_iso()
         jlpt_val = _normalize_jlpt(getattr(e, "jlpt", ""), default="")
         incoming_exp = (e.explanation or "").strip()
         with self._lock:
             row = self.conn.execute(
-                "SELECT context, explanation FROM saved_words WHERE lemma = ?", (lemma,)
+                "SELECT context, explanation, deleted_at FROM saved_words WHERE lemma = ?", (lemma,)
             ).fetchone()
+            was_deleted = row is not None and row["deleted_at"] is not None
             merged_context = (
-                _merge_contexts(row["context"] or "", e.context or "")
-                if row is not None
-                else (e.context or "").strip()
+                (e.context or "").strip()
+                if was_deleted
+                else (
+                    _merge_contexts(row["context"] or "", e.context or "")
+                    if row is not None
+                    else (e.context or "").strip()
+                )
             )
-            if row is not None:
+            if row is not None and not was_deleted:
                 existing_exp = (row["explanation"] or "").strip()
                 if not incoming_exp or (
                     _is_structured_explanation(existing_exp)
@@ -219,23 +326,48 @@ class VocabStore:
             self.conn.execute(
                 """
                 INSERT INTO saved_words
-                    (lemma, surface, reading, pos, gloss, explanation, context, first_seen, last_seen, jlpt, refined)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (lemma, surface, reading, pos, gloss, explanation, context,
+                     first_seen, last_seen, jlpt, refined, sync_id, updated_at, deleted_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(lemma) DO UPDATE SET
-                    seen_count  = seen_count + 1,
-                    last_seen   = excluded.last_seen,
-                    gloss       = CASE WHEN COALESCE(saved_words.gloss, '') = ''
-                                       THEN excluded.gloss ELSE saved_words.gloss END,
-                    explanation = CASE WHEN excluded.explanation != ''
-                                       THEN excluded.explanation ELSE saved_words.explanation END,
-                    reading     = CASE WHEN COALESCE(saved_words.reading, '') = ''
-                                       THEN excluded.reading ELSE saved_words.reading END,
-                    context     = CASE WHEN excluded.context != ''
-                                       THEN excluded.context ELSE saved_words.context END,
-                    jlpt        = CASE WHEN COALESCE(saved_words.jlpt, '') = ''
-                                       THEN excluded.jlpt ELSE saved_words.jlpt END,
-                    refined     = CASE WHEN COALESCE(saved_words.refined, 0) = 1 OR excluded.refined = 1
-                                       THEN 1 ELSE 0 END
+                    surface      = CASE WHEN saved_words.deleted_at IS NOT NULL
+                                        THEN excluded.surface ELSE saved_words.surface END,
+                    pos          = CASE WHEN saved_words.deleted_at IS NOT NULL
+                                        THEN excluded.pos ELSE saved_words.pos END,
+                    seen_count   = CASE WHEN saved_words.deleted_at IS NOT NULL
+                                        THEN 1 ELSE seen_count + 1 END,
+                    first_seen   = CASE WHEN saved_words.deleted_at IS NOT NULL
+                                        THEN excluded.first_seen ELSE saved_words.first_seen END,
+                    last_seen    = excluded.last_seen,
+                    starred      = CASE WHEN saved_words.deleted_at IS NOT NULL
+                                        THEN 0 ELSE saved_words.starred END,
+                    srs_due      = CASE WHEN saved_words.deleted_at IS NOT NULL
+                                        THEN NULL ELSE saved_words.srs_due END,
+                    srs_interval = CASE WHEN saved_words.deleted_at IS NOT NULL
+                                        THEN 0 ELSE saved_words.srs_interval END,
+                    srs_ease     = CASE WHEN saved_words.deleted_at IS NOT NULL
+                                        THEN 2.5 ELSE saved_words.srs_ease END,
+                    srs_reps     = CASE WHEN saved_words.deleted_at IS NOT NULL
+                                        THEN 0 ELSE saved_words.srs_reps END,
+                    srs_lapses   = CASE WHEN saved_words.deleted_at IS NOT NULL
+                                        THEN 0 ELSE saved_words.srs_lapses END,
+                    gloss        = CASE WHEN saved_words.deleted_at IS NOT NULL OR COALESCE(saved_words.gloss, '') = ''
+                                        THEN excluded.gloss ELSE saved_words.gloss END,
+                    explanation  = CASE WHEN saved_words.deleted_at IS NOT NULL OR excluded.explanation != ''
+                                        THEN excluded.explanation ELSE saved_words.explanation END,
+                    reading      = CASE WHEN saved_words.deleted_at IS NOT NULL OR COALESCE(saved_words.reading, '') = ''
+                                        THEN excluded.reading ELSE saved_words.reading END,
+                    context      = CASE WHEN saved_words.deleted_at IS NOT NULL OR excluded.context != ''
+                                        THEN excluded.context ELSE saved_words.context END,
+                    jlpt         = CASE WHEN saved_words.deleted_at IS NOT NULL OR COALESCE(saved_words.jlpt, '') = ''
+                                        THEN excluded.jlpt ELSE saved_words.jlpt END,
+                    refined      = CASE WHEN saved_words.deleted_at IS NOT NULL
+                                        THEN excluded.refined
+                                        WHEN COALESCE(saved_words.refined, 0) = 1 OR excluded.refined = 1
+                                        THEN 1 ELSE 0 END,
+                    sync_id      = COALESCE(NULLIF(saved_words.sync_id, ''), excluded.sync_id),
+                    updated_at   = excluded.updated_at,
+                    deleted_at   = NULL
                 """,
                 (
                     lemma,
@@ -249,6 +381,8 @@ class VocabStore:
                     now,
                     jlpt_val,
                     is_refined,
+                    str(uuid.uuid4()),
+                    now_utc,
                 ),
             )
             self.conn.commit()
@@ -261,14 +395,16 @@ class VocabStore:
             return False
         with self._lock:
             row = self.conn.execute(
-                "SELECT 1 FROM saved_words WHERE lemma = ? LIMIT 1", (clean,)
+                "SELECT 1 FROM saved_words WHERE lemma = ? AND deleted_at IS NULL LIMIT 1", (clean,)
             ).fetchone()
             return row is not None
 
     def get_saved_lemmas(self) -> set[str]:
         """단어장에 등록된 모든 lemma 집합 반환 (오버레이 ★ 배지 표시용)."""
         with self._lock:
-            rows = self.conn.execute("SELECT lemma FROM saved_words").fetchall()
+            rows = self.conn.execute(
+                "SELECT lemma FROM saved_words WHERE deleted_at IS NULL"
+            ).fetchall()
             return {r["lemma"] for r in rows if r["lemma"]}
 
     def update_word(
@@ -302,6 +438,8 @@ class VocabStore:
                 updates.append("refined = 1")
         if not updates:
             return
+        updates.append("updated_at = ?")
+        params.append(_utc_now_iso())
         params.append(row_id)
         with self._lock:
             self.conn.execute(
@@ -316,10 +454,10 @@ class VocabStore:
         clean_exp = (explanation or "").strip()
         with self._lock:
             self.conn.execute(
-                "UPDATE saved_words SET jlpt = ?, refined = 1, "
+                "UPDATE saved_words SET jlpt = ?, refined = 1, updated_at = ?, "
                 "explanation = CASE WHEN ? != '' THEN ? ELSE COALESCE(explanation, '') END "
                 "WHERE id = ?",
-                (norm_jlpt, clean_exp, clean_exp, row_id),
+                (norm_jlpt, _utc_now_iso(), clean_exp, clean_exp, row_id),
             )
             self.conn.commit()
 
@@ -332,10 +470,10 @@ class VocabStore:
         clean_exp = (explanation or "").strip()
         with self._lock:
             cur = self.conn.execute(
-                "UPDATE saved_words SET jlpt = ?, refined = 1, "
+                "UPDATE saved_words SET jlpt = ?, refined = 1, updated_at = ?, "
                 "explanation = CASE WHEN ? != '' THEN ? ELSE COALESCE(explanation, '') END "
-                "WHERE lemma = ?",
-                (norm_jlpt, clean_exp, clean_exp, clean_lemma),
+                "WHERE lemma = ? AND deleted_at IS NULL",
+                (norm_jlpt, _utc_now_iso(), clean_exp, clean_exp, clean_lemma),
             )
             self.conn.commit()
             return cur.rowcount > 0
@@ -345,11 +483,12 @@ class VocabStore:
         with self._lock:
             sql = (
                 "SELECT * FROM saved_words "
-                "WHERE COALESCE(jlpt, '') = '' "
-                "   OR (COALESCE(refined, 0) = 0 "
-                "       AND COALESCE(explanation, '') NOT LIKE '%[핵심]%' "
-                "       AND COALESCE(explanation, '') NOT LIKE '%[문맥]%' "
-                "       AND COALESCE(explanation, '') NOT LIKE '%[한자]%') "
+                "WHERE deleted_at IS NULL "
+                "  AND (COALESCE(jlpt, '') = '' "
+                "       OR (COALESCE(refined, 0) = 0 "
+                "           AND COALESCE(explanation, '') NOT LIKE '%[핵심]%' "
+                "           AND COALESCE(explanation, '') NOT LIKE '%[문맥]%' "
+                "           AND COALESCE(explanation, '') NOT LIKE '%[한자]%')) "
                 "ORDER BY last_seen DESC"
             )
             if limit > 0:
@@ -364,7 +503,7 @@ class VocabStore:
         jlpt_filter: str | None = None,
     ) -> list[sqlite3.Row]:
         safe_order = _ALLOWED_ORDERS.get(order, _ALLOWED_ORDERS["last_seen DESC"])
-        conditions: list[str] = []
+        conditions: list[str] = ["deleted_at IS NULL"]
         params: list = []
 
         if starred_only:
@@ -393,8 +532,9 @@ class VocabStore:
         escaped_q = (q or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         like = f"%{escaped_q}%"
         conditions: list[str] = [
+            "deleted_at IS NULL",
             "(lemma LIKE ? ESCAPE '\\' OR surface LIKE ? ESCAPE '\\' OR reading LIKE ? ESCAPE '\\' "
-            "OR gloss LIKE ? ESCAPE '\\' OR explanation LIKE ? ESCAPE '\\' OR context LIKE ? ESCAPE '\\')"
+            "OR gloss LIKE ? ESCAPE '\\' OR explanation LIKE ? ESCAPE '\\' OR context LIKE ? ESCAPE '\\')",
         ]
         params: list = [like, like, like, like, like, like]
 
@@ -417,27 +557,36 @@ class VocabStore:
 
 
     def delete(self, row_id: int) -> None:
+        """소프트 삭제(Supabase LWW 동기화 호환): deleted_at 및 updated_at 기록."""
+        now_utc = _utc_now_iso()
         with self._lock:
-            self.conn.execute("DELETE FROM saved_words WHERE id = ?", (row_id,))
+            self.conn.execute(
+                "UPDATE saved_words SET deleted_at = ?, updated_at = ? WHERE id = ?",
+                (now_utc, now_utc, row_id),
+            )
             self.conn.commit()
 
     def set_star(self, row_id: int, starred: bool) -> None:
         with self._lock:
             self.conn.execute(
-                "UPDATE saved_words SET starred = ? WHERE id = ?", (int(starred), row_id)
+                "UPDATE saved_words SET starred = ?, updated_at = ? WHERE id = ?",
+                (int(starred), _utc_now_iso(), row_id),
             )
             self.conn.commit()
 
     def count(self) -> int:
         with self._lock:
-            return self.conn.execute("SELECT COUNT(*) FROM saved_words").fetchone()[0]
+            return self.conn.execute(
+                "SELECT COUNT(*) FROM saved_words WHERE deleted_at IS NULL"
+            ).fetchone()[0]
 
     # ---------- SRS 복습 ----------
     def due_cards(self, limit: int | None = None, now: str | None = None) -> list[sqlite3.Row]:
         """복습 대상 카드: srs_due 가 NULL(신규) 이거나 now 이하."""
         now = (now or date.today().isoformat()).strip()[:10]
         sql = (
-            "SELECT * FROM saved_words WHERE srs_due IS NULL OR srs_due <= ? "
+            "SELECT * FROM saved_words "
+            "WHERE deleted_at IS NULL AND (srs_due IS NULL OR srs_due <= ?) "
             "ORDER BY (srs_due IS NULL) DESC, srs_due ASC, last_seen DESC"
         )
         params: tuple = (now,)
@@ -452,7 +601,8 @@ class VocabStore:
         now = (now or date.today().isoformat()).strip()[:10]
         with self._lock:
             return self.conn.execute(
-                "SELECT COUNT(*) FROM saved_words WHERE srs_due IS NULL OR srs_due <= ?",
+                "SELECT COUNT(*) FROM saved_words "
+                "WHERE deleted_at IS NULL AND (srs_due IS NULL OR srs_due <= ?)",
                 (now,),
             ).fetchone()[0]
 
@@ -464,10 +614,103 @@ class VocabStore:
         with self._lock:
             self.conn.execute(
                 "UPDATE saved_words SET srs_due=?, srs_interval=?, srs_ease=?, "
-                "srs_reps=?, srs_lapses=? WHERE id=?",
-                (clean_due, interval, ease, reps, lapses, row_id),
+                "srs_reps=?, srs_lapses=?, updated_at=? WHERE id=?",
+                (clean_due, interval, ease, reps, lapses, _utc_now_iso(), row_id),
             )
             self.conn.commit()
+
+    def get_daily_review_counts(self, today: date | None = None) -> tuple[int, int]:
+        """당일 누적 (복습 로그 수, 신규 카드 복습 수) 반환."""
+        d = today or date.today()
+        next_d = d + timedelta(days=1)
+        start_ms = int(datetime(d.year, d.month, d.day).timestamp() * 1000)
+        end_ms = int(datetime(next_d.year, next_d.month, next_d.day).timestamp() * 1000)
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS rev_cnt,
+                    COALESCE(MAX(daily_new_count), 0) AS max_new
+                FROM review_logs
+                WHERE reviewed_at_ms >= ? AND reviewed_at_ms < ? AND deleted_at IS NULL
+                """,
+                (start_ms, end_ms),
+            ).fetchone()
+            return int(row["rev_cnt"] or 0), int(row["max_new"] or 0)
+
+    def log_review(
+        self,
+        card_id: int,
+        rating: int,
+        *,
+        reviewed_at_ms: int | None = None,
+        elapsed_days: float = 0.0,
+        scheduled_days: int = 0,
+        answer_time_ms: int = 0,
+        grade_time_ms: int = 0,
+        daily_review_count: int | None = None,
+        daily_new_count: int | None = None,
+        sibling_group_id: str = "",
+        is_new_card: bool = False,
+        today: date | None = None,
+    ) -> int:
+        """차세대 신경망 SRS(RWKV-P / RWKV-Curve / FSRS-7) 학습용 정밀 복습 로그 저장."""
+        ts_ms = int(reviewed_at_ms) if reviewed_at_ms is not None else int(time.time() * 1000)
+        effective_today = today if today is not None else datetime.fromtimestamp(ts_ms / 1000.0).date()
+        now_utc = _utc_now_iso()
+        with self._lock:
+            sw_row = self.conn.execute(
+                "SELECT sync_id FROM saved_words WHERE id = ? LIMIT 1",
+                (int(card_id),),
+            ).fetchone()
+            card_sync_id = str(sw_row["sync_id"] or "") if sw_row is not None else ""
+            if daily_review_count is None or daily_new_count is None:
+                cur_rev, cur_new = self.get_daily_review_counts(today=effective_today)
+                if daily_review_count is None:
+                    daily_review_count = cur_rev + 1
+                if daily_new_count is None:
+                    daily_new_count = cur_new + (1 if is_new_card else 0)
+            cur = self.conn.execute(
+                """
+                INSERT INTO review_logs
+                    (sync_id, card_id, card_sync_id, reviewed_at_ms, rating, elapsed_days,
+                     scheduled_days, answer_time_ms, grade_time_ms, daily_review_count,
+                     daily_new_count, sibling_group_id, updated_at, deleted_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    int(card_id),
+                    card_sync_id,
+                    ts_ms,
+                    int(rating),
+                    float(elapsed_days),
+                    int(scheduled_days),
+                    max(0, int(answer_time_ms)),
+                    max(0, int(grade_time_ms)),
+                    int(daily_review_count),
+                    int(daily_new_count),
+                    (sibling_group_id or "").strip(),
+                    now_utc,
+                ),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def get_review_logs(self, card_id: int | None = None, limit: int = 100) -> list[sqlite3.Row]:
+        """복습 로그 조회 (최신순)."""
+        conditions = ["deleted_at IS NULL"]
+        params: list = []
+        if card_id is not None:
+            conditions.append("card_id = ?")
+            params.append(int(card_id))
+        params.append(int(limit))
+        sql = (
+            f"SELECT * FROM review_logs WHERE {' AND '.join(conditions)} "
+            "ORDER BY reviewed_at_ms DESC, id DESC LIMIT ?"
+        )
+        with self._lock:
+            return self.conn.execute(sql, tuple(params)).fetchall()
 
     def export_csv(self, path: Path | str) -> int:
         rows = self.all(order="first_seen ASC")
@@ -522,7 +765,7 @@ class VocabStore:
     def get_by_id(self, row_id: int) -> sqlite3.Row | None:
         with self._lock:
             return self.conn.execute(
-                "SELECT * FROM saved_words WHERE id=?", (row_id,)
+                "SELECT * FROM saved_words WHERE id=? AND deleted_at IS NULL", (row_id,)
             ).fetchone()
 
     def get_study_stats(self, now: str | None = None) -> dict[str, int]:
@@ -538,6 +781,7 @@ class VocabStore:
                     COALESCE(SUM(CASE WHEN COALESCE(srs_lapses, 0) >= ? THEN 1 ELSE 0 END), 0) AS leeches,
                     COALESCE(SUM(CASE WHEN COALESCE(srs_interval, 0) >= 21 THEN 1 ELSE 0 END), 0) AS mastered
                 FROM saved_words
+                WHERE deleted_at IS NULL
                 """,
                 (now, LEECH_LAPSE_THRESHOLD),
             ).fetchone()

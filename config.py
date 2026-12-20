@@ -128,3 +128,61 @@ def _env_media_resolution(
 
 # Gemini 비전 파트 media_resolution (허용값: low / medium / high, 기본 medium)
 VISION_MEDIA_RESOLUTION = _env_media_resolution()
+
+
+def _env_choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
+    val = os.environ.get(name, default).strip().lower()
+    return val if val in allowed else default
+
+
+# =====================================================================
+# 갤북4 프로 16인치 최적화 고도화 플래그 (모두 독립 제어 및 안전 폴백)
+# =====================================================================
+
+# 1. SQLite FTS5 + Bi-Temporal 장기 서사 메모리
+NARRATIVE_MEMORY_ENABLED = _env_bool("NARRATIVE_MEMORY_ENABLED", True)
+NARRATIVE_WINDOW_TURNS = max(1, _env_int("NARRATIVE_WINDOW_TURNS", 5))
+NARRATIVE_REFRESH_INTERVAL = max(1, _env_int("NARRATIVE_REFRESH_INTERVAL", 50))
+NARRATIVE_GAME_TITLE = os.environ.get("NARRATIVE_GAME_TITLE", "default").strip() or "default"
+
+# 2. 경량 하이브리드 & 로컬 번역 라우팅
+VALID_TRANSLATION_PROVIDERS = ("gemini", "local_plamo", "local_index", "hybrid")
+TRANSLATION_PROVIDER = _env_choice(
+    "TRANSLATION_PROVIDER", "gemini", VALID_TRANSLATION_PROVIDERS
+)
+LOCAL_LLM_BASE_URL = (
+    os.environ.get("LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1").strip().rstrip("/")
+    or "http://127.0.0.1:8080/v1"
+)
+LOCAL_TRANSLATE_MODEL = (
+    os.environ.get("LOCAL_TRANSLATE_MODEL", "plamo-3-translate-2b").strip()
+    or "plamo-3-translate-2b"
+)
+VALID_LOCAL_TONE_MODES = ("auto", "plain", "polite")
+LOCAL_TONE_MODE = _env_choice("LOCAL_TONE_MODE", "auto", VALID_LOCAL_TONE_MODES)
+LOCAL_TRANSLATE_TIMEOUT_SEC = max(1.0, _env_float("LOCAL_TRANSLATE_TIMEOUT_SEC", 15.0))
+QUALITY_GATE_ENABLED = _env_bool("QUALITY_GATE_ENABLED", True)
+
+# 3. 초경량 CPU ONNX 임베딩(ruri-v3-30m) 다의어 해소(WSD) 및 SRS 의미 군집 분산
+WSD_ENABLED = _env_bool("WSD_ENABLED", True)
+WSD_ONNX_MODEL_PATH = os.environ.get("WSD_ONNX_MODEL_PATH", "").strip()
+WSD_ONNX_THREADS = max(1, min(4, _env_int("WSD_ONNX_THREADS", 4)))
+SEMANTIC_BURY_ENABLED = _env_bool("SEMANTIC_BURY_ENABLED", True)
+SEMANTIC_BURY_THRESHOLD = max(0.0, min(1.0, _env_float("SEMANTIC_BURY_THRESHOLD", 0.75)))
+
+# 4. OLED HDR 톤매핑 · 저전력 자동 감시 · OCR 벤치마크
+VALID_HDR_TONEMAP_MODES = ("auto", "off")
+HDR_TONEMAP_MODE = _env_choice("HDR_TONEMAP_MODE", "auto", VALID_HDR_TONEMAP_MODES)
+AUTO_WATCH_INTERVAL_MS = max(500, _env_int("AUTO_WATCH_INTERVAL_MS", 1500))
+AUTO_WATCH_STABLE_FRAMES = max(1, _env_int("AUTO_WATCH_STABLE_FRAMES", 2))
+STOCKMARK_OCR_BASE_URL = (
+    os.environ.get("STOCKMARK_OCR_BASE_URL", "http://127.0.0.1:8081/v1").strip().rstrip("/")
+    or "http://127.0.0.1:8081/v1"
+)
+
+# 5. Supabase 클라우드 DB 동기화 (Local-First, 기본 비활성)
+SUPABASE_SYNC_ENABLED = _env_bool("SUPABASE_SYNC_ENABLED", False)
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "").strip()
+SUPABASE_USER_ID = os.environ.get("SUPABASE_USER_ID", "").strip()
+SUPABASE_SYNC_INTERVAL_SEC = max(10, _env_int("SUPABASE_SYNC_INTERVAL_SEC", 300))

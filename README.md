@@ -93,3 +93,5 @@ pyinstaller build.spec --noconfirm
 ## 라이선스 / 출처
 - 코드: **MIT** (see [LICENSE](LICENSE))
 - 사전 데이터 **JMdict / KANJIDIC2**: © [Electronic Dictionary Research and Development Group (EDRDG)](https://www.edrdg.org/), **CC BY-SA 4.0**. 빌드 스크립트로 받아 쓰며 레포에 데이터 동봉하지 않음.
+- 로컬 번역 옵션: **Built with PLaMo** (`PLaMo 3 Translate 2B` ~1.8GB GGUF, `TRANSLATION_PROVIDER=local_plamo` 또는 `hybrid`).
+  - Galaxy Book 4 Pro 16인치(Meteor Lake Intel Arc iGPU) 권장 실행: `llama-server -m plamo-3-translate-2b-Q4_K_M.gguf --ngl 99 -c 2048 --port 8080` (Vulkan iGPU 사용 시 CPU 대비 긴 프롬프트 TTFT ~5.5배 향상).

@@ -34,6 +34,7 @@ from dictionary.lookup import format_kanji_breakdown
 from morph.tokenizer import format_inline_furigana, get_lemma_reading, merge_morphemes
 from review.card import parse_card_explanation
 from review.store import Saved
+from ui.controller import OverlayController, filter_display_morphs, is_detailed_explanation
 
 _PUNCT_POS = {"補助記号", "記号", "空白"}
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -318,6 +319,7 @@ class Overlay(QWidget):
         self._history: list[dict] = []              # 최근 캡처 히스토리 (최대 10개)
         self._history_idx: int = -1
         self._max_history: int = 10
+        self._controller = OverlayController(max_history=self._max_history)
 
         self._llm_sig = _LlmSignal()
         self._llm_sig.done.connect(self._on_llm_done)
@@ -554,13 +556,50 @@ class Overlay(QWidget):
         self._inflight_keys: set[str] = set()
         self.setStyleSheet(_STYLE)
 
+    def _sync_controller_state(self) -> None:
+        st = self._controller.state
+        self._sentence = st.sentence
+        self._partial_sentence = st.partial_sentence
+        self._stream_chips_sentence = st.stream_chips_sentence
+        self._is_loading = st.is_loading
+        self._cancelled = st.cancelled
+        self._current_morphs = st.current_morphs
+        self._history = st.history
+        self._history_idx = st.history_idx
+        self._show_furigana = st.show_furigana
+        self._auto_watch = st.auto_watch
+
+    def _apply_noactivate_style(self) -> None:
+        """Windows 외부 비침투 오버레이 유지: 포커스 미탈취(WS_EX_NOACTIVATE) 보조 적용."""
+        import sys
+
+        if sys.platform != "win32" or not hasattr(self, "winId"):
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            GWL_EXSTYLE = -20
+            WS_EX_NOACTIVATE = 0x08000000
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            user32.SetWindowLongW.restype = ctypes.c_long
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if not (ex_style & WS_EX_NOACTIVATE):
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_NOACTIVATE)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
     # ---------- 로딩 및 결과 표시 ----------
     def show_loading(self, rect: QRect) -> None:
         """캡처 완료 직후(0.1s) 캡처 위치에 로딩 오버레이 창을 즉시 표시."""
-        self._is_loading = True
-        self._cancelled = False
-        self._partial_sentence = ""
-        self._stream_chips_sentence = ""
+        self._controller.begin_loading()
+        self._sync_controller_state()
         self._last_anchor_rect = rect
         self._title_bar.show()
         self._text.setText("<span style='color:#7aa2f7;font-size:18px;'>⚡ <b>인식 및 번역 중…</b></span>")
@@ -584,13 +623,10 @@ class Overlay(QWidget):
 
     def show_sentence_chips(self, text: str, morphs: list, rect: QRect) -> None:
         """2단계 스트리밍 1단계: 번역 스트리밍 중 원문 + 로컬 단어 칩을 즉시 렌더링."""
-        if self._cancelled or not (text or "").strip():
+        self._controller.state.cancelled = self._cancelled
+        if not self._controller.apply_sentence_chips(text, morphs):
             return
-        self._is_loading = False
-        self._partial_sentence = text
-        self._stream_chips_sentence = text
-        self._sentence = text
-        self._current_morphs = list(morphs)
+        self._sync_controller_state()
         self._last_anchor_rect = rect
         self._title_bar.show()
         self._render_sentence_text()
@@ -621,10 +657,14 @@ class Overlay(QWidget):
 
     def show_partial_translation(self, sentence: str, translation: str, rect: QRect) -> None:
         """스트리밍 응답 중 원문과 한국어 번역문이 생성되는 즉시 선행 표시."""
-        if self._cancelled or not (self._is_loading or self._stream_chips_sentence):
+        st = self._controller.state
+        st.cancelled = self._cancelled
+        st.is_loading = self._is_loading
+        st.stream_chips_sentence = self._stream_chips_sentence
+        if not self._controller.apply_partial_translation(sentence, translation):
             return
+        self._partial_sentence = st.partial_sentence
         if sentence and self._stream_chips_sentence != sentence:
-            self._partial_sentence = sentence
             self._text.setText(html.escape(sentence).replace("\n", "<br>"))
         if translation:
             self._trans_label.setText(translation)
@@ -651,22 +691,7 @@ class Overlay(QWidget):
                 saved_lemmas = set()
 
         # 구두점 및 1글자 단순 조사는 단어 칩에서 제외(상단 원문에서 이미 보임).
-        _single_char_particles = {"の", "が", "は", "を", "に", "で", "と", "も", "へ", "か", "や"}
-        display_morphs = [
-            m for m in morphs
-            if not getattr(m, "is_punct", False)
-            and getattr(m, "pos", "") not in _PUNCT_POS
-            and not (
-                len(getattr(m, "surface", "")) == 1
-                and (
-                    getattr(m, "pos", "") == "助詞"
-                    or getattr(m, "pos", "").startswith("助詞")
-                    or getattr(m, "surface", "") in _single_char_particles
-                )
-            )
-        ]
-        if not display_morphs:
-            display_morphs = list(morphs)
+        display_morphs = filter_display_morphs(morphs)
 
         for m in display_morphs:
             # 원샷 분석에서 넘어온 단어별 요약 설명은 즉시 미리보기용(_brief_cache)에 적재하고,
@@ -704,49 +729,24 @@ class Overlay(QWidget):
         translation: str = "",
         _from_history: bool = False,
     ):
-        if self._cancelled and not _from_history:
-            self._is_loading = False
-            self._cancelled = False
-            self._stream_chips_sentence = ""
-            return
         was_visible = self.isVisible()
-        incoming_has_meta = any(
-            getattr(m, "meaning", "") or getattr(m, "jlpt", "") for m in morphs
+        st = self._controller.state
+        st.cancelled = self._cancelled
+        st.is_loading = self._is_loading
+        st.stream_chips_sentence = self._stream_chips_sentence
+        st.current_morphs = list(self._current_morphs)
+        st.history = self._history
+        st.history_idx = self._history_idx
+        self._controller.display_morphs = [c._m for c in self._chips]
+        outcome = self._controller.apply_result(
+            text, morphs, rect, translation=translation, from_history=_from_history
         )
-        current_has_meta = any(
-            getattr(m, "meaning", "") or getattr(m, "jlpt", "") for m in self._current_morphs
-        )
-        reuse_chips = (
-            (not _from_history)
-            and bool(self._stream_chips_sentence)
-            and (self._stream_chips_sentence == text)
-            and bool(self._chips)
-            and not (incoming_has_meta and not current_has_meta)
-        )
-        self._is_loading = False
-        self._cancelled = False
-        self._partial_sentence = ""
-        self._stream_chips_sentence = ""
-        self._sentence = text
-        if not reuse_chips:
-            self._current_morphs = list(morphs)
+        self._sync_controller_state()
+        if not outcome["accepted"]:
+            return
+        reuse_chips = bool(outcome["reuse_chips"])
         self._last_anchor_rect = rect
         self._title_bar.show()
-
-        if not _from_history and text.strip():
-            entry = {
-                "text": text,
-                "morphs": list(self._current_morphs if reuse_chips else morphs),
-                "rect": rect,
-                "translation": translation,
-            }
-            if self._history and self._history[-1]["text"] == text:
-                self._history[-1] = entry
-            else:
-                self._history.append(entry)
-                if len(self._history) > self._max_history:
-                    self._history = self._history[-self._max_history :]
-            self._history_idx = len(self._history) - 1
 
         self._render_sentence_text()
         if not reuse_chips:
@@ -854,7 +854,8 @@ class Overlay(QWidget):
 
     def toggle_furigana(self) -> bool:
         """상단 일본어 원문 인라인 후리가나 표시 토글."""
-        self._show_furigana = not self._show_furigana
+        self._controller.toggle_furigana()
+        self._sync_controller_state()
         self._furi_btn.setChecked(self._show_furigana)
         self._render_sentence_text()
         self._relayout()
@@ -922,7 +923,8 @@ class Overlay(QWidget):
 
     def toggle_auto_watch(self, enabled: bool | None = None) -> bool:
         """고정 대사창 자동 감시 모드(W) 온/오프."""
-        self._auto_watch = (not self._auto_watch) if enabled is None else bool(enabled)
+        self._controller.toggle_auto_watch(enabled)
+        self._sync_controller_state()
         self._watch_btn.setChecked(self._auto_watch)
         self.auto_watch_toggled.emit(self._auto_watch)
         return self._auto_watch
@@ -934,7 +936,7 @@ class Overlay(QWidget):
 
     @staticmethod
     def _is_detailed_explanation(text: str) -> bool:
-        return any(tag in (text or "") for tag in ("[핵심]", "[문맥]", "[한자]"))
+        return is_detailed_explanation(text)
 
     def _render_detail_text(self, explanation: str, fallback_kanji: str = "") -> None:
         if self._is_detailed_explanation(explanation):
@@ -1005,15 +1007,12 @@ class Overlay(QWidget):
         if brief:
             self._brief_cache[key] = brief
 
-        self._current_saved = Saved(
-            lemma=base_word,
-            surface=orig_surf or base_word,
+        self._current_saved = self._controller.build_saved_entry(
+            m,
+            base_word=base_word,
             reading=base_reading,
-            pos=m.pos,
-            gloss="",
             explanation=(detailed or brief),
-            context=self._sentence,
-            jlpt=getattr(m, "jlpt", "") or "",
+            sentence=self._sentence,
         )
         has_vocab = self._vocab is not None
         already_saved = False
@@ -1249,10 +1248,10 @@ class Overlay(QWidget):
 
     def show_last_result(self) -> bool:
         """히스토리의 가장 최근 캡처 결과를 다시 표시."""
-        if not self._history:
+        entry = self._controller.get_last_history()
+        if entry is None:
             return False
-        self._history_idx = len(self._history) - 1
-        entry = self._history[self._history_idx]
+        self._sync_controller_state()
         self.show_result(
             entry["text"],
             entry["morphs"],
@@ -1263,10 +1262,10 @@ class Overlay(QWidget):
         return True
 
     def show_prev_history(self) -> bool:
-        if self._history_idx <= 0 or not self._history:
+        entry = self._controller.get_prev_history()
+        if entry is None:
             return False
-        self._history_idx -= 1
-        entry = self._history[self._history_idx]
+        self._sync_controller_state()
         self.show_result(
             entry["text"],
             entry["morphs"],
@@ -1277,10 +1276,10 @@ class Overlay(QWidget):
         return True
 
     def show_next_history(self) -> bool:
-        if not self._history or self._history_idx >= len(self._history) - 1:
+        entry = self._controller.get_next_history()
+        if entry is None:
             return False
-        self._history_idx += 1
-        entry = self._history[self._history_idx]
+        self._sync_controller_state()
         self.show_result(
             entry["text"],
             entry["morphs"],
@@ -1302,11 +1301,8 @@ class Overlay(QWidget):
 
     # ---------- 배치 · 화면 경계 보정 · 자유 크기 조절 ----------
     def _on_close_clicked(self) -> None:
-        was_active = self._is_loading or bool(self._stream_chips_sentence)
-        if was_active:
-            self._cancelled = True
-            self._is_loading = False
-        self._stream_chips_sentence = ""
+        was_active = self._controller.cancel()
+        self._sync_controller_state()
         self._end_resize()
         self._drag_off = None
         self.hide()
@@ -1665,8 +1661,9 @@ class Overlay(QWidget):
         return False
 
     def hideEvent(self, e):
-        self._is_loading = False
-        self._stream_chips_sentence = ""
+        self._controller.state.is_loading = False
+        self._controller.state.stream_chips_sentence = ""
+        self._sync_controller_state()
         self._end_resize()
         self._drag_off = None
         super().hideEvent(e)

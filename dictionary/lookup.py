@@ -193,6 +193,89 @@ class Dictionary:
             self._word_cache[query] = ""
         return ""
 
+    def lookup_word_senses(self, lemma: str, surface: str = "", max_senses: int = 8) -> list[str]:
+        """JMdict 에서 단어의 개별 뜻(sense) 목록을 반환 (WSD 다의어 해소 후보용)."""
+        if max_senses <= 0:
+            return []
+        query = (lemma or surface).strip()
+        if not query:
+            return []
+        candidates = [query]
+        if surface and surface.strip() and surface.strip() != query:
+            candidates.append(surface.strip())
+        jam = self._get_jam()
+        senses_out: list[str] = []
+        seen: set[str] = set()
+        for q in candidates:
+            try:
+                res = jam.lookup(q, lookup_chars=False, lookup_ne=False)
+            except Exception:
+                return []
+            if res and getattr(res, "entries", None):
+                for entry in res.entries[:3]:
+                    for sense in getattr(entry, "senses", []):
+                        glosses = [
+                            str(g) for g in getattr(sense, "gloss", []) if str(g).strip()
+                        ]
+                        if glosses:
+                            text = ", ".join(glosses[:3])
+                            if text not in seen:
+                                seen.add(text)
+                                senses_out.append(text)
+                        if len(senses_out) >= max_senses:
+                            return senses_out
+                if senses_out:
+                    return senses_out
+        return senses_out
+
+
+def apply_wsd_to_morphs(
+    morphs: list,
+    sentence: str,
+    dictionary: Dictionary | None,
+    wsd=None,
+    prev_sentence: str = "",
+) -> dict[str, str]:
+    """다의어(뜻 2개 이상) 칩에 WSD 1순위 뜻을 승격/하이라이트한다.
+
+    반환값: {lemma: 선택된 1순위 뜻}. WSD 또는 사전 미사용 시 빈 dict 반환.
+    """
+    if dictionary is None or wsd is None or not getattr(wsd, "available", lambda: False)():
+        return {}
+    selected: dict[str, str] = {}
+    lookup_senses = getattr(dictionary, "lookup_word_senses", None)
+    if not callable(lookup_senses):
+        return {}
+    for m in morphs:
+        if getattr(m, "is_punct", False):
+            continue
+        lemma = (getattr(m, "lemma", "") or getattr(m, "surface", "") or "").strip()
+        surface = (getattr(m, "surface", "") or "").strip()
+        if not lemma:
+            continue
+        if lemma in selected:
+            best_sense = selected[lemma]
+            if best_sense:
+                if not (getattr(m, "meaning", "") or "").strip():
+                    m.meaning = best_sense
+                if hasattr(m, "wsd_sense"):
+                    m.wsd_sense = best_sense
+            continue
+        senses = lookup_senses(lemma, surface)
+        if len(senses) < 2:
+            continue
+        res = wsd.disambiguate(lemma, senses, sentence, prev_sentence=prev_sentence)
+        if res is None:
+            continue
+        _idx, best_sense, _score = res
+        if best_sense:
+            selected[lemma] = best_sense
+            if not (getattr(m, "meaning", "") or "").strip():
+                m.meaning = best_sense
+            if hasattr(m, "wsd_sense"):
+                m.wsd_sense = best_sense
+    return selected
+
 
 def format_kanji_breakdown(text: str, dictionary: Dictionary | None = None) -> str:
     """한자 글자별 한국어 훈음(또는 음) + 음독 + 훈독 요약 문자열 생성 (영어 뜻 제외)."""

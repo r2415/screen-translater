@@ -10,8 +10,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PIL import Image
 
+from tests.conftest import _install_pynput_stub_if_needed
 from tests.test_ui_fixes import _install_qt_stubs_if_needed
 
+_install_pynput_stub_if_needed()
 _install_qt_stubs_if_needed()
 
 from PySide6.QtCore import QRect, Qt  # noqa: E402

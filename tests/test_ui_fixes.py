@@ -1173,6 +1173,60 @@ class TestUiFixes(unittest.TestCase):
         self.assertFalse(overlay.isVisible())
         self.assertFalse(overlay._is_loading)
 
+    def test_toggles_persist_across_loading_and_result(self):
+        overlay = Overlay()
+        self.assertTrue(overlay.toggle_furigana())
+        self.assertTrue(overlay.toggle_auto_watch(True))
+        overlay.show_loading(QRect(0, 0, 100, 100))
+        self.assertTrue(overlay._show_furigana)
+        self.assertTrue(overlay._auto_watch)
+        m = Morpheme(surface="猫", lemma="猫", reading="ねこ", pos="名詞")
+        overlay.show_result("猫がいる", [m], QRect(0, 0, 100, 100))
+        self.assertTrue(overlay._show_furigana)
+        self.assertTrue(overlay._auto_watch)
+        self.assertFalse(overlay.toggle_auto_watch())
+
+    @patch.dict("sys.modules", {"pynput": MagicMock(), "pynput.keyboard": MagicMock()})
+    def test_analyze_capture_prefers_ocr_for_hybrid_and_preserves_bypass_cache(self):
+        from llm.backend import SceneAnalysis
+        from main import _analyze_capture
+
+        ocr = MagicMock()
+        ocr.ocr.return_value = "テスト文"
+
+        class _HybridLike:
+            prefer_ocr_before_translate = True
+
+            def __init__(self):
+                self.vision_called = False
+                self.seen_bypass = None
+
+            def analyze_image(self, *args, **kwargs):
+                self.vision_called = True
+                return SceneAnalysis(sentence="BAD", translation="BAD")
+
+            def analyze_text(self, text, *, bypass_cache=False):
+                self.seen_bypass = bypass_cache
+                return SceneAnalysis(sentence=text, translation="테스트 문장")
+
+        expl = _HybridLike()
+        text, _morphs, trans = _analyze_capture(
+            "fake_img",
+            ocr,
+            expl,
+            one_shot=True,
+            bypass_cache=True,
+            narrative_memory=MagicMock(
+                build_prompt_context=MagicMock(
+                    return_value=MagicMock(is_empty=lambda: False)
+                )
+            ),
+        )
+        self.assertFalse(expl.vision_called)
+        self.assertTrue(expl.seen_bypass)
+        self.assertEqual(text, "テスト文")
+        self.assertEqual(trans, "테스트 문장")
+
 
 if __name__ == "__main__":
     unittest.main()
