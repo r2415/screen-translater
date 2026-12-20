@@ -767,8 +767,9 @@ class ReviewWindow(QWidget):
                     try:
                         res_dict = self._explainer.refine_words_batch(batch_items)
                     except Exception as ex:  # noqa: BLE001
-                        print(f"AI 일괄 정제 실패: {ex}")
-                        self._last_refine_error = f"AI 정제 중단: {ex}"
+                        reason = str(ex).strip() or type(ex).__name__
+                        print(f"AI 일괄 정제 실패: {reason}")
+                        self._last_refine_error = f"AI 정제 중단: {reason}"
                         if _is_auth_error(ex):
                             self._auto_refine_blocked_by_auth = True
                             break

@@ -1493,6 +1493,10 @@ class P2ReleaseFixesTests(unittest.TestCase):
                             conn.execute("ALTER TABLE saved_words DROP COLUMN manual_edited")
                         elif version == 1:
                             conn.execute("PRAGMA user_version = 1")
+                            conn.execute(
+                                "INSERT INTO saved_words (lemma, explanation, jlpt) "
+                                "VALUES ('猫', '고양이', '')"
+                            )
                         else:
                             conn.execute("PRAGMA user_version = 2")
                             conn.execute("UPDATE saved_words SET manual_edited = 1")
@@ -1510,14 +1514,15 @@ class P2ReleaseFixesTests(unittest.TestCase):
                             finally:
                                 dialog.close()
                                 self._app.processEvents()
-                        self.assertEqual([row["lemma"] for row in store.get_unrefined_words()], ["犬"])
+                        expected = ["犬", "猫"] if version == 1 else ["犬"]
+                        self.assertCountEqual([row["lemma"] for row in store.get_unrefined_words()], expected)
                         self.assertEqual(store.get_by_lemma("約束")["manual_edited"], 1)
                         self.assertEqual(store.get_by_lemma("犬")["explanation"], "개")
                     finally:
                         store.close()
                     reopened = VocabStore(path)
                     try:
-                        self.assertEqual([row["lemma"] for row in reopened.get_unrefined_words()], ["犬"])
+                        self.assertCountEqual([row["lemma"] for row in reopened.get_unrefined_words()], expected)
                     finally:
                         reopened.close()
 
@@ -1553,6 +1558,111 @@ class P2ReleaseFixesTests(unittest.TestCase):
         finally:
             overlay.close()
             self._app.processEvents()
+
+    def test_watch_interruption_restores_only_open_overlay_and_skips_analysis(self) -> None:
+        from unittest.mock import patch
+
+        from main import Bridge, CaptureCoordinator
+
+        rect = QRect(100, 100, 240, 80)
+        image = Image.new("RGB", (240, 80))
+        actions = ("disable while hidden", "escape while hidden", "close button", "window close", "restart watch")
+        for action in actions:
+            with self.subTest(action=action):
+                overlay = Overlay()
+                try:
+                    overlay.show_result("猫", [], rect, translation="고양이")
+                    overlay.setGeometry(QRect(100, 100, 400, 150))
+                    self._app.processEvents()
+
+                    def capture(target, action=action, overlay=overlay):
+                        if action == "close button":
+                            overlay._on_close_clicked()
+                        elif action == "window close":
+                            overlay.close()
+                        elif action == "restart watch":
+                            overlay.toggle_auto_watch(False)
+                            overlay.toggle_auto_watch(True)
+                        return image, target
+
+                    grab = MagicMock(side_effect=capture)
+                    coord = CaptureCoordinator(overlay, MagicMock(), None, Bridge(), capture_rect_fn=grab)
+                    overlay.toggle_auto_watch(True)
+
+                    def process_events(action=action, overlay=overlay, coord=coord):
+                        if action == "disable while hidden":
+                            overlay.toggle_auto_watch(False)
+                        elif action == "escape while hidden":
+                            coord.on_escape()
+
+                    with (
+                        patch.object(coord, "_start_analysis") as analyze,
+                        patch("main.QApplication.processEvents", side_effect=process_events),
+                    ):
+                        self.assertFalse(coord.poll_watch_region())
+                        analyze.assert_not_called()
+                    self.assertFalse(coord.busy)
+                    self.assertEqual(overlay.isVisible(), action in ("disable while hidden", "restart watch"))
+                    self.assertEqual(coord.auto_watch_enabled, action == "restart watch")
+                    self.assertEqual(grab.call_count, 0 if action.endswith("while hidden") else 1)
+                finally:
+                    overlay.close()
+                    self._app.processEvents()
+
+    def test_gemini_transport_errors_stop_batch_and_stream_without_retry(self) -> None:
+        from importlib import import_module
+        from importlib.util import find_spec
+        from unittest.mock import patch
+
+        from llm.backend import GeminiExplainer, GeminiFallbackExplainer
+        from review.store import Saved, VocabStore
+        from review.view import ReviewWindow
+
+        transports = [import_module(name) for name in ("httpx", "httpx2") if find_spec(name)]
+        self.assertTrue(transports)
+        for transport in transports:
+            free = GeminiExplainer("test")
+            try:
+                dns_error = transport.ConnectError("[Errno 11001] getaddrinfo failed")
+                with self.subTest(transport=transport.__name__, path="batch"):
+                    store = VocabStore(":memory:")
+                    paid = MagicMock()
+                    win = ReviewWindow(store, explainer=GeminiFallbackExplainer(free, paid))
+                    try:
+                        for i in range(25):
+                            store.save(Saved(lemma=f"単語{i}", explanation="뜻"))
+                        with patch.object(free._client.models, "generate_content", side_effect=dns_error) as generate:
+                            win.show()
+                            self._finish_refine(win)
+                        self.assertEqual(generate.call_count, 1)
+                        paid.refine_words_batch.assert_not_called()
+                        self.assertIn("getaddrinfo failed", win._refine_status.text())
+                        self.assertEqual(len(store.get_unrefined_words(limit=0)), 25)
+                    finally:
+                        win.close()
+                        if win._refine_thread is not None:
+                            win._refine_thread.join(timeout=2.0)
+                        self._app.processEvents()
+                        store.close()
+
+                for error in (
+                    dns_error,
+                    transport.ReadTimeout(""),
+                    transport.ConnectTimeout(""),
+                    transport.RemoteProtocolError("Server disconnected without sending a response"),
+                ):
+                    with (
+                        self.subTest(transport=transport.__name__, error=type(error).__name__),
+                        patch.object(free._client.models, "generate_content_stream", side_effect=error),
+                        patch.object(free, "analyze_image") as fallback,
+                    ):
+                        with self.assertRaises(type(error)):
+                            free.analyze_image_stream(Image.new("RGB", (100, 50)))
+                        fallback.assert_not_called()
+            finally:
+                close_client = getattr(free._client, "close", None)
+                if close_client is not None:
+                    close_client()
 
     def test_batch_network_timeout_stops_remaining_chunks_and_surfaces_status(self) -> None:
         from unittest.mock import patch

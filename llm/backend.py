@@ -1568,6 +1568,12 @@ def _is_timeout_or_network_error(e: Exception) -> bool:
         return e.code in (408, 500, 502, 503, 504)
     if isinstance(e, (TimeoutError, ConnectionError, urllib.error.URLError)):
         return True
+    # Gemini SDK releases use either httpx or httpx2. Inspect the loaded transports
+    # so other backends do not need to import either optional client.
+    for module_name in ("httpx", "httpx2"):
+        transport_error = getattr(sys.modules.get(module_name), "TransportError", None)
+        if transport_error is not None and isinstance(e, transport_error):
+            return True
     code = getattr(e, "code", None)
     if code in (500, 502, 503, 504):
         return True

@@ -15,6 +15,7 @@
 - [x] **P0-2** `main.py`, `ui/overlay.py` — 자동 감시(`auto_watch`) 자기 자신 캡처 무한 API 루프 + 창 닫은 뒤 백그라운드 전송(프라이버시) 수정
   - 오버레이를 닫을 때(`_on_close_clicked` / `closeEvent` / `on_cancelled`) 자동 감시를 자동 해제.
   - `poll_watch_region()`에서 오버레이가 감시 영역(`target`)과 겹치면 캡처하는 동안 숨기고 포커스 변경 없이 복원.
+  - 감시 해제 시 열어 둔 오버레이를 복원하고, 창을 닫거나 감시를 다시 시작하면 이전 프레임을 폐기.
   - 자동 감시 시작 시 현재 영역의 dHash를 기준값으로 기록해 직후 불필요한 중복 캡처 차단.
 - [x] **P0-3** `capture/region_select.py`, `main.py` — 영역 선택 중 `Alt+X`/트레이 종료 불가(화면 동결) 및 종료 시 리소스·훅 미정리 수정
   - 종료 시 `cancel_active_selection()`을 먼저 호출해 중첩 `QEventLoop` 탈출.
@@ -22,7 +23,7 @@
 - [x] **P0-4** `review/store.py`, `review/view.py`, `ui/overlay.py` — 동일 단어 재저장 시 사용자 수동 편집·AI 정제 설명 덮어쓰기 방지 (`TODOLIST.md` P0)
   - `saved_words`에 `manual_edited INTEGER DEFAULT 0` 컬럼(멱등 마이그레이션) 추가 및 `WordEditDialog` 저장 시 `manual_edited=1` 기록.
   - `VocabStore.save()` UPSERT에서 `manual_edited=1`이거나 기존 구조화 설명(`[핵심]`/`[문맥]`/`[한자]`)이 있는데 비구조화 1줄 요약이 들어온 경우 기존 설명 보존.
-  - v1의 미편집 원샷 요약은 정제 후보에 유지하고, 편집 이력을 판별할 수 없는 기존 설명은 사용자가 편집 창에서 개별적으로 정제를 허용할 수 있음.
+  - v1의 미편집 AI 설명은 JLPT와 관계없이 정제 후보에 유지하고, 편집 이력을 판별할 수 없는 기존 설명은 사용자가 편집 창에서 개별적으로 정제를 허용할 수 있음.
 - [x] **P0-5** `review/store.py`, `review/view.py` — JLPT `기타` 탭 필터 불일치 및 원샷 JLPT 단어의 AI 정제 영구 누락 수정
   - `VocabStore.all()`/`search()`의 `jlpt_filter == "기타"` 조건에 `jlpt IS NULL OR jlpt = ''` 포함(카드 배지 및 인플레이스 필터와 일치).
   - `VocabStore.get_unrefined_words()`가 `COALESCE(jlpt, '') = ''`뿐 아니라, 수동 편집되지 않았고 설명에 구조화 태그(`[핵심]`/`[문맥]`/`[한자]`)가 없는 항목도 포함하도록 개선.
@@ -42,7 +43,7 @@
 - [x] **P1-3** `review/view.py` — AI 일괄 정제 오류 시 즉시 중단·안내 표시, 실패 단어 무한 재호출 방지, 스크롤 위치 비동기 복원
   - 인증(401/403)/할당량(429)/네트워크 오류 시 즉시 청크 루프 중단 및 `_refine_status`에 오류 사유 표시.
   - 세션 내 정제 실패·누락을 행 ID, 표제어, 최초 저장 시각으로 추적해 동일 단어 반복 호출과 재사용된 행 ID 충돌을 방지.
-  - 백엔드 네트워크 오류를 단어장에 전달해 남은 청크 요청을 중단.
+  - Gemini SDK의 `httpx`·`httpx2` 전송 오류를 포함한 백엔드 네트워크 오류를 단어장에 전달해 남은 청크 요청을 중단.
   - 인증 오류 뒤 창을 다시 열어도 남은 청크의 자동 요청을 보류하고, 수동 일괄 정제가 응답을 받으면 자동 정제를 재개.
   - `_on_refine_finished`에서 `reload()` 후 레이아웃 반영 뒤 스크롤 위치 복원.
 - [x] **P1-4** `review/view.py` — 페이지네이션(50개+) 상태에서 삭제/별표/수정 시 `_filtered_rows`·`_rendered_count`·총 개수 동기화

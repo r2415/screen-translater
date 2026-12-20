@@ -196,7 +196,7 @@ class VocabStore:
         user_version = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
         if user_version < _SCHEMA_VERSION:
             # v1은 기존 비구조화 설명과 이후 수동 편집을 이미 표시했다.
-            # 그 뒤 저장된 유등급 원샷 요약(manual_edited=0)은 정제 대상으로 유지한다.
+            # 그 뒤 저장된 비구조화 AI 설명(manual_edited=0)은 JLPT와 무관하게 정제 대상으로 유지한다.
             # 편집 여부를 알 수 없는 구버전 설명은 사용자가 정제를 허용할 때까지 보호한다.
             self.conn.execute(
                 """
@@ -204,8 +204,7 @@ class VocabStore:
                 SET manual_edited = 1
                 WHERE COALESCE(manual_edited, 0) = 0
                   AND (
-                    ? != 1 OR COALESCE(TRIM(jlpt), '') = ''
-                    OR COALESCE(TRIM(explanation), '') = ''
+                    ? != 1 OR COALESCE(TRIM(explanation), '') = ''
                     OR explanation LIKE '%[핵심]%'
                     OR explanation LIKE '%[문맥]%'
                     OR explanation LIKE '%[한자]%'

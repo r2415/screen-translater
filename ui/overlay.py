@@ -302,6 +302,7 @@ class Overlay(QWidget):
         self._current_morphs: list = []             # 현재 문장의 전체 형태소 리스트
         self._show_furigana: bool = False           # 상단 원문 인라인 후리가나 토글
         self._auto_watch: bool = False              # 고정 대사창 자동 감시 모드
+        self.hidden_for_watch_capture = False
         self._drag_selecting: bool = False
         self._drag_anchor_idx: int = -1
         self._selected_idx: int = -1
@@ -1257,6 +1258,7 @@ class Overlay(QWidget):
 
     # ---------- 배치 · 화면 경계 보정 · 자유 크기 조절 ----------
     def _on_close_clicked(self) -> None:
+        self.hidden_for_watch_capture = False
         was_loading = self._is_loading
         if self._is_loading:
             self._cancelled = True
@@ -1619,8 +1621,16 @@ class Overlay(QWidget):
                     self._update_hover_cursor(self._event_local_pos(event))
         return False
 
-    def show_after_watch_capture(self) -> None:
+    def hide_for_watch_capture(self) -> None:
+        self.hidden_for_watch_capture = True
+        self.hide()
+
+    def finish_watch_capture(self, *, restore: bool) -> None:
         """감시 영역을 일시적으로 드러낸 뒤 포커스를 가져오지 않고 복원한다."""
+        was_hidden = self.hidden_for_watch_capture
+        self.hidden_for_watch_capture = False
+        if not (was_hidden and restore):
+            return
         attribute = getattr(Qt.WidgetAttribute, "WA_ShowWithoutActivating", None)
         if attribute is None:
             self.show()
@@ -1639,6 +1649,7 @@ class Overlay(QWidget):
         super().hideEvent(e)
 
     def closeEvent(self, e):
+        self.hidden_for_watch_capture = False
         was_loading = self._is_loading
         if self._is_loading:
             self._cancelled = True

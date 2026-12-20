@@ -2,7 +2,21 @@
 
 Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개발·리뷰 지침은 [AGENTS.md](AGENTS.md)에, 릴리즈 점검은 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)에 있습니다.
 
-## 최신 리뷰 — `2f2d10c..e64119a`
+## 최신 리뷰 — `6c36211..170755e`
+
+원격 추적 브랜치 `origin/main`(`6c36211`, 코드 기준 `e64119a`)부터 `HEAD`(`170755e`, `3469474` + `170755e`)까지의 커밋을 검토했습니다.
+
+- [x] **P2 · 기본 GeminiExplainer에서 오프라인/DNS 네트워크 오류가 일괄 정제에서 삼켜짐** ([llm/backend.py](llm/backend.py#L940), [llm/backend.py](llm/backend.py#L1130), [llm/backend.py](llm/backend.py#L1566))
+  `google-genai`의 `httpx2` 클라이언트가 오프라인 DNS 실패 시 발생시키는 `httpx2.ConnectError('[Errno 11001] getaddrinfo failed')`(및 빈 메시지 `httpx2.ReadTimeout('')`/`ConnectTimeout('')`, `RemoteProtocolError`)가 `_is_timeout_or_network_error()`에서 `False`로 판정됩니다. 실제 `genai.Client`로 `http://nonexistent.invalid` 호출 시 `httpx2.ConnectError`가 `False`로 분류되었고, 25개 단어와 `GeminiFallbackExplainer(GeminiExplainer, paid)` 구성의 실제 `ReviewWindow`에서 `refine_words_batch()`가 `{}`를 반환해 남은 청크까지 3회 모두 호출되고 `_refine_status` 오류 안내도 표시되지 않는 것을 확인했습니다(`_last_refine_error == ''`, `_refine_status.isVisible() == False`). 같은 누락으로 `GeminiExplainer.analyze_image_stream()`도 오프라인 DNS 실패 시 `analyze_image()`로 재시도합니다.
+  - 수정 및 검증: `httpx`와 `httpx2`의 `TransportError` 계층을 네트워크 오류로 처리합니다. `test_gemini_transport_errors_stop_batch_and_stream_without_retry`에서 DNS 실패 시 첫 요청에서 중단·오류 표시·유료 요청 생략과 타임아웃 및 프로토콜 오류의 비스트리밍 재요청 차단을 확인했습니다. 관련 테스트 44개 통과.
+- [x] **P2 · 스키마 v1에서 저장된 무등급 AI 단어가 v2 마이그레이션에서 수동 편집으로 분류됨** ([review/store.py](review/store.py#L196), [ui/overlay.py](ui/overlay.py#L894))
+  `0c1403e`(v1)에서 이미 구버전의 비어 있지 않은 비구조화 설명(무등급 포함)에 `manual_edited = 1`을 백필했음에도 v1→v2 마이그레이션에 `OR COALESCE(TRIM(jlpt), '') = ''` 조건이 포함되어, v1에서 새로 저장된 무등급 AI/온디맨드 단어(`jlpt=''`, `manual_edited=0`)까지 `manual_edited = 1`로 바뀌어 정제 후보에서 누락됩니다. `user_version = 1` 임시 DB에 무등급 AI 단어(`猫`)와 유등급 원샷 단어(`犬`, `N5`)를 넣어 `VocabStore`로 열었을 때 `猫`가 `manual_edited = 1`로 전환되어 `get_unrefined_words()`에서 빠지는(`['犬']`) 것을 확인했습니다.
+  - 수정 및 검증: v1에서 미편집 상태로 남은 비구조화 AI 설명을 JLPT와 무관하게 정제 후보로 유지합니다. `test_migration_preserves_v1_ai_candidates_and_legacy_manual_opt_in`에서 무등급·유등급 AI 단어가 재오픈 뒤에도 후보에 남고 수동 설명은 보호되는 것을 확인했습니다. 관련 테스트 9개 통과.
+- [x] **P2 · 겹친 감시 영역 숨김 캡처 중 자동 감시 해제 시 오버레이 미복원 및 캡처 중 닫기 후 분석 시작** ([main.py](main.py#L342))
+  `poll_watch_region()`이 `_hide_overlay_for_capture()` 내부 `QApplication.processEvents()`를 수행하는 동안 오버레이를 닫지 않고 자동 감시 토글(`toggle_auto_watch(False)`)만 끄면 `finally`의 `if hide_overlay and self.auto_watch_enabled:` 때문에 열어 둔 오버레이가 숨겨진 채 복원되지 않습니다. 또한 `_capture_rect_fn()` 이후 `_start_analysis()` 진입 전에 `auto_watch_enabled`/`req_id`를 다시 검사하지 않아, 캡처 중 `overlay._on_close_clicked()`가 호출되어도 분석이 시작됩니다. 실제 `Overlay`와 `CaptureCoordinator`에서 각각 `overlay.isVisible() == False` 잔류 및 `auto_watch_enabled == False` 상태에서 `_start_analysis()` 1회 호출(`busy=True`)을 확인했습니다.
+  - 수정 및 검증: 임시 숨김 상태를 관리해 감시만 끄면 오버레이를 복원하고, 닫힌 창은 그대로 유지합니다. 캡처 전에 확인한 감시 세대와 요청 ID를 캡처 뒤 다시 검사합니다. `test_watch_interruption_restores_only_open_overlay_and_skips_analysis`에서 감시 해제·재시작, Esc, 닫기 버튼, 창 닫기 모두 기존 캡처의 분석이 시작되지 않는 것을 확인했습니다. 관련 테스트 12개 통과.
+
+## 직전 리뷰 — `2f2d10c..e64119a`
 
 원격 추적 브랜치와 직전 리뷰의 공통 기준 `2f2d10c`부터 `e64119a`까지의 커밋을 검토했습니다.
 

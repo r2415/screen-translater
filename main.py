@@ -224,6 +224,7 @@ class CaptureCoordinator:
         self._analysis_running = False
         self._pending_analysis = None
         self.auto_watch_enabled = False
+        self._watch_generation = 0
         self._last_captured_dhash: int | None = None
         self._last_watch_dhash: int | None = None
         self._watch_request_id: int | None = None
@@ -276,7 +277,7 @@ class CaptureCoordinator:
         """전역 ESC 폴백: 게임 창에 포커스가 묶여 있어도 선택기/오버레이를 즉시 닫는다."""
         if self._cancel_selection_fn():
             return
-        if self.overlay.isVisible():
+        if self.overlay.isVisible() or getattr(self.overlay, "hidden_for_watch_capture", False) is True:
             if hasattr(self.overlay, "_on_close_clicked"):
                 self.overlay._on_close_clicked()
             else:
@@ -306,7 +307,10 @@ class CaptureCoordinator:
         self._start_analysis(image, captured_rect)
 
     def set_auto_watch(self, enabled: bool) -> None:
-        self.auto_watch_enabled = bool(enabled)
+        enabled = bool(enabled)
+        if self.auto_watch_enabled != enabled:
+            self._watch_generation += 1
+        self.auto_watch_enabled = enabled
         if not self.auto_watch_enabled:
             self._last_watch_dhash = None
             self._watch_request_id = None
@@ -341,27 +345,33 @@ class CaptureCoordinator:
             return False
         hide_overlay = self._overlay_intersects_rect(target)
         generation = self.req_id
+        watch_generation = self._watch_generation
+
+        def watch_is_current() -> bool:
+            return (
+                self.auto_watch_enabled
+                and self.req_id == generation
+                and self._watch_generation == watch_generation
+            )
+
         self.busy = True
         try:
             if hide_overlay:
-                self._hide_overlay_for_capture()
-                if (
-                    not self.auto_watch_enabled
-                    or self.req_id != generation
-                    or self._overlay_intersects_rect(target)
-                ):
+                self.overlay.hide_for_watch_capture()
+                QApplication.processEvents()
+                if not watch_is_current() or self._overlay_intersects_rect(target):
                     return False
             res = self._capture_rect_fn(target)
         except Exception:  # noqa: BLE001
             return False
         finally:
-            if self.req_id == generation:
-                try:
-                    if hide_overlay and self.auto_watch_enabled:
-                        self.overlay.show_after_watch_capture()
-                finally:
+            try:
+                if hide_overlay:
+                    self.overlay.finish_watch_capture(restore=self.req_id == generation)
+            finally:
+                if self.req_id == generation:
                     self.busy = False
-        if res is None:
+        if res is None or not watch_is_current():
             return False
         image, rect = res
         cur_dhash = compute_dhash(image)
