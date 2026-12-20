@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 
@@ -54,11 +55,19 @@ REVIEW_HOTKEY = os.environ.get("REVIEW_HOTKEY", "").strip() or DEFAULT_REVIEW_HO
 QUIT_HOTKEY = os.environ.get("QUIT_HOTKEY", "").strip() or DEFAULT_QUIT_HOTKEY
 
 
-def _env_bool(name: str, default: bool = True) -> bool:
-    val = os.environ.get(name)
-    if val is None or not val.strip():
+_FALSE_ENV_VALUES = ("0", "false", "no", "off")
+
+
+def _env_bool(
+    name: str,
+    default: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    source = os.environ if env is None else env
+    val = source.get(name)
+    if val is None or not str(val).strip():
         return default
-    return val.strip().lower() not in ("0", "false", "no", "off")
+    return str(val).strip().lower() not in _FALSE_ENV_VALUES
 
 
 def _env_float(name: str, default: float) -> float:
@@ -109,3 +118,21 @@ ONE_SHOT_MODE = _env_bool("ONE_SHOT_MODE", True)
 # 비전 LLM 전송 이미지 최적화 설정 (긴 변 최대 픽셀, WebP 품질)
 VISION_MAX_DIM = _env_int("VISION_MAX_DIM", 1080)
 VISION_WEBP_QUALITY = _env_int("VISION_WEBP_QUALITY", 80)
+
+# Supabase 양방향 단어장 동기화 설정 (4개 필수값 모두 채워지고 enabled=true 일 때 활성화)
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "").strip()
+SUPABASE_EMAIL = os.environ.get("SUPABASE_EMAIL", "").strip()
+SUPABASE_PASSWORD = os.environ.get("SUPABASE_PASSWORD", "").strip()
+SUPABASE_SYNC_ENABLED = _env_bool("SUPABASE_SYNC_ENABLED", True)
+SUPABASE_SYNC_DEBOUNCE_SEC = _env_float("SUPABASE_SYNC_DEBOUNCE_SEC", 2.0)
+SUPABASE_TIMEOUT_SEC = _env_float("SUPABASE_TIMEOUT_SEC", 15.0)
+
+
+def is_supabase_configured(env: Mapping[str, str] | None = None) -> bool:
+    """Supabase 동기화 활성화에 필요한 설정이 모두 유효한지 반환한다."""
+    source = os.environ if env is None else env
+    if not _env_bool("SUPABASE_SYNC_ENABLED", True, env=source):
+        return False
+    required = ("SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_EMAIL", "SUPABASE_PASSWORD")
+    return all(bool(str(source.get(k, "")).strip()) for k in required)
