@@ -546,7 +546,7 @@ class Overlay(QWidget):
         self._is_loading: bool = False
         self._cancelled: bool = False
         self._inflight_keys: set[str] = set()
-        self._refining_lemmas: set[str] = set()
+        self._refining_contexts: dict[str, str] = {}
         self._refine_after_detail: dict[str, Saved] = {}
         self.setStyleSheet(_STYLE)
 
@@ -946,7 +946,7 @@ class Overlay(QWidget):
         # 한국어 설명 표시: 상세 풀이 캐시가 있으면 즉시 표시, 없으면 요약 먼저 보여주고 백그라운드 상세 풀이 요청
         if detailed:
             self._render_detail_text(detailed, kanji_text)
-        elif m.lemma in self._refining_lemmas:
+        elif self._refining_contexts.get(m.lemma) == self._sentence:
             self._render_detail_text(brief or "AI 정제 진행 중…", kanji_text)
         elif self._explainer is None:
             if brief:
@@ -1167,7 +1167,7 @@ class Overlay(QWidget):
             return
         lemma = (getattr(saved, "lemma", "") or "").strip()
         context = getattr(saved, "context", "") or ""
-        if not lemma or lemma in self._refining_lemmas:
+        if not lemma or lemma in self._refining_contexts:
             return
         key = f"{lemma}|{context}"
         if key in self._inflight_keys:
@@ -1191,12 +1191,16 @@ class Overlay(QWidget):
             orig_jlpt = (getattr(saved, "jlpt", "") or "").strip()
         if self._is_detailed_explanation(orig_exp) and orig_jlpt:
             return
-        self._refining_lemmas.add(lemma)
-        threading.Thread(
-            target=self._auto_refine_worker,
-            args=(lemma, context, original),
-            daemon=True,
-        ).start()
+        self._refining_contexts[lemma] = context
+        try:
+            threading.Thread(
+                target=self._auto_refine_worker,
+                args=(lemma, context, original),
+                daemon=True,
+            ).start()
+        except Exception:
+            self._refining_contexts.pop(lemma, None)
+            raise
 
     def _auto_refine_worker(self, lemma: str, context: str, original) -> None:
         result_jlpt, result_text = "", ""
@@ -1219,7 +1223,8 @@ class Overlay(QWidget):
             self._refine_sig.done.emit(lemma, context, result_jlpt, result_text)
 
     def _on_auto_refine_done(self, lemma: str, context: str, jlpt: str, formatted: str) -> None:
-        self._refining_lemmas.discard(lemma)
+        if self._refining_contexts.get(lemma) == context:
+            del self._refining_contexts[lemma]
         if not formatted:
             if (
                 self._current_saved is not None

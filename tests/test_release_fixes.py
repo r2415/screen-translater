@@ -76,27 +76,81 @@ class ChipDragReplacementTests(unittest.TestCase):
 
 
 class AutoRefineCompletionTests(unittest.TestCase):
+    def test_other_context_requests_detail_while_auto_refine_is_pending(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        morph = Morpheme("word", "word", "", "noun")
+        rect = QRect(100, 100, 240, 80)
+        first, second = "first sentence", "second sentence"
+        detail_key = f"word|{second}"
+        for result in ("", "[핵심] First explanation"):
+            with self.subTest(result=result):
+                vocab = MagicMock()
+                vocab.get_by_lemma.return_value = {
+                    "manual_edited": 0, "explanation": "", "jlpt": "",
+                }
+                overlay = Overlay(explainer=MagicMock(), vocab=vocab)
+                try:
+                    with patch("ui.overlay.threading.Thread") as thread:
+                        saved = SimpleNamespace(lemma="word", context=first)
+                        overlay._maybe_auto_refine_saved(saved)
+                        self.assertEqual(thread.call_count, 1)
+                        self.assertEqual(thread.call_args.kwargs["target"], overlay._auto_refine_worker)
+
+                        overlay.show_result(first, [morph], rect)
+                        overlay._on_chip_clicked(morph)
+                        app.processEvents()
+                        self.assertIn("AI 정제 진행 중", overlay._d_llm.text())
+                        self.assertEqual(thread.call_count, 1)
+
+                        overlay.show_result(second, [morph], rect)
+                        overlay._on_chip_clicked(morph)
+                        overlay._on_chip_clicked(morph)
+                        app.processEvents()
+                        self.assertEqual(thread.call_count, 2)
+                        self.assertEqual(thread.call_args.kwargs["target"], overlay._llm_worker)
+                        self.assertEqual(thread.call_args.kwargs["args"], (detail_key, "word", second))
+                        loading_text = overlay._d_llm.text()
+                        self.assertIn("문맥 설명 생성 중", loading_text)
+
+                        overlay._refine_sig.done.emit("word", first, "N5" if result else "", result)
+                        app.processEvents()
+                        self.assertEqual(overlay._d_llm.text(), loading_text)
+
+                        overlay._llm_sig.done.emit(detail_key, "Second explanation", True)
+                        app.processEvents()
+                        self.assertEqual(overlay._d_llm.text(), "Second explanation")
+                finally:
+                    overlay.close()
+                    app.processEvents()
+
     def test_empty_result_only_renders_for_matching_context(self) -> None:
         from types import SimpleNamespace
 
-        app = QApplication.instance() or QApplication([])
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
         overlay = Overlay()
         try:
             overlay._current_saved = SimpleNamespace(
                 lemma="word", context="current sentence", explanation="Saved explanation",
             )
-            overlay._refining_lemmas.add("word")
+            overlay._refining_contexts["word"] = "previous sentence"
             overlay._panel.isVisible = MagicMock(return_value=True)
             overlay._render_detail_text = MagicMock()
             app.processEvents()
 
             overlay._on_auto_refine_done("word", "previous sentence", "", "")
 
-            self.assertNotIn("word", overlay._refining_lemmas)
+            self.assertNotIn("word", overlay._refining_contexts)
             overlay._render_detail_text.assert_not_called()
 
-            overlay._on_auto_refine_done("word", "current sentence", "", "")
+            overlay._refining_contexts["word"] = "current sentence"
+            overlay._on_auto_refine_done("word", "previous sentence", "", "")
+            self.assertEqual(overlay._refining_contexts["word"], "current sentence")
 
+            overlay._on_auto_refine_done("word", "current sentence", "", "")
+            self.assertNotIn("word", overlay._refining_contexts)
             overlay._render_detail_text.assert_called_once_with(
                 "Saved explanation", overlay._active_kanji_fallback,
             )
