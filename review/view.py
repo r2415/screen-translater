@@ -84,8 +84,8 @@ class WordEditDialog(QDialog):
                 border: 1px solid #414868;
                 border-radius: 6px;
                 color: #c0caf5;
-                padding: 6px;
-                font-size: 13px;
+                padding: 7px;
+                font-size: 15px;
             }
             QLineEdit:focus, QTextEdit:focus {
                 border: 1px solid #7aa2f7;
@@ -119,7 +119,7 @@ class WordEditDialog(QDialog):
             word_str = word
 
         word_label = QLabel(f"단어: {word_str}")
-        word_label.setStyleSheet("color: #7aa2f7; font-size: 16px; font-weight: bold;")
+        word_label.setStyleSheet("color: #edf2ff; font-size: 20px; font-weight: bold;")
         root.addWidget(word_label)
 
         # 읽기 (요미가나)
@@ -257,7 +257,8 @@ class ReviewWindow(QWidget):
                 border-radius: 6px;
                 color: #c0caf5;
                 padding: 6px 10px;
-                font-size: 13px;
+                font-size: 14px;
+                placeholder-text-color: #acb8d5;
             }
             QLineEdit:focus {
                 border-color: #7aa2f7;
@@ -284,6 +285,11 @@ class ReviewWindow(QWidget):
                 color: #a9b1d6;
                 font-size: 13px;
             }
+            QPushButton:focus { border-color: #9abaff; }
+            QScrollBar:vertical { width: 9px; background: transparent; }
+            QScrollBar::handle:vertical { background: #485678; border-radius: 4px; min-height: 28px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
             QProgressBar {
                 background-color: #24283b;
                 border: 1px solid #3b4261;
@@ -302,28 +308,31 @@ class ReviewWindow(QWidget):
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
+        root.setContentsMargins(20, 16, 20, 16)
         root.setSpacing(10)
 
-        # 상단 바 1행: 복습 시작 + 검색 + ★필터 + AI 일괄 정제 + 개수 + 새로고침 + CSV
+        # 단어장 요약 및 주요 작업
         top1 = QHBoxLayout()
         top1.setSpacing(8)
 
         self._btn_study = QPushButton("복습 시작")
         self._btn_study.setStyleSheet(
-            "background-color: #7aa2f7; color: #1a1b26; font-weight: bold; border: none; padding: 6px 14px;"
+            "QPushButton { background: #91b5ff; color: #10182b; font-weight: bold; padding: 7px 18px; }"
+            "QPushButton:hover { background: #b0ccff; }"
         )
         self._btn_study.clicked.connect(self._open_study)
 
         self._search = QLineEdit()
-        self._search.setPlaceholderText("검색 (단어 / 읽기 / 한국어 설명 / 예문)…")
+        self._search.setPlaceholderText("단어, 읽기, 뜻, 예문 검색")
+        if hasattr(self._search, "setClearButtonEnabled"):
+            self._search.setClearButtonEnabled(True)
         self._search.textChanged.connect(self._on_search)
 
         self._btn_star_filter = QPushButton("★ 중요만")
         self._btn_star_filter.setCheckable(True)
         self._btn_star_filter.toggled.connect(lambda _checked: self.reload())
 
-        self._btn_refine = QPushButton("✨ AI 일괄 정제")
+        self._btn_refine = QPushButton("AI 일괄 정제")
         self._btn_refine.clicked.connect(self._on_btn_refine_clicked)
 
         self._count = QLabel("")
@@ -338,17 +347,23 @@ class ReviewWindow(QWidget):
         self._btn_supabase_sync = QPushButton("Supabase 동기화")
         self._btn_supabase_sync.clicked.connect(self._sync_supabase)
 
-        top1.addWidget(self._btn_study)
-        top1.addWidget(self._search, 1)
-        top1.addWidget(self._btn_star_filter)
-        top1.addWidget(self._btn_refine)
+        title = QLabel("단어장")
+        title.setStyleSheet("color: #edf2ff; font-size: 23px; font-weight: bold;")
+        top1.addWidget(title)
         top1.addWidget(self._count)
+        top1.addStretch(1)
         top1.addWidget(btn_refresh)
-        top1.addWidget(btn_csv)
-        top1.addWidget(btn_anki)
-        top1.addWidget(self._btn_ankiconnect)
-        top1.addWidget(self._btn_supabase_sync)
+        top1.addWidget(self._btn_refine)
+        top1.addWidget(self._btn_study)
         root.addLayout(top1)
+
+        tools = QHBoxLayout()
+        tools.setSpacing(8)
+        tools.addWidget(btn_csv)
+        tools.addWidget(btn_anki)
+        tools.addStretch(1)
+        tools.addWidget(self._btn_ankiconnect)
+        tools.addWidget(self._btn_supabase_sync)
 
         # 정제 진행률 바 영역 (진행 시에만 표시)
         refine_bar_layout = QHBoxLayout()
@@ -369,9 +384,9 @@ class ReviewWindow(QWidget):
         top2 = QHBoxLayout()
         top2.setSpacing(6)
 
-        lbl_jlpt = QLabel("JLPT 등급:")
-        lbl_jlpt.setStyleSheet("color: #7aa2f7; font-weight: bold; font-size: 12px;")
-        top2.addWidget(lbl_jlpt)
+        top2.addWidget(self._search, 1)
+        top2.addWidget(self._btn_star_filter)
+        top2.addWidget(QLabel("   JLPT  "))
 
         for tab in JLPT_TABS:
             btn = QPushButton(tab)
@@ -382,7 +397,7 @@ class ReviewWindow(QWidget):
             self._jlpt_buttons[tab] = btn
             top2.addWidget(btn)
 
-        top2.addStretch(1)
+
         root.addLayout(top2)
 
         # 카드 리스트 스크롤 영역
@@ -391,7 +406,8 @@ class ReviewWindow(QWidget):
         self._scroll_area.setStyleSheet("QScrollArea { border: none; background-color: #1a1b26; }")
 
         self._scroll_widget = QWidget()
-        self._scroll_widget.setStyleSheet("background-color: #1a1b26;")
+        self._scroll_widget.setObjectName("cardList")
+        self._scroll_widget.setStyleSheet("#cardList { background-color: #1a1b26; }")
         self._cards_layout = QVBoxLayout(self._scroll_widget)
         self._cards_layout.setContentsMargins(2, 6, 2, 6)
         self._cards_layout.setSpacing(8)
@@ -400,11 +416,17 @@ class ReviewWindow(QWidget):
 
         self._scroll_area.setWidget(self._scroll_widget)
         root.addWidget(self._scroll_area, 1)
+        self._empty = QLabel("")
+        self._empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty.setStyleSheet("color: #b6c4e3; font-size: 15px;")
+        self._empty.hide()
+        root.addWidget(self._empty, 1)
 
         self._btn_load_more = QPushButton("더 보기")
         self._btn_load_more.clicked.connect(lambda _checked=False: self.load_more_cards())
         self._btn_load_more.hide()
         root.addWidget(self._btn_load_more)
+        root.addLayout(tools)
 
     # ---------- 데이터 로드 및 필터 ----------
     def _set_jlpt_filter(self, val: str | None) -> None:
@@ -562,6 +584,14 @@ class ReviewWindow(QWidget):
             shown = shown_count
         total = self._vocab.count()
         has_filter = bool(q or starred_only or (jlpt_filter and jlpt_filter != "전체"))
+        self._scroll_area.setVisible(bool(shown))
+        self._empty.setVisible(not shown)
+        if not shown:
+            self._empty.setText(
+                "<b>조건에 맞는 단어가 없습니다</b><br><br>검색어나 중요 표시, JLPT 등급을 확인하세요."
+                if has_filter else
+                "<b>아직 저장한 단어가 없습니다</b><br><br>번역창에서 단어를 선택하고 S 키로 저장하세요."
+            )
         if has_filter:
             self._count.setText(f"{shown}개 (필터) / 총 {total}개")
         else:
@@ -857,7 +887,7 @@ class ReviewWindow(QWidget):
 
     def _on_refine_finished(self, _count: int) -> None:
         self._is_refining = False
-        self._btn_refine.setText("✨ AI 일괄 정제")
+        self._btn_refine.setText("AI 일괄 정제")
         self._refine_bar.hide()
         if self._last_refine_error:
             self._refine_status.setText(self._last_refine_error)
