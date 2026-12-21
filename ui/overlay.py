@@ -78,8 +78,9 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-pa
 #addBtn:hover { background: rgba(66,142,104,245); }
 #addBtn:disabled { background: rgba(48,53,64,175); color:#8a9aa0; border:1px solid rgba(85,95,115,90); }
 #transBtn { background: #242e46; color:#dbe9ff; border:1px solid rgba(115,145,205,150); border-radius:8px; padding:6px 11px; font-size:13px; font-family:'Malgun Gothic',sans-serif; }
-#transBtn:hover { background: rgba(58,88,136,245); }
-#transBtn:checked { background: #34579a; color: #ffffff; border-color: #94baff; }
+#transBtn:hover { background: #314266; border-color: rgba(145,180,245,210); }
+#transBtn:checked { background: #2b62b8; color: #ffffff; border: 1.5px solid #9cc2ff; font-weight: 600; }
+#transBtn:checked:hover { background: #3872cc; color: #ffffff; border-color: #c2dcff; }
 #transBtn:disabled { background: rgba(48,53,64,175); color:#8a9aa0; border:1px solid rgba(85,95,115,90); }
 """
 
@@ -384,6 +385,7 @@ class Overlay(QWidget):
         # 1) 상단 일본어 원문 (전체 폭)
         self._text = QLabel()
         self._text.setObjectName("sentence")
+        self._text.setTextFormat(Qt.TextFormat.RichText)
         self._text.setWordWrap(True)
         self._text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         v.addWidget(self._text)
@@ -638,6 +640,7 @@ class Overlay(QWidget):
         self._body_scroll.show()
         self._chip_host.show()
         self._resize_grip.show()
+        self._sync_furigana_button()
         self._furi_btn.show()
 
         if rect is not None:
@@ -753,21 +756,26 @@ class Overlay(QWidget):
         chip.released.connect(self._finish_chip_drag)
         return chip
 
+    def _sync_furigana_button(self) -> None:
+        self._furi_btn.setChecked(self._show_furigana)
+        self._furi_btn.setText("후리가나 ON (F)" if self._show_furigana else "후리가나 (F)")
+
     def _render_sentence_text(self) -> None:
         if not self._sentence:
             self._text.setText("")
             return
-        if self._show_furigana and self._current_morphs:
+        if self._show_furigana:
             self._text.setText(format_inline_furigana(self._sentence, self._current_morphs))
         else:
             self._text.setText(html.escape(self._sentence).replace("\n", "<br>"))
 
-    def toggle_furigana(self) -> bool:
+    def toggle_furigana(self, enabled: bool | None = None) -> bool:
         """상단 일본어 원문 인라인 후리가나 표시 토글."""
-        self._show_furigana = not self._show_furigana
-        self._furi_btn.setChecked(self._show_furigana)
-        self._render_sentence_text()
-        self._relayout()
+        self._show_furigana = (not self._show_furigana) if enabled is None else bool(enabled)
+        self._sync_furigana_button()
+        if not self._is_loading:
+            self._render_sentence_text()
+            self._relayout()
         return self._show_furigana
 
     def _highlight_selected_chip(self, target_morph) -> None:
