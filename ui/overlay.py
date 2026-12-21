@@ -657,6 +657,7 @@ class Overlay(QWidget):
             self._trans_btn.show()
 
         # 기존 칩 정리
+        self.end_chip_drag()
         self._chips.clear()
         while self._chip_flow.count() > 0:
             item = self._chip_flow.takeAt(0)

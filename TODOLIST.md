@@ -6,8 +6,9 @@ Codex와 Antigravity가 함께 사용하는 작업 목록입니다. 공통 개�
 
 `2843e4e` 이후 P2 일괄 수정분(`pytest` 220/220 통과, `ruff check .` 0건, `main.py --selftest` 통과, 실제 `jamdict.db` 검증 통과)을 검토했습니다.
 
-- [ ] **P2 · 칩 드래그 중 `show_result()`가 칩을 교체하면 릴리스 시 `IndexError` 발생** ([ui/overlay.py](ui/overlay.py#L660), [ui/overlay.py](ui/overlay.py#L833))
+- [x] **P2 · 칩 드래그 중 `show_result()`가 칩을 교체하면 릴리스 시 `IndexError` 발생** ([ui/overlay.py](ui/overlay.py#L660), [ui/overlay.py](ui/overlay.py#L834))
   `Overlay.show_result()`가 `self._chips.clear()`로 기존 칩을 교체할 때 `self.end_chip_drag()`를 호출하지 않습니다. 헤드리스 Qt 실제 `Overlay`에서 2개 칩 중 2번 칩(`index=1`)을 누른 상태로 `show_result()`가 1개 칩으로 교체된 뒤 마우스를 떼면 `_finish_chip_drag()`가 이전 `_drag_anchor_idx`로 `self._chips[start]`에 접근해 `IndexError: list index out of range`가 발생함을 확인했습니다.
+  - 수정 및 검증. 칩 목록을 비우기 직전에 `end_chip_drag()`를 호출합니다. 실제 PySide6 오프스크린 테스트 `test_show_result_cancels_drag_before_replacing_chips`에서 2→1, 2→2 교체 직후 이전 칩의 릴리스가 선택과 상세 열기를 유발하지 않고, 새 입력으로 클릭과 범위 선택이 동작함을 확인했습니다.
 - [ ] **P2 · `_on_auto_refine_done()` 실패 분기의 `context` 비교 누락** ([ui/overlay.py](ui/overlay.py#L1222))
   성공 분기([ui/overlay.py](ui/overlay.py#L1230))와 달리 실패 분기(`not formatted`)가 `self._current_saved.context == context`를 검사하지 않아, 이전 문장에서 실패한 정제가 새 문장의 동일 표제어 상세 패널 표시를 덮어쓸 수 있습니다.
 

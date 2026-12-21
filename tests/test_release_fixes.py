@@ -19,6 +19,62 @@ from morph.tokenizer import Morpheme
 from ui.overlay import Overlay
 
 
+class ChipDragReplacementTests(unittest.TestCase):
+    def test_show_result_cancels_drag_before_replacing_chips(self) -> None:
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+
+        app = QApplication.instance() or QApplication([])
+        rect = QRect(100, 100, 240, 80)
+        original = [Morpheme(word, word, "", "noun") for word in ("alpha", "beta")]
+        replacement = [Morpheme(word, word, "", "noun") for word in ("gamma", "delta")]
+
+        for count in (1, 2):
+            with self.subTest(replacement_count=count):
+                overlay = Overlay()
+                try:
+                    overlay._open_detail_for_morph = MagicMock()
+                    overlay.show_result("alpha beta", original, rect)
+                    app.processEvents()
+                    old_chip = overlay._chips[1]
+                    QTest.mousePress(old_chip, Qt.MouseButton.LeftButton)
+                    self.assertTrue(overlay._drag_selecting)
+                    self.assertEqual(overlay._drag_anchor_idx, 1)
+
+                    overlay.show_result("gamma delta" if count == 2 else "gamma", replacement[:count], rect)
+                    drag_state = (overlay._drag_selecting, overlay._drag_anchor_idx)
+                    outside = QPoint(-1000, -1000)
+                    old_chip.dragged.emit(outside)
+                    old_chip.released.emit(outside)
+                    overlay._open_detail_for_morph.assert_not_called()
+                    self.assertEqual(overlay._selected_idx, -1)
+                    self.assertEqual(drag_state, (False, -1))
+                    self.assertFalse(overlay._drag_selecting)
+                    self.assertEqual(overlay._drag_anchor_idx, -1)
+
+                    app.processEvents()
+                    first = overlay._chips[0]
+                    QTest.mouseClick(first, Qt.MouseButton.LeftButton)
+                    overlay._open_detail_for_morph.assert_called_once_with(replacement[0])
+                    self.assertEqual(overlay._selected_idx, 0)
+
+                    if count == 2:
+                        overlay._open_detail_for_morph.reset_mock()
+                        second = overlay._chips[1]
+                        QTest.mousePress(second, Qt.MouseButton.LeftButton)
+                        first_center = first.mapToGlobal(first.rect().center())
+                        second.dragged.emit(first_center)
+                        second.released.emit(first_center)
+                        overlay._open_detail_for_morph.assert_called_once()
+                        phrase = overlay._open_detail_for_morph.call_args.args[0]
+                        self.assertEqual(phrase.surface, "gammadelta")
+                        self.assertFalse(overlay._drag_selecting)
+                finally:
+                    overlay.close()
+                    overlay.deleteLater()
+                    app.processEvents()
+
+
 class P0ReleaseFixesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
