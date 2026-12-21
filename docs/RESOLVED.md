@@ -40,6 +40,11 @@
   - `34bbc01` 검증: 헤드리스 Qt 실제 `ReviewWindow`에서 백그라운드 `sync_now()`가 1건을 추가(`db_count=2`, `bg_pulled=1`)한 뒤 `_btn_supabase_sync.click()` 실행 시 상태가 `Supabase 받기 0 / 보내기 0`으로 표시되고 UI 목록은 `1`건에 머무름을 확인했습니다.
   - 수정 및 검증: 성공한 동기화는 수신 0건이어도 화면을 다시 읽습니다. 이전 백그라운드 수신을 검증하는 UI 회귀 테스트 통과.
 
+- [x] **ST-037 · P2 · 실제 Supabase 프로젝트 E2E 검증** (`6c36211..34bbc01`, [review/supabase_sync.py](../review/supabase_sync.py), [supabase/schema.sql](../supabase/schema.sql)).
+  - 검증 배경. 모의 PostgREST와 로컬 PostgreSQL 테스트를 통과한 뒤, 실제 Supabase 프로젝트에서 Push/Pull 및 변경 번호 커서 동작을 확인했습니다.
+  - 검증 결과. 격리된 임시 SQLite 단어장 A/B와 임시 인증 세션으로 비밀번호 로그인을 확인했습니다. A의 신규 등록을 B가 증분 수신하고, B의 설명 수정을 A가 증분 수신했습니다. A의 삭제가 원격 삭제 표식으로 저장되고 B에 반영됐으며, 등록·수정·삭제마다 원격 변경 번호가 증가하고 Pull 커서가 해당 변경을 포함했습니다. 재동기화해도 삭제된 단어가 복원되지 않았습니다.
+  - 정리. 고유한 테스트 행만 원격에서 제거하고 조회 결과가 0건임을 확인했습니다. 앞서 실행한 Supabase 회귀 테스트 47개, 전체 pytest 223개, Ruff 검사도 통과했습니다.
+
 ## 최신 리뷰 — `2f2d10c..e64119a`
 
 원격 추적 브랜치와 직전 리뷰의 공통 기준 `2f2d10c`부터 `e64119a`까지의 커밋을 검토했습니다.
