@@ -1221,7 +1221,12 @@ class Overlay(QWidget):
     def _on_auto_refine_done(self, lemma: str, context: str, jlpt: str, formatted: str) -> None:
         self._refining_lemmas.discard(lemma)
         if not formatted:
-            if self._current_saved is not None and self._current_saved.lemma == lemma and self._panel.isVisible():
+            if (
+                self._current_saved is not None
+                and self._current_saved.lemma == lemma
+                and self._current_saved.context == context
+                and self._panel.isVisible()
+            ):
                 self._render_detail_text(
                     self._current_saved.explanation or "AI 정제 결과 없음", self._active_kanji_fallback,
                 )

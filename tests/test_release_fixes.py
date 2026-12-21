@@ -75,6 +75,36 @@ class ChipDragReplacementTests(unittest.TestCase):
                     app.processEvents()
 
 
+class AutoRefineCompletionTests(unittest.TestCase):
+    def test_empty_result_only_renders_for_matching_context(self) -> None:
+        from types import SimpleNamespace
+
+        app = QApplication.instance() or QApplication([])
+        overlay = Overlay()
+        try:
+            overlay._current_saved = SimpleNamespace(
+                lemma="word", context="current sentence", explanation="Saved explanation",
+            )
+            overlay._refining_lemmas.add("word")
+            overlay._panel.isVisible = MagicMock(return_value=True)
+            overlay._render_detail_text = MagicMock()
+            app.processEvents()
+
+            overlay._on_auto_refine_done("word", "previous sentence", "", "")
+
+            self.assertNotIn("word", overlay._refining_lemmas)
+            overlay._render_detail_text.assert_not_called()
+
+            overlay._on_auto_refine_done("word", "current sentence", "", "")
+
+            overlay._render_detail_text.assert_called_once_with(
+                "Saved explanation", overlay._active_kanji_fallback,
+            )
+        finally:
+            overlay.close()
+            app.processEvents()
+
+
 class P0ReleaseFixesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
