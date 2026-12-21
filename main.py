@@ -234,12 +234,12 @@ class CaptureCoordinator:
         self._analysis_running = False
         self._pending_analysis = None
         self.auto_watch_enabled = False
+        self._watch_generation = 0
         self._last_captured_dhash: int | None = None
         self._last_watch_dhash: int | None = None
         self._watch_request_id: int | None = None
         self._watch_retry_at: float | None = None
         self._watch_retried = False
-        self._watch_capture_hidden = False
 
         self.bridge.partial_result.connect(self.on_partial_result)
         self.bridge.result.connect(self.on_result)
@@ -287,7 +287,7 @@ class CaptureCoordinator:
         """전역 ESC 폴백: 게임 창에 포커스가 묶여 있어도 선택기/오버레이를 즉시 닫는다."""
         if self._cancel_selection_fn():
             return
-        if self.overlay.isVisible() or self._watch_capture_hidden:
+        if self.overlay.isVisible() or getattr(self.overlay, "hidden_for_watch_capture", False) is True:
             if hasattr(self.overlay, "_on_close_clicked"):
                 self.overlay._on_close_clicked()
             else:
@@ -317,7 +317,10 @@ class CaptureCoordinator:
         self._start_analysis(image, captured_rect)
 
     def set_auto_watch(self, enabled: bool) -> None:
-        self.auto_watch_enabled = bool(enabled)
+        enabled = bool(enabled)
+        if self.auto_watch_enabled != enabled:
+            self._watch_generation += 1
+        self.auto_watch_enabled = enabled
         if not self.auto_watch_enabled:
             self._last_watch_dhash = None
             self._watch_request_id = None
@@ -335,7 +338,10 @@ class CaptureCoordinator:
             return (
                 isinstance(geom, QRect)
                 and isinstance(target, QRect)
-                and geom.intersects(target)
+                and geom.left() <= target.right()
+                and target.left() <= geom.right()
+                and geom.top() <= target.bottom()
+                and target.top() <= geom.bottom()
             )
         except Exception:  # noqa: BLE001
             return False
@@ -347,26 +353,35 @@ class CaptureCoordinator:
         target = getattr(self.overlay, "_last_anchor_rect", None)
         if target is None:
             return False
-        overlapped = self._overlay_intersects_rect(target)
+        hide_overlay = self._overlay_intersects_rect(target)
         generation = self.req_id
+        watch_generation = self._watch_generation
+
+        def watch_is_current() -> bool:
+            return (
+                self.auto_watch_enabled
+                and self.req_id == generation
+                and self._watch_generation == watch_generation
+            )
+
+        self.busy = True
         try:
-            if overlapped:
-                self.busy = True
-                self._watch_capture_hidden = True
-                self._hide_overlay_for_capture()
-                if self.req_id != generation or not self.auto_watch_enabled:
+            if hide_overlay:
+                self.overlay.hide_for_watch_capture()
+                QApplication.processEvents()
+                if not watch_is_current() or self._overlay_intersects_rect(target):
                     return False
             res = self._capture_rect_fn(target)
         except Exception:  # noqa: BLE001
             return False
         finally:
-            if overlapped:
-                self._watch_capture_hidden = False
-            if overlapped and self.req_id == generation:
-                self.busy = False
-                if self.auto_watch_enabled:
-                    self.overlay.show()
-        if res is None:
+            try:
+                if hide_overlay:
+                    self.overlay.finish_watch_capture(restore=self.req_id == generation)
+            finally:
+                if self.req_id == generation:
+                    self.busy = False
+        if res is None or not watch_is_current():
             return False
         image, rect = res
         cur_dhash = compute_dhash(image)
@@ -608,35 +623,36 @@ def _build_safe_hotkeys(
     escape_cb=None,
     parser=None,
 ) -> dict[str, object]:
-    """잘못된 .env 핫키 표기나 빈 값으로 앱이 크래시하지 않도록 검증 후 기본값으로 폴백."""
+    """명시적으로 지정한 핫키를 먼저 등록하고 비어 있는 조합에만 기본값을 사용한다."""
     parse_fn = parser if parser is not None else keyboard.HotKey.parse
     hotkeys: dict[str, object] = {}
-    used = set()
-    fallbacks = []
+    registered = set()
 
-    def bind(key, callback):
-        keys = frozenset(parse_fn(key) or (key,))
-        if keys in used:
-            return False
-        used.add(keys)
+    def register(key: str, callback: object) -> None:
+        combination = frozenset(parse_fn(key) or (key,))
+        if combination in registered:
+            raise ValueError("이미 등록된 키 조합")
+        registered.add(combination)
         hotkeys[key] = callback
-        return True
 
     if escape_cb is not None:
-        bind("<esc>", escape_cb)
+        register("<esc>", escape_cb)
+    defaults = []
     for label, configured, default_key, callback in entries:
         key = (configured or "").strip()
         if key:
             try:
-                if bind(key, callback):
-                    continue
-                print(f"중복 핫키 설정({label}={key!r})", file=sys.stderr)
-            except ValueError:
-                print(f"잘못된 핫키 설정({label}={key!r})", file=sys.stderr)
-        fallbacks.append((label, default_key, callback))
-    for label, key, callback in fallbacks:
-        if not bind(key, callback):
-            print(f"기본 핫키 {key!r}가 이미 사용 중입니다. {label}에 다른 키를 지정하세요.", file=sys.stderr)
+                register(key, callback)
+                continue
+            except Exception as e:  # noqa: BLE001
+                print(f"핫키 설정({label}={key!r}: {e}) → 기본값 시도", file=sys.stderr)
+        defaults.append((label, default_key, callback))
+
+    for label, key, callback in defaults:
+        try:
+            register(key, callback)
+        except Exception as e:  # noqa: BLE001
+            print(f"핫키 등록 생략({label}={key!r}: {e})", file=sys.stderr)
     return hotkeys
 
 

@@ -1,4 +1,4 @@
-"""최종 릴리즈 전 결함 수정 회귀 테스트 (P0 / P1)."""
+"""최종 릴리즈 전 결함 수정 회귀 테스트 (P0 / P1 / P2)."""
 
 from __future__ import annotations
 
@@ -206,11 +206,13 @@ class P0ReleaseFixesTests(unittest.TestCase):
             translation="테스트",
         )
         capture_calls = 0
+        captured_overlay = []
 
         def _fake_capture(target):
             nonlocal capture_calls
             self.assertFalse(ov.isVisible() and ov.geometry().intersects(target))
             capture_calls += 1
+            captured_overlay.append(coord._overlay_intersects_rect(target))
             return img, target
 
         coord = CaptureCoordinator(
@@ -225,13 +227,13 @@ class P0ReleaseFixesTests(unittest.TestCase):
             self.assertTrue(coord.auto_watch_enabled)
             self.assertFalse(coord.poll_watch_region())
 
-        # 2) 오버레이가 감시 영역과 겹쳐도 잠시 숨겨 자기 자신을 캡처하지 않음
+        # 2) 오버레이가 감시 영역과 겹치면 가린 영역을 드러낸 뒤 캡처
         ov.setGeometry(QRect(90, 90, 300, 120))
-        coord._last_watch_dhash = None
         before = capture_calls
-        with patch("main.threading.Thread"):
-            self.assertTrue(coord.poll_watch_region())
+        self.assertFalse(coord.poll_watch_region())
         self.assertEqual(capture_calls, before + 1)
+        self.assertFalse(captured_overlay[-1])
+        self.assertTrue(ov.isVisible())
 
         # 3) 오버레이 닫기 시 자동 감시 자동 해제
         ov._on_close_clicked()
@@ -531,9 +533,8 @@ class P1ReleaseFixesTests(unittest.TestCase):
                 self.assertIn("401", win._refine_status.text())
                 self.assertFalse(win.is_refining())
 
-                # 이후 show() 재진입 시 이미 실패한 항목만 있으면 자동 재시도하지 않음
+                # 인증 오류 이후 show() 재진입 시 자동 재시도하지 않음
                 explainer.refine_words_batch.reset_mock()
-                win._failed_refine_words = {win._refine_identity(r) for r in store.all()}
                 win.show()
                 self._app.processEvents()
                 self.assertEqual(explainer.refine_words_batch.call_count, 0)
@@ -789,11 +790,18 @@ class P1ReleaseFixesTests(unittest.TestCase):
             conn = sqlite3.connect(str(src_db))
             conn.execute("CREATE TABLE character (literal TEXT)")
             conn.execute("INSERT INTO character VALUES ('裏')")
-            conn.executescript("""
-                CREATE TABLE Entry (id INTEGER); INSERT INTO Entry VALUES (1);
-                CREATE TABLE Kana (reading TEXT); INSERT INTO Kana VALUES ('うら');
-                CREATE TABLE SenseGloss (gloss TEXT); INSERT INTO SenseGloss VALUES ('reverse');
-            """)
+            conn.executescript(
+                """
+                CREATE TABLE Entry (idseq INTEGER);
+                CREATE TABLE Kana (idseq INTEGER, text TEXT);
+                CREATE TABLE Sense (id INTEGER, idseq INTEGER);
+                CREATE TABLE SenseGloss (sid INTEGER, text TEXT);
+                INSERT INTO Entry VALUES (1);
+                INSERT INTO Kana VALUES (1, 'うら');
+                INSERT INTO Sense VALUES (2, 1);
+                INSERT INTO SenseGloss VALUES (2, 'reverse side');
+                """
+            )
             conn.commit()
             conn.close()
 
@@ -1458,6 +1466,452 @@ class P1ReleaseFixesTests(unittest.TestCase):
         self.assertEqual(scene3.sentence, "")
         free3.analyze_text.assert_not_called()
         paid3.analyze_text.assert_not_called()
+
+
+class P2ReleaseFixesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+
+    def _finish_refine(self, win) -> None:
+        if win._refine_thread is not None:
+            win._refine_thread.join(timeout=2.0)
+            self.assertFalse(win._refine_thread.is_alive())
+        self._app.processEvents()
+        self.assertFalse(win.is_refining())
+
+    def test_reused_row_id_does_not_skip_new_word(self) -> None:
+        from llm.backend import RefinedEntry
+        from review.store import Saved, VocabStore
+        from review.view import ReviewWindow
+
+        store = VocabStore(":memory:")
+        explainer = MagicMock()
+        win = ReviewWindow(store, explainer=explainer)
+        try:
+            store.save(Saved(lemma="猫", explanation="고양이"))
+            old_id = store.get_by_lemma("猫")["id"]
+            explainer.refine_words_batch.return_value = {}
+            win.show()
+            self._finish_refine(win)
+            self.assertFalse(win.has_unrefined_words(include_failed=False))
+
+            win.close()
+            # 동기화용 삭제 표식을 제거해 구버전 SQLite의 행 ID 재사용을 재현한다.
+            store.delete(old_id)
+            with store._lock, store.conn:
+                store.conn.execute("DELETE FROM saved_words WHERE id = ? AND deleted_at IS NOT NULL", (old_id,))
+            store.save(Saved(lemma="犬", explanation="개"))
+            self.assertEqual(store.get_by_lemma("犬")["id"], old_id)
+            explainer.refine_words_batch.return_value = {"犬": RefinedEntry("N5", "개")}
+            win.show()
+            self._finish_refine(win)
+            self.assertFalse(win.has_unrefined_words())
+            explainer.refine_words_batch.assert_called_with([("犬", "")])
+        finally:
+            win.close()
+            self._finish_refine(win)
+            store.close()
+
+    def test_dictionary_recovers_after_initial_db_lock(self) -> None:
+        import sqlite3
+        from contextlib import closing
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "jamdict.db"
+            jam = MagicMock(db_file=str(path), ready=True)
+            char = SimpleNamespace(
+                literal="裏",
+                rm_groups=[SimpleNamespace(
+                    on_readings=[SimpleNamespace(value="リ")], kun_readings=[], readings=[]
+                )],
+                meanings=lambda **_: ["뒤"],
+            )
+            jam.get_char.return_value = char
+            jam.lookup.return_value = SimpleNamespace(
+                entries=[SimpleNamespace(senses=[SimpleNamespace(gloss=["배신"])])]
+            )
+            with closing(sqlite3.connect(path)) as writer:
+                writer.execute("CREATE TABLE character (literal TEXT)")
+                writer.execute("BEGIN EXCLUSIVE")
+                dictionary = Dictionary(jam=jam)
+                self.assertFalse(dictionary.available())
+                self.assertEqual(dictionary.kanji_info("裏")["on"], [])
+                self.assertEqual(dictionary.lookup_word("裏切り"), "")
+                writer.rollback()
+
+            self.assertTrue(dictionary.available())
+            self.assertEqual(dictionary.kanji_info("裏")["on"], ["リ"])
+            self.assertEqual(dictionary.lookup_word("裏切り"), "배신")
+
+    def test_cancelled_local_ocr_initialization_skips_inference(self) -> None:
+        from ocr.fallback import OcrWithFallback
+
+        primary = MagicMock()
+        primary.ocr.return_value = ""
+        fallback = MagicMock()
+        fallback.ocr.return_value = "猫"
+        cancelled = False
+
+        def load_fallback():
+            nonlocal cancelled
+            cancelled = True
+            return fallback
+
+        factory = MagicMock(side_effect=load_fallback)
+        ocr = OcrWithFallback(primary, factory)
+        old_image = object()
+        new_image = object()
+        self.assertEqual(ocr.ocr(old_image, is_cancelled=lambda: cancelled), "")
+        fallback.ocr.assert_not_called()
+        self.assertEqual(ocr.ocr(new_image), "猫")
+        self.assertIs(fallback.ocr.call_args.args[0], new_image)
+        factory.assert_called_once()
+
+    def test_installer_rejects_kanji_only_database(self) -> None:
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+
+        from tools import setup_jamdict_db
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "jamdict.db"
+            with closing(sqlite3.connect(path)) as conn:
+                conn.executescript(
+                    "CREATE TABLE character (literal TEXT); INSERT INTO character VALUES ('裏');"
+                )
+            self.assertFalse(setup_jamdict_db.verify_jamdict_db(path))
+            with (
+                patch.object(setup_jamdict_db, "_fetch_bytes", side_effect=TimeoutError) as fetch,
+                self.assertRaises(TimeoutError),
+            ):
+                setup_jamdict_db.install_jamdict_db(path)
+            fetch.assert_called_once()
+            with closing(sqlite3.connect(path)) as conn:
+                self.assertEqual(conn.execute("SELECT literal FROM character").fetchone(), ("裏",))
+
+    def test_openai_http_400_stream_falls_back_to_non_streaming(self) -> None:
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+
+        from llm.backend import OpenAICompatExplainer
+
+        url = "https://example.invalid/v1"
+        explainer = OpenAICompatExplainer(api_key="test", base_url=url)
+        image = Image.new("RGB", (200, 100))
+        with (
+            patch("llm.backend._open_openai_request", side_effect=HTTPError(
+                url, 400, "Streaming is unsupported", None, None
+            )) as stream,
+            patch("llm.backend.post_openai_chat", return_value=(
+                '{"sentence":"猫がいる。","translation":"고양이가 있다.","words":[]}'
+            )) as post,
+        ):
+            result = explainer.analyze_image_stream(image, on_partial=MagicMock())
+        self.assertEqual(result.translation, "고양이가 있다.")
+        stream.assert_called_once()
+        post.assert_called_once()
+
+    def test_migration_preserves_v1_ai_candidates_and_legacy_manual_opt_in(self) -> None:
+        import sqlite3
+        from contextlib import closing
+
+        from review.store import _SCHEMA, VocabStore
+        from review.view import WordEditDialog
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for version in (0, 1, 2):
+                with self.subTest(version=version):
+                    path = Path(tmpdir) / f"legacy-{version}.db"
+                    with closing(sqlite3.connect(path)) as conn:
+                        conn.executescript(_SCHEMA)
+                        conn.executescript(
+                            "INSERT INTO saved_words (lemma, explanation, jlpt) "
+                            "VALUES ('犬', '개', 'N5');"
+                            "INSERT INTO saved_words (lemma, explanation, jlpt, manual_edited) "
+                            "VALUES ('約束', '내가 쓴 메모', 'N3', 1);"
+                        )
+                        if version == 0:
+                            conn.execute("ALTER TABLE saved_words DROP COLUMN manual_edited")
+                        elif version == 1:
+                            conn.execute("PRAGMA user_version = 1")
+                            conn.execute(
+                                "INSERT INTO saved_words (lemma, explanation, jlpt) "
+                                "VALUES ('猫', '고양이', '')"
+                            )
+                        else:
+                            conn.execute("PRAGMA user_version = 2")
+                            conn.execute("UPDATE saved_words SET manual_edited = 1")
+                        conn.commit()
+
+                    store = VocabStore(path)
+                    try:
+                        if version != 1:
+                            self.assertEqual(store.get_unrefined_words(), [])
+                            dialog = WordEditDialog(store, store.get_by_lemma("犬"))
+                            try:
+                                dialog._btn_allow_ai_refine.setChecked(True)
+                                dialog._on_save()
+                                self._app.processEvents()
+                            finally:
+                                dialog.close()
+                                self._app.processEvents()
+                        expected = ["犬", "猫"] if version == 1 else ["犬"]
+                        self.assertCountEqual([row["lemma"] for row in store.get_unrefined_words()], expected)
+                        self.assertEqual(store.get_by_lemma("約束")["manual_edited"], 1)
+                        self.assertEqual(store.get_by_lemma("犬")["explanation"], "개")
+                    finally:
+                        store.close()
+                    reopened = VocabStore(path)
+                    try:
+                        self.assertCountEqual([row["lemma"] for row in reopened.get_unrefined_words()], expected)
+                    finally:
+                        reopened.close()
+
+    def test_watch_captures_overlapped_region_and_restores_overlay(self) -> None:
+        from unittest.mock import patch
+
+        from main import Bridge, CaptureCoordinator
+
+        rect = QRect(100, 100, 240, 80)
+        image = Image.new("RGB", (240, 80))
+        overlay = Overlay()
+        visibility = []
+
+        def capture(target):
+            visibility.append(overlay.isVisible())
+            return (image, target) if len(visibility) > 1 else None
+
+        try:
+            overlay.show_result("猫", [], rect, translation="고양이")
+            overlay.setGeometry(QRect(100, 100, 400, 150))
+            self._app.processEvents()
+            coord = CaptureCoordinator(overlay, MagicMock(), None, Bridge(), capture_rect_fn=capture)
+            overlay.toggle_auto_watch(True)
+            self.assertFalse(coord.poll_watch_region())
+            self.assertTrue(overlay.isVisible())
+            self.assertFalse(coord.busy)
+            with patch.object(coord, "_start_analysis") as analyze:
+                self.assertTrue(coord.poll_watch_region())
+                analyze.assert_called_once_with(image, rect, auto_watch=True)
+            self.assertEqual(visibility, [False, False])
+            self.assertTrue(overlay.isVisible())
+            self.assertTrue(coord.auto_watch_enabled)
+        finally:
+            overlay.close()
+            self._app.processEvents()
+
+    def test_watch_interruption_restores_only_open_overlay_and_skips_analysis(self) -> None:
+        from unittest.mock import patch
+
+        from main import Bridge, CaptureCoordinator
+
+        rect = QRect(100, 100, 240, 80)
+        image = Image.new("RGB", (240, 80))
+        actions = ("disable while hidden", "escape while hidden", "close button", "window close", "restart watch")
+        for action in actions:
+            with self.subTest(action=action):
+                overlay = Overlay()
+                try:
+                    overlay.show_result("猫", [], rect, translation="고양이")
+                    overlay.setGeometry(QRect(100, 100, 400, 150))
+                    self._app.processEvents()
+
+                    def capture(target, action=action, overlay=overlay):
+                        if action == "close button":
+                            overlay._on_close_clicked()
+                        elif action == "window close":
+                            overlay.close()
+                        elif action == "restart watch":
+                            overlay.toggle_auto_watch(False)
+                            overlay.toggle_auto_watch(True)
+                        return image, target
+
+                    grab = MagicMock(side_effect=capture)
+                    coord = CaptureCoordinator(overlay, MagicMock(), None, Bridge(), capture_rect_fn=grab)
+                    overlay.toggle_auto_watch(True)
+
+                    def process_events(action=action, overlay=overlay, coord=coord):
+                        if action == "disable while hidden":
+                            overlay.toggle_auto_watch(False)
+                        elif action == "escape while hidden":
+                            coord.on_escape()
+
+                    with (
+                        patch.object(coord, "_start_analysis") as analyze,
+                        patch("main.QApplication.processEvents", side_effect=process_events),
+                    ):
+                        self.assertFalse(coord.poll_watch_region())
+                        analyze.assert_not_called()
+                    self.assertFalse(coord.busy)
+                    self.assertEqual(overlay.isVisible(), action in ("disable while hidden", "restart watch"))
+                    self.assertEqual(coord.auto_watch_enabled, action == "restart watch")
+                    self.assertEqual(grab.call_count, 0 if action.endswith("while hidden") else 1)
+                finally:
+                    overlay.close()
+                    self._app.processEvents()
+
+    def test_gemini_transport_errors_stop_batch_and_stream_without_retry(self) -> None:
+        from importlib import import_module
+        from importlib.util import find_spec
+        from unittest.mock import patch
+
+        from llm.backend import GeminiExplainer, GeminiFallbackExplainer
+        from review.store import Saved, VocabStore
+        from review.view import ReviewWindow
+
+        transports = [import_module(name) for name in ("httpx", "httpx2") if find_spec(name)]
+        self.assertTrue(transports)
+        for transport in transports:
+            free = GeminiExplainer("test")
+            try:
+                dns_error = transport.ConnectError("[Errno 11001] getaddrinfo failed")
+                with self.subTest(transport=transport.__name__, path="batch"):
+                    store = VocabStore(":memory:")
+                    paid = MagicMock()
+                    win = ReviewWindow(store, explainer=GeminiFallbackExplainer(free, paid))
+                    try:
+                        for i in range(25):
+                            store.save(Saved(lemma=f"単語{i}", explanation="뜻"))
+                        with patch.object(free._client.models, "generate_content", side_effect=dns_error) as generate:
+                            win.show()
+                            self._finish_refine(win)
+                        self.assertEqual(generate.call_count, 1)
+                        paid.refine_words_batch.assert_not_called()
+                        self.assertIn("getaddrinfo failed", win._refine_status.text())
+                        self.assertEqual(len(store.get_unrefined_words(limit=0)), 25)
+                    finally:
+                        win.close()
+                        if win._refine_thread is not None:
+                            win._refine_thread.join(timeout=2.0)
+                        self._app.processEvents()
+                        store.close()
+
+                for error in (
+                    dns_error,
+                    transport.ReadTimeout(""),
+                    transport.ConnectTimeout(""),
+                    transport.RemoteProtocolError("Server disconnected without sending a response"),
+                ):
+                    with (
+                        self.subTest(transport=transport.__name__, error=type(error).__name__),
+                        patch.object(free._client.models, "generate_content_stream", side_effect=error),
+                        patch.object(free, "analyze_image") as fallback,
+                    ):
+                        with self.assertRaises(type(error)):
+                            free.analyze_image_stream(Image.new("RGB", (100, 50)))
+                        fallback.assert_not_called()
+            finally:
+                close_client = getattr(free._client, "close", None)
+                if close_client is not None:
+                    close_client()
+
+    def test_batch_network_timeout_stops_remaining_chunks_and_surfaces_status(self) -> None:
+        from unittest.mock import patch
+
+        from llm.backend import GeminiFallbackExplainer, OpenAICompatExplainer
+        from review.store import Saved, VocabStore
+        from review.view import ReviewWindow
+
+        store = VocabStore(":memory:")
+        free = OpenAICompatExplainer(api_key="test", base_url="https://example.invalid/v1")
+        paid = MagicMock()
+        win = ReviewWindow(store, explainer=GeminiFallbackExplainer(free, paid))
+        try:
+            for i in range(25):
+                store.save(Saved(lemma=f"単語{i}", explanation="뜻"))
+            with patch("llm.backend.post_openai_chat", side_effect=TimeoutError("request timed out")) as post:
+                win.show()
+                self._finish_refine(win)
+                post.assert_called_once()
+            self.assertIn("request timed out", win._refine_status.text())
+            self.assertEqual(len(store.get_unrefined_words(limit=0)), 25)
+            paid.refine_words_batch.assert_not_called()
+        finally:
+            win.close()
+            self._finish_refine(win)
+            store.close()
+
+    def test_hotkey_fallback_does_not_override_existing_combination(self) -> None:
+        from main import _build_safe_hotkeys
+
+        capture, quit_app, recapture, escape = (MagicMock() for _ in range(4))
+        entries = [
+            ("QUIT_HOTKEY", "invalid++key", "<alt>+x", quit_app),
+            ("CAPTURE_HOTKEY", "x+<alt>", "<alt>+c", capture),
+            ("RECAPTURE_HOTKEY", "<esc>", "<alt>+r", recapture),
+        ]
+        for order in (entries, list(reversed(entries))):
+            with self.subTest(order=[entry[0] for entry in order]):
+                self.assertEqual(
+                    _build_safe_hotkeys(order, escape_cb=escape),
+                    {"x+<alt>": capture, "<alt>+r": recapture, "<esc>": escape},
+                )
+
+    def test_auth_error_blocks_auto_refine_on_reopen_until_manual_retry(self) -> None:
+        from urllib.error import HTTPError
+
+        from llm.backend import RefinedEntry
+        from review.store import Saved, VocabStore
+        from review.view import ReviewWindow
+
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        explainer = MagicMock()
+        refine = explainer.refine_words_batch
+        refine.side_effect = HTTPError("https://example.invalid", 401, "Unauthorized", None, None)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = VocabStore(Path(tmpdir) / "vocab.db")
+            win = None
+            try:
+                for i in range(25):
+                    store.save(Saved(lemma=f"単語{i}", surface=f"単語{i}", explanation="뜻"))
+                win = ReviewWindow(store, explainer=explainer)
+                win.reload()
+
+                def finish_refine() -> None:
+                    if win._refine_thread is not None:
+                        win._refine_thread.join(timeout=2.0)
+                        self.assertFalse(win._refine_thread.is_alive())
+                    app.processEvents()
+                    self.assertFalse(win.is_refining())
+
+                win.show()
+                finish_refine()
+                self.assertEqual(refine.call_count, 1)
+                self.assertIn("401", win._refine_status.text())
+
+                win.close()
+                app.processEvents()
+                win.show()
+                finish_refine()
+                self.assertEqual(refine.call_count, 1)
+
+                refine.side_effect = lambda items: {
+                    word: RefinedEntry(jlpt="N5", meaning="정제된 뜻") for word, _ in items
+                }
+                win._btn_refine.click()
+                finish_refine()
+                self.assertEqual(refine.call_count, 4)
+                self.assertFalse(win.has_unrefined_words())
+
+                win.close()
+                app.processEvents()
+                store.save(Saved(lemma="新語", surface="新語", explanation="뜻"))
+                win.reload()
+                win.show()
+                finish_refine()
+                self.assertEqual(refine.call_count, 5)
+                self.assertFalse(win.has_unrefined_words())
+            finally:
+                if win is not None:
+                    win.close()
+                    if win._refine_thread is not None:
+                        win._refine_thread.join(timeout=2.0)
+                    app.processEvents()
+                store.close()
 
 
 if __name__ == "__main__":

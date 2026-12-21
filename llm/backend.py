@@ -1315,9 +1315,12 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         except Exception as e:
             if is_cancelled is not None and is_cancelled():
                 return SceneAnalysis()
+            if isinstance(e, urllib.error.HTTPError):
+                if e.code == 400 and not (_is_auth_error(e) or _is_quota_error(e)):
+                    return self.analyze_image(image, is_cancelled=is_cancelled)
+                raise
             if (
                 isinstance(e, ValueError)
-                or (isinstance(e, urllib.error.HTTPError) and 300 <= e.code < 400)
                 or _is_quota_error(e)
                 or _is_auth_error(e)
                 or _is_timeout_or_network_error(e)
@@ -1391,7 +1394,7 @@ class GeminiKeyFallback:
                 return self._paid
             return self._free
 
-    def run(self, fn, *, is_cancelled=None):
+    def run(self, fn, *, is_cancelled=None, can_fallback=None):
         if is_cancelled is not None and is_cancelled():
             return None
         with self._lock:
@@ -1405,7 +1408,11 @@ class GeminiKeyFallback:
         try:
             return fn(self._free)
         except Exception as e:
-            if self._paid is None or (is_cancelled is not None and is_cancelled()):
+            if (
+                self._paid is None
+                or (is_cancelled is not None and is_cancelled())
+                or (can_fallback is not None and not can_fallback(e))
+            ):
                 raise
             with self._lock:
                 if _is_auth_error(e):
@@ -1527,7 +1534,10 @@ class GeminiFallbackExplainer(Explainer):
         return self._fb.run(lambda b: b.prefetch_explanations(sentence, words))
 
     def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
-        return self._fb.run(lambda b: b.refine_words_batch(items))
+        return self._fb.run(
+            lambda b: b.refine_words_batch(items),
+            can_fallback=lambda e: not _is_timeout_or_network_error(e),
+        )
 
     def get_cached_explanation(self, word: str, sentence: str) -> str | None:
         free_fn = getattr(self._fb._free, "get_cached_explanation", None)
@@ -1563,6 +1573,12 @@ def _is_timeout_or_network_error(e: Exception) -> bool:
         return e.code in (408, 500, 502, 503, 504)
     if isinstance(e, (TimeoutError, ConnectionError, urllib.error.URLError)):
         return True
+    # Gemini SDK releases use either httpx or httpx2. Inspect the loaded transports
+    # so other backends do not need to import either optional client.
+    for module_name in ("httpx", "httpx2"):
+        transport_error = getattr(sys.modules.get(module_name), "TransportError", None)
+        if transport_error is not None and isinstance(e, transport_error):
+            return True
     code = getattr(e, "code", None)
     if code in (500, 502, 503, 504):
         return True

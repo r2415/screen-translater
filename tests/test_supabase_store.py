@@ -161,7 +161,7 @@ class TestSupabaseStoreV3(unittest.TestCase):
             finally:
                 reopened.close()
 
-            # v0 및 v1 DB는 v2의 manual_edited=1 백필과 v3 백필을 모두 적용해야 한다.
+            # v0는 기존 설명을 보호하고, v1은 편집 플래그를 반영한 뒤 v3로 업그레이드한다.
             for legacy_ver in (0, 1):
                 legacy_path = Path(tmpdir) / f"legacy_v{legacy_ver}.db"
                 _create_legacy_v1_db(legacy_path, legacy_ver)
@@ -172,7 +172,7 @@ class TestSupabaseStoreV3(unittest.TestCase):
                     row = legacy_store.get_by_lemma("約束")
                     self.assertIsNotNone(row)
                     assert row is not None
-                    self.assertEqual(row["manual_edited"], 1)
+                    self.assertEqual(row["manual_edited"], 1 if legacy_ver == 0 else 0)
                     self.assertTrue(row["updated_at"].endswith("Z"))
                     self.assertEqual(row["meta_updated_at"], row["updated_at"])
                     self.assertEqual(row["dirty"], 1)
@@ -540,6 +540,8 @@ class TestSupabaseStoreV3(unittest.TestCase):
         assert utc_val is not None
         self.assertTrue(utc_val.endswith("Z"))
         self.assertEqual(utc_iso_to_local(utc_val), "2026-12-20T18:30:45")
+        precise = "2026-12-20T18:30:45.123456"
+        self.assertEqual(utc_iso_to_local(local_iso_to_utc(precise)), precise)
 
 
 class TestSupabaseMergeAndApply(unittest.TestCase):

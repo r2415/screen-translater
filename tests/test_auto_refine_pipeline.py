@@ -149,14 +149,18 @@ class TestAutoRefinePipeline(unittest.TestCase):
     def test_srs_card_shows_jlpt_badge(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = VocabStore(Path(tmpdir) / "test_srs_badge.db")
+            session = None
             try:
-                store.save(Saved(lemma="食べる", surface="食べる", reading="たべる", explanation="먹다", jlpt="N5"))
-                store.save(Saved(lemma="未知語", surface="未知語", reading="みちご", explanation="알 수 없음"))
+                # 신규 카드는 최근 저장 순서로 표시된다. 시스템 시계 정밀도에 의존하지 않는다.
+                times = ["2026-12-20T10:00:00.000001", "2026-12-20T10:00:00.000002"]
+                with patch("review.store._now", side_effect=times):
+                    store.save(Saved(lemma="未知語", surface="未知語", reading="みちご", explanation="알 수 없음"))
+                    store.save(Saved(lemma="食べる", surface="食べる", reading="たべる", explanation="먹다", jlpt="N5"))
 
                 session = ReviewSession(store)
                 session.show()
                 QApplication.processEvents()
-                self.assertEqual(len(session._queue), 2)
+                self.assertEqual([row["lemma"] for row in session._queue], ["食べる", "未知語"])
 
                 # Card 1: 食べる has jlpt=N5
                 self.assertFalse(session._showing_back)
@@ -173,6 +177,9 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 self.assertTrue(session._showing_back)
                 self.assertFalse(session._jlpt_badge.isVisible())
             finally:
+                if session is not None:
+                    session.close()
+                    QApplication.processEvents()
                 store.close()
 
     def test_show_event_triggers_refine_automatically(self):

@@ -81,7 +81,7 @@ class Dictionary:
                     self._jam_available = False
                     return False
                 uri = f"{Path(db_file).resolve().as_uri()}?mode=ro"
-                conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+                conn = sqlite3.connect(uri, uri=True, timeout=0)
                 try:
                     conn.execute("SELECT 1 FROM character LIMIT 1").fetchone()
                 finally:
@@ -94,8 +94,9 @@ class Dictionary:
             return self._jam_available
         except sqlite3.OperationalError as exc:
             error_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
-            if error_code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
-                self._jam_available = False
+            if error_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return False
+            self._jam_available = False
             return False
         except Exception:  # noqa: BLE001
             self._jam_available = False

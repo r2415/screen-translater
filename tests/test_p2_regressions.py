@@ -111,10 +111,14 @@ def test_installer_rejects_character_only_database(tmp_path):
         conn.executescript("CREATE TABLE character (literal TEXT); INSERT INTO character VALUES ('a');")
         assert not verify_jamdict_db(path)
         conn.executescript("""
-            CREATE TABLE Entry (id INTEGER); INSERT INTO Entry VALUES (1);
-            CREATE TABLE Kana (reading TEXT); INSERT INTO Kana VALUES ('a');
-            CREATE TABLE SenseGloss (gloss TEXT); INSERT INTO SenseGloss VALUES ('a');
+            CREATE TABLE Entry (idseq INTEGER); INSERT INTO Entry VALUES (1);
+            CREATE TABLE Kana (idseq INTEGER, text TEXT); INSERT INTO Kana VALUES (1, 'a');
+            CREATE TABLE Sense (id INTEGER, idseq INTEGER); INSERT INTO Sense VALUES (2, 1);
+            CREATE TABLE SenseGloss (sid INTEGER, text TEXT); INSERT INTO SenseGloss VALUES (3, 'a');
         """)
+        assert not verify_jamdict_db(path)
+        with conn:
+            conn.execute("INSERT INTO SenseGloss VALUES (2, 'a')")
         assert verify_jamdict_db(path)
     finally:
         conn.close()
@@ -144,7 +148,7 @@ def test_legacy_one_shot_can_be_explicitly_enabled_for_batch_refine(tmp_path, re
     try:
         original.save(Saved(lemma="鳥", surface="鳥", explanation="새", jlpt="N5"))
         original.save(Saved(lemma="空", surface="空", explanation=""))
-        original.conn.execute("PRAGMA user_version = 1")
+        original.conn.execute("PRAGMA user_version = 0")
         original.conn.commit()
     finally:
         original.close()
@@ -153,7 +157,9 @@ def test_legacy_one_shot_can_be_explicitly_enabled_for_batch_refine(tmp_path, re
         assert store.get_unrefined_words() == []
         dialog = WordEditDialog(store, store.get_by_lemma("鳥"))
         try:
-            dialog._btn_allow_refine.click()
+            dialog._btn_allow_ai_refine.click()
+            assert store.get_unrefined_words() == []
+            dialog._btn_save.click()
             assert [row["lemma"] for row in store.get_unrefined_words()] == ["鳥"]
             assert store.get_by_lemma("鳥")["explanation"] == "새"
             assert store.get_by_lemma("空")["manual_edited"] == 1
@@ -161,6 +167,41 @@ def test_legacy_one_shot_can_be_explicitly_enabled_for_batch_refine(tmp_path, re
             dialog.close()
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("explanation", ["", "메모", "[핵심] 메모"])
+def test_manual_refine_permission_applies_with_edits_only_on_save(review_window, explanation):
+    from review.view import WordEditDialog
+
+    _, store, _, _ = review_window
+    store.save(Saved(lemma="鳥", gloss="bird"))
+    row_id = store.get_by_lemma("鳥")["id"]
+    store.update_word(row_id, explanation=explanation)
+    store.mark_rows_synced(store.get_dirty_rows())
+    assert not store.get_dirty_rows()
+    for save in (False, True):
+        original = store.get_by_lemma("鳥")
+        dialog = WordEditDialog(store, original)
+        try:
+            dialog._reading_edit.setText("とり")
+            dialog._btn_allow_ai_refine.click()
+            assert dict(store.get_by_lemma("鳥")) == dict(original)
+            if save:
+                dialog._btn_save.click()
+            else:
+                dialog._btn_cancel.click()
+            QApplication.processEvents()
+            row = store.get_by_lemma("鳥")
+            if save:
+                assert row["reading"] == "とり"
+                assert row["explanation"] == explanation
+                assert row["manual_edited"] == 0
+                assert row["dirty"] == 1
+            else:
+                assert dict(row) == dict(original)
+        finally:
+            dialog.close()
+            QApplication.processEvents()
 
 
 def test_watch_captures_under_overlapping_overlay_and_restores_it(review_window):
