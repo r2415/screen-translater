@@ -49,11 +49,11 @@ SCREEN_MARGIN = 12
 RESIZE_MARGIN = 6
 
 _STYLE = """
-#card { background: rgba(18,22,34,242); border: 1px solid rgba(100,140,240,110); border-radius: 16px; }
+#card { background: rgba(18,22,34,250); border: 1px solid rgba(100,140,240,110); border-radius: 16px; }
 #titleBar { background: rgba(255,255,255,10); border-bottom: 1px solid rgba(122,162,247,45); border-top-left-radius: 10px; border-top-right-radius: 10px; }
-#dragHint { color: rgba(154,165,206,155); font-size: 12px; font-family:'Malgun Gothic',sans-serif; background: transparent; }
+#dragHint { color: #b2bfdc; font-size: 12px; font-family:'Malgun Gothic',sans-serif; background: transparent; }
 #sentence { color:#ffffff; font-size:19px; font-weight:600; font-family:'Yu Gothic UI','Meiryo',sans-serif; line-height: 1.5; }
-#transText { color:#7dcfff; font-size:16px; font-weight:500; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; padding: 2px 0; }
+#transText { color:#8ee6d3; font-size:17px; font-weight:600; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; padding: 2px 0; }
 #closeBtn { background: transparent; color: #9aa5ce; border: 1px solid transparent; border-radius: 6px; font-size: 14px; font-weight: bold; padding: 0; }
 #closeBtn:hover { background: rgba(247,118,142,50); color: #ffd9de; border: 1px solid rgba(247,118,142,140); }
 #bodyScroll, #bodyWidget { background: transparent; border: none; }
@@ -67,7 +67,7 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-pa
 #chip:hover { background: rgba(45,55,85,238); border:1px solid rgba(140,185,255,190); }
 #chip[selected="true"] { background: rgba(45,60,95,245); border:1.5px solid rgba(122,162,247,240); }
 #chip[saved="true"] { border:1px solid rgba(235,190,90,185); }
-#reading { color:#8fb6ff; font-size:12px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
+#reading { color:#a7c4ff; font-size:14px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
 #surface { color:#ffffff; font-size:19px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
 #panel { background: rgba(13,16,26,242); border:1px solid rgba(122,162,247,75); border-radius:12px; }
 #detailTitle { color:#ffffff; font-size:19px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
@@ -77,8 +77,10 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-pa
 #addBtn { background: rgba(52,115,84,238); color:#eaffea; border:1px solid rgba(115,195,145,165); border-radius:8px; padding:7px 18px; font-size:15px; font-family:'Malgun Gothic',sans-serif; }
 #addBtn:hover { background: rgba(66,142,104,245); }
 #addBtn:disabled { background: rgba(48,53,64,175); color:#8a9aa0; border:1px solid rgba(85,95,115,90); }
-#transBtn { background: rgba(44,68,106,235); color:#dbe9ff; border:1px solid rgba(115,145,205,150); border-radius:8px; padding:5px 14px; font-size:14px; font-family:'Malgun Gothic',sans-serif; }
-#transBtn:hover { background: rgba(58,88,136,245); }
+#transBtn { background: #242e46; color:#dbe9ff; border:1px solid rgba(115,145,205,150); border-radius:8px; padding:6px 11px; font-size:13px; font-family:'Malgun Gothic',sans-serif; }
+#transBtn:hover { background: #314266; border-color: rgba(145,180,245,210); }
+#transBtn:checked { background: #2b62b8; color: #ffffff; border: 1.5px solid #9cc2ff; font-weight: 600; }
+#transBtn:checked:hover { background: #3872cc; color: #ffffff; border-color: #c2dcff; }
 #transBtn:disabled { background: rgba(48,53,64,175); color:#8a9aa0; border:1px solid rgba(85,95,115,90); }
 """
 
@@ -360,7 +362,7 @@ class Overlay(QWidget):
         tb_lay = QHBoxLayout(self._title_bar)
         tb_lay.setContentsMargins(10, 0, 6, 0)
         tb_lay.setSpacing(6)
-        drag_hint = QLabel("⋮⋮  드래그하여 이동")
+        drag_hint = QLabel("화면 번역    ·    드래그하여 이동")
         drag_hint.setObjectName("dragHint")
         transp_attr = getattr(Qt.WidgetAttribute, "WA_TransparentForMouseEvents", None)
         if transp_attr is not None:
@@ -383,6 +385,7 @@ class Overlay(QWidget):
         # 1) 상단 일본어 원문 (전체 폭)
         self._text = QLabel()
         self._text.setObjectName("sentence")
+        self._text.setTextFormat(Qt.TextFormat.RichText)
         self._text.setWordWrap(True)
         self._text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         v.addWidget(self._text)
@@ -405,7 +408,7 @@ class Overlay(QWidget):
         self._trans_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._trans_btn.clicked.connect(self._on_translate_clicked)
 
-        self._recapture_btn = QPushButton("🔄 재캡처 (R)")
+        self._recapture_btn = QPushButton("재캡처 (R)")
         self._recapture_btn.setObjectName("transBtn")
         self._recapture_btn.setToolTip("직전 영역 다시 캡처 (Alt+R / R)")
         self._recapture_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -439,7 +442,7 @@ class Overlay(QWidget):
         self._furi_btn.clicked.connect(lambda _checked=False: self.toggle_furigana())
         self._furi_btn.hide()
 
-        self._watch_btn = QPushButton("👁 자동 감시 (W)")
+        self._watch_btn = QPushButton("자동 감시 (W)")
         self._watch_btn.setObjectName("transBtn")
         self._watch_btn.setCheckable(True)
         self._watch_btn.setChecked(False)
@@ -539,6 +542,9 @@ class Overlay(QWidget):
         grip_row = QHBoxLayout()
         grip_row.setContentsMargins(0, 0, 0, 0)
         grip_row.setSpacing(0)
+        self._chip_hint = QLabel("단어 클릭 또는 1–9  ·  방향키로 이동  ·  S 저장")
+        self._chip_hint.setObjectName("hint")
+        grip_row.addWidget(self._chip_hint)
         grip_row.addStretch()
         self._resize_grip = _ResizeGrip(self)
         grip_row.addWidget(self._resize_grip)
@@ -572,6 +578,7 @@ class Overlay(QWidget):
         self._chip_host.hide()
         self._body_scroll.hide()
         self._resize_grip.hide()
+        self._chip_hint.hide()
         self._place(rect, is_loading=True)
         self.show()
         self.raise_()
@@ -633,6 +640,7 @@ class Overlay(QWidget):
         self._body_scroll.show()
         self._chip_host.show()
         self._resize_grip.show()
+        self._sync_furigana_button()
         self._furi_btn.show()
 
         if rect is not None:
@@ -703,6 +711,7 @@ class Overlay(QWidget):
             if hasattr(chip, "ensurePolished"):
                 chip.ensurePolished()
 
+        self._chip_hint.setVisible(bool(self._chips))
         if _from_history and was_visible:
             self._relayout(recompute_width=False)
         else:
@@ -747,21 +756,26 @@ class Overlay(QWidget):
         chip.released.connect(self._finish_chip_drag)
         return chip
 
+    def _sync_furigana_button(self) -> None:
+        self._furi_btn.setChecked(self._show_furigana)
+        self._furi_btn.setText("후리가나 ON (F)" if self._show_furigana else "후리가나 (F)")
+
     def _render_sentence_text(self) -> None:
         if not self._sentence:
             self._text.setText("")
             return
-        if self._show_furigana and self._current_morphs:
+        if self._show_furigana:
             self._text.setText(format_inline_furigana(self._sentence, self._current_morphs))
         else:
             self._text.setText(html.escape(self._sentence).replace("\n", "<br>"))
 
-    def toggle_furigana(self) -> bool:
+    def toggle_furigana(self, enabled: bool | None = None) -> bool:
         """상단 일본어 원문 인라인 후리가나 표시 토글."""
-        self._show_furigana = not self._show_furigana
-        self._furi_btn.setChecked(self._show_furigana)
-        self._render_sentence_text()
-        self._relayout()
+        self._show_furigana = (not self._show_furigana) if enabled is None else bool(enabled)
+        self._sync_furigana_button()
+        if not self._is_loading:
+            self._render_sentence_text()
+            self._relayout()
         return self._show_furigana
 
     def _highlight_selected_chip(self, target_morph) -> None:

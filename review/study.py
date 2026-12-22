@@ -110,16 +110,16 @@ def speak_japanese(text: str) -> bool:
     return True
 
 _STYLE = """
-#card { background:#1e2026; border:1px solid #3a3f4b; border-radius:14px; }
-#progress { color:#9aa0ad; font-size:15px; }
+#card { background:#1f2335; border:1px solid #414d6a; border-radius:14px; }
+#progress { color:#becbeb; font-size:15px; }
 #note { color:#c9a24a; font-size:14px; }
 #surface { color:#ffffff; font-size:46px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
 #reading { color:#8fb6ff; font-size:24px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
-#meaning { color:#b7f5c8; font-size:22px; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; }
+#meaning { color:#79e1cd; font-size:22px; font-family:'Malgun Gothic','Yu Gothic UI',sans-serif; }
 #context { color:#cfd6e4; font-size:19px; font-family:'Yu Gothic UI','Meiryo',sans-serif; }
 #summary { color:#e8eaf0; font-size:22px; font-family:'Malgun Gothic',sans-serif; }
-#revealBtn { background:#2e486e; color:#dbe9ff; border:1px solid #5a78c0; border-radius:9px; padding:11px 30px; font-size:18px; }
-#revealBtn:hover { background:#3a5a8c; }
+#revealBtn { background:#91b5ff; color:#10182b; font-weight:bold; border:1px solid #91b5ff; border-radius:9px; padding:11px 30px; font-size:18px; }
+#revealBtn:hover { background:#b0ccff; }
 QPushButton#gForgot { background:#5a2e34; color:#ffd9de; border:1px solid #a05560; border-radius:9px; padding:11px 0; font-size:16px; }
 QPushButton#gForgot:hover { background:#6e3a42; }
 QPushButton#gVague { background:#5a4e2e; color:#fff0c9; border:1px solid #a08a55; border-radius:9px; padding:11px 0; font-size:16px; }
@@ -174,25 +174,25 @@ class ReviewSession(QWidget):
         self._jlpt_badge.setObjectName("jlptBadge")
         self._progress = QLabel("")
         self._progress.setObjectName("progress")
-        top.addWidget(self._note)
+        v.addWidget(self._note)
         for mode_id, mode_label in STUDY_MODES:
             mb = QPushButton(mode_label)
             mb.setCheckable(True)
             mb.setChecked(mode_id == self._mode)
             mb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             mb.setStyleSheet(
-                "QPushButton { background:#252936; color:#9aa5ce; border:1px solid #3a3f4b; "
-                "border-radius:6px; padding:3px 9px; font-size:12px; }"
+                "QPushButton { background:#252936; color:#9aa5ce; border:1px solid #414d6a; "
+                "border-radius:6px; padding:5px 10px; font-size:13px; }"
                 "QPushButton:checked { background:#3d59a1; color:#ffffff; border-color:#7aa2f7; font-weight:bold; }"
             )
             mb.clicked.connect(lambda _checked=False, m=mode_id: self.set_mode(m))
             self._mode_buttons[mode_id] = mb
             top.addWidget(mb)
-        self._tts_btn = QPushButton("🔊 발음 (P)")
+        self._tts_btn = QPushButton("발음 (P)")
         self._tts_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._tts_btn.setStyleSheet(
-            "QPushButton { background:#252936; color:#7dcfff; border:1px solid #3a3f4b; "
-            "border-radius:6px; padding:3px 9px; font-size:12px; }"
+            "QPushButton { background:#252936; color:#7dcfff; border:1px solid #414d6a; "
+            "border-radius:6px; padding:5px 10px; font-size:13px; }"
         )
         self._tts_btn.clicked.connect(self._speak_current)
         top.addWidget(self._tts_btn)
@@ -272,6 +272,7 @@ class ReviewSession(QWidget):
                   self._reveal_btn, self._grade_host, self._jlpt_badge):
             w.hide()
         self._note.setText("")
+        self._note.hide()
         self._progress.setText("")
         total = self._vocab.count()
         self._summary.setText(
@@ -341,7 +342,7 @@ class ReviewSession(QWidget):
         elif self._mode == "reverse":
             meaning = (row["explanation"] or row["gloss"] or "").strip()
             front_txt = meaning if meaning else surf
-            self._surface.setStyleSheet("font-size:24px; color:#b7f5c8;" if meaning else "")
+            self._surface.setStyleSheet("font-size:24px; color:#79e1cd;" if meaning else "")
         else:
             front_txt = surf
             self._surface.setStyleSheet("")
@@ -363,6 +364,7 @@ class ReviewSession(QWidget):
             )
         else:
             self._note.setText("")
+        self._note.setVisible(bool(self._note.text()))
 
         for w in (self._reading, self._meaning, self._context, self._jlpt_badge):
             w.hide()
@@ -449,6 +451,7 @@ class ReviewSession(QWidget):
                   self._reveal_btn, self._grade_host, self._jlpt_badge):
             w.hide()
         self._note.setText("")
+        self._note.hide()
         self._progress.setText(f"{len(self._queue)} / {len(self._queue)}")
         remaining = self._vocab.due_count()
         requeued_total = sum(self._requeue_counts.values())

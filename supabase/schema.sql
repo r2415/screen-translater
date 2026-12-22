@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS public.saved_words (
   srs_lapses         INTEGER NOT NULL DEFAULT 0,
   jlpt               TEXT NOT NULL DEFAULT '',
   manual_edited      BOOLEAN NOT NULL DEFAULT false,
+  refine_policy_updated_at TIMESTAMPTZ,
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
   srs_updated_at     TIMESTAMPTZ,
   starred_updated_at TIMESTAMPTZ,
@@ -46,6 +47,7 @@ CREATE INDEX IF NOT EXISTS idx_saved_words_user_due
   WHERE deleted_at IS NULL;
 
 CREATE SEQUENCE IF NOT EXISTS public.saved_words_server_revision_seq AS BIGINT CACHE 1;
+ALTER TABLE public.saved_words ADD COLUMN IF NOT EXISTS refine_policy_updated_at TIMESTAMPTZ;
 ALTER TABLE public.saved_words ADD COLUMN IF NOT EXISTS server_revision BIGINT;
 DROP TRIGGER IF EXISTS trg_saved_words_server_updated_at ON public.saved_words;
 UPDATE public.saved_words

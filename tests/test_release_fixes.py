@@ -1913,6 +1913,121 @@ class P2ReleaseFixesTests(unittest.TestCase):
                     app.processEvents()
                 store.close()
 
+    def test_st045_furigana_backfills_kanji_readings_and_updates_button_feedback(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        from llm.backend import parse_scene_json
+
+        raw = (
+            '{"sentence":"愛乃に促され、高台の方に向かう小詠。",'
+            '"translation":"아이노의 재촉을 받아 언덕 쪽으로 향하는 코토하.",'
+            '"words":['
+            '{"s":"愛乃","l":"愛乃","r":"愛乃","p":"固有名詞"},'
+            '{"s":"促され","l":"促す","r":"促され","p":"動詞"},'
+            '{"s":"高台","l":"高台","r":"高台","p":"名詞"},'
+            '{"s":"方","l":"方","r":"方","p":"名詞"},'
+            '{"s":"向かう","l":"向かう","r":"向かう","p":"動詞"},'
+            '{"s":"小詠","l":"小詠","r":"小詠","p":"固有名詞"}'
+            "]}"
+        )
+        scene = parse_scene_json(raw)
+        by_surface = {m.surface: m.reading for m in scene.morphs}
+        self.assertEqual(by_surface["促され"], "うながされ")
+        self.assertEqual(by_surface["高台"], "たかだい")
+        self.assertEqual(by_surface["方"], "ほう")
+        self.assertEqual(by_surface["向かう"], "むかう")
+
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        ov = Overlay()
+        try:
+            ov.show_result(
+                scene.sentence,
+                scene.morphs,
+                QRect(20, 20, 420, 90),
+                translation=scene.translation,
+            )
+            app.processEvents()
+            self.assertEqual(ov._furi_btn.text(), "후리가나 (F)")
+            self.assertFalse(ov._furi_btn.isChecked())
+
+            QTest.mouseClick(ov._furi_btn, Qt.MouseButton.LeftButton)
+            app.processEvents()
+            self.assertTrue(ov._furi_btn.isChecked())
+            self.assertEqual(ov._furi_btn.text(), "후리가나 ON (F)")
+            rendered = ov._text.text()
+            self.assertIn("高台<span", rendered)
+            self.assertIn("(たかだい)", rendered)
+            self.assertIn("向かう<span", rendered)
+            self.assertIn("(むかう)", rendered)
+
+            QTest.mouseClick(ov._furi_btn, Qt.MouseButton.LeftButton)
+            app.processEvents()
+            self.assertFalse(ov._furi_btn.isChecked())
+            self.assertEqual(ov._furi_btn.text(), "후리가나 (F)")
+            self.assertNotIn("<span", ov._text.text())
+        finally:
+            ov.close()
+            app.processEvents()
+
+    def test_st045_furigana_preserves_valid_llm_readings_and_fills_unmatched_kanji(self) -> None:
+        from morph.tokenizer import Morpheme, format_inline_furigana
+
+        # 1) LLM이 기본형(決める)을 반환해 원문(決めました)과 불일치해도 LLM 고유 읽기(18日)는 유지 + 누락 한자 보충
+        sentence = "日本銀行は18日、利子を上げることを決めました。"
+        morphs = [
+            Morpheme(surface="日本銀行", lemma="日本銀行", reading="にっぽんぎんこう", pos="名詞"),
+            Morpheme(surface="18日", lemma="18日", reading="じゅうはちにち", pos="名詞"),
+            Morpheme(surface="利子", lemma="利子", reading="りし", pos="名詞"),
+            Morpheme(surface="上げる", lemma="上げる", reading="あげる", pos="動詞"),
+            Morpheme(surface="決める", lemma="決める", reading="きめる", pos="動詞"),
+        ]
+        rendered = format_inline_furigana(sentence, morphs)
+        self.assertIn("18日<span", rendered)
+        self.assertIn("(じゅうはちにち)", rendered)
+        self.assertIn("決めました<span", rendered)
+        self.assertIn("(きめました)", rendered)
+
+        # 2) 고유명사 LLM 읽기(小詠 -> ことは)는 덮어쓰지 않고 보존
+        vn_sentence = "愛乃に促され、高台の方に向かう小詠。"
+        vn_morphs = [
+            Morpheme(surface="愛乃", lemma="愛乃", reading="あいの", pos="固有名詞"),
+            Morpheme(surface="小詠", lemma="小詠", reading="ことは", pos="固有名詞"),
+        ]
+        vn_rendered = format_inline_furigana(vn_sentence, vn_morphs)
+        self.assertIn("小詠<span", vn_rendered)
+        self.assertIn("(ことは)", vn_rendered)
+        self.assertIn("高台<span", vn_rendered)
+        self.assertIn("(たかだい)", vn_rendered)
+
+    def test_st045_furigana_works_with_empty_morphs_and_escapes_html_in_richtext(self) -> None:
+        from PySide6.QtCore import Qt
+
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        ov = Overlay()
+        try:
+            self.assertEqual(ov._text.textFormat(), Qt.TextFormat.RichText)
+            ov.show_result("<高台 & 利子>", [], QRect(20, 20, 360, 80), translation="언덕과 이자")
+            app.processEvents()
+            self.assertEqual(ov._text.text(), "&lt;高台 &amp; 利子&gt;")
+
+            self.assertTrue(ov.toggle_furigana())
+            rendered = ov._text.text()
+            self.assertIn("&lt;", rendered)
+            self.assertIn("&amp;", rendered)
+            self.assertIn("&gt;", rendered)
+            self.assertIn("(たかだい)", rendered)
+            self.assertIn("(りし)", rendered)
+
+            # 로딩 중 toggle_furigana는 로딩 문구를 덮어쓰지 않음
+            ov.show_loading(QRect(20, 20, 360, 80))
+            loading_html = ov._text.text()
+            ov.toggle_furigana()
+            self.assertEqual(ov._text.text(), loading_html)
+        finally:
+            ov.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

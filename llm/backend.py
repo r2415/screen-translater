@@ -43,7 +43,12 @@ from config import (
     VISION_MAX_DIM,
     VISION_WEBP_QUALITY,
 )
-from morph.tokenizer import Morpheme, is_punct_token, to_hiragana
+from morph.tokenizer import (
+    Morpheme,
+    backfill_morph_readings,
+    is_punct_token,
+    to_hiragana,
+)
 
 SYSTEM_INSTRUCTION = (
     "너는 일본어-한국어 번역 및 학습 도우미다. "
@@ -102,7 +107,7 @@ ONE_SHOT_VISION_PROMPT = (
     "4. words: 학습 가치가 있는 주요 어절/단어 배열.\n"
     "   - 필수 제외: 1글자 단순 조사(の, が, は, を, に, で, と 등) 및 단순 구두점은 절대 포함하지 말 것.\n"
     "   - 동사·형용사 활용형은 어미까지 한 덩어리로 묶음 (예: 食べちゃった -> s:'食べちゃった', l:'食べる', r:'たべちゃった', p:'動詞').\n"
-    "   - s: 문장 내 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻(한자어면 한국어 훈음 예: 裏(속 리) 포함 1줄, 영어·강조 기호 금지), j: JLPT 등급(N1~N5 또는 기타)\n"
+    "   - s: 문장 내 표면형, l: 사전 기본형, r: 한자를 반드시 모두 히라가나로 풀어쓴 읽기(한자·원문 그대로 금지, 예: 高台 -> たかだい), p: 품사, m: 문맥상 한국어 뜻(한자어면 한국어 훈음 예: 裏(속 리) 포함 1줄, 영어·강조 기호 금지), j: JLPT 등급(N1~N5 또는 기타)\n"
     "일본어 텍스트가 없으면 sentence, translation은 빈 문자열, words는 빈 배열로 반환.\n"
     '출력 JSON 형식: {"sentence":"...","translation":"...","words":[{"s":"...","l":"...","r":"...","p":"...","m":"...","j":"N3"}]}'
 )
@@ -113,7 +118,7 @@ ONE_SHOT_TEXT_PROMPT = (
     "1. 언어 제한: 번역과 단어 설명은 반드시 일본어·한국어만 사용하고, 영어 단어·영문 사전 뜻·괄호 영문 병기·로마자는 절대 쓰지 마라.\n"
     "2. translation: 문맥에 맞는 자연스러운 한국어 번역 (영어 병기·강조 기호 없이).\n"
     "3. words: 학습 가치가 있는 주요 어절/단어 배열 (1글자 단순 조사 및 구두점 제외, 동사·형용사 활용형은 한 덩어리).\n"
-    "   - s: 표면형, l: 사전 기본형, r: 히라가나 읽기, p: 품사, m: 문맥상 한국어 뜻(한자어면 한국어 훈음 포함 1줄, 영어·강조 기호 금지), j: JLPT 등급(N1~N5 또는 기타)\n"
+    "   - s: 표면형, l: 사전 기본형, r: 한자를 반드시 모두 히라가나로 풀어쓴 읽기(한자·원문 그대로 금지, 예: 高台 -> たかだい), p: 품사, m: 문맥상 한국어 뜻(한자어면 한국어 훈음 포함 1줄, 영어·강조 기호 금지), j: JLPT 등급(N1~N5 또는 기타)\n"
     '출력 JSON 형식: {{"sentence":"...","translation":"...","words":[{{"s":"...","l":"...","r":"...","p":"...","m":"...","j":"N3"}}]}}\n'
     "문장: {sentence}"
 )
@@ -537,6 +542,7 @@ def parse_scene_json(raw: str, fallback_sentence: str = "", *, require_sentence:
                 )
             )
 
+    morphs = backfill_morph_readings(sentence, morphs)
     return SceneAnalysis(sentence=sentence, translation=translation, morphs=morphs)
 
 

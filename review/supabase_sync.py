@@ -19,6 +19,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from config import APP_DIR, is_supabase_configured
 from review.store import (
+    _SYNC_COLUMNS,
     VocabStore,
     _atomic_write_text,
     _normalize_word_row,
@@ -315,7 +316,11 @@ class SupabaseRestClient:
             raise ValueError("page_size must be positive and cursor must be nonnegative")
         session = self._auth.ensure_session()
         user_id = user_id if user_id is not None else session["user_id"]
-        params = {"order": "server_revision.asc", "limit": str(page_size)}
+        params = {
+            "select": ",".join((*_SYNC_COLUMNS, "server_revision")),
+            "order": "server_revision.asc",
+            "limit": str(page_size),
+        }
         rows = []
         while True:
             params["server_revision"] = f"gt.{cursor}"

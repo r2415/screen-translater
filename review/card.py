@@ -96,7 +96,7 @@ def _highlight_context(context: str, targets: list[str]) -> str:
             )
             escaped = escaped.replace(esc_target, highlighted, 1)
             break
-    return f'<span style="color: #9aa5ce; font-size: 12px; line-height: 1.4;">“{escaped}”</span>'
+    return f'<span style="color: #b9c5df; font-size: 14px; line-height: 1.4;">“{escaped}”</span>'
 
 
 class WordCardWidget(QFrame):
@@ -118,8 +118,9 @@ class WordCardWidget(QFrame):
                 background-color: #1f2335;
                 border: 1px solid #292e42;
                 border-radius: 8px;
-                padding: 10px;
+                padding: 4px;
             }
+            QFrame#word_card QLabel { background: transparent; }
             QFrame#word_card:hover {
                 border: 1px solid #3d59a1;
                 background-color: #24283b;
@@ -161,14 +162,14 @@ class WordCardWidget(QFrame):
         self.word_label = QLabel(word_display)
         self.word_label.setObjectName("card_word")
         self.word_label.setStyleSheet(
-            "color: #c0caf5; font-size: 19px; font-weight: bold; font-family: 'Yu Gothic UI', 'Meiryo', sans-serif;"
+            "color: #f0f4ff; font-size: 21px; font-weight: bold; font-family: 'Yu Gothic UI', 'Meiryo', sans-serif;"
         )
         header.addWidget(self.word_label)
 
         reading = _get_val(self._row, "reading")
         self.reading_label = QLabel(reading)
         self.reading_label.setObjectName("card_reading")
-        self.reading_label.setStyleSheet("color: #7aa2f7; font-size: 13px; font-weight: 500;")
+        self.reading_label.setStyleSheet("color: #9cbcff; font-size: 15px; font-weight: 500;")
         header.addWidget(self.reading_label)
 
         jlpt_val = _get_val(self._row, "jlpt").strip().upper()
@@ -247,7 +248,7 @@ class WordCardWidget(QFrame):
         self.meaning_label = QLabel(self.parsed_explanation["meaning"])
         self.meaning_label.setObjectName("card_meaning")
         self.meaning_label.setWordWrap(True)
-        self.meaning_label.setStyleSheet("color: #73daca; font-size: 14px; font-weight: bold;")
+        self.meaning_label.setStyleSheet("color: #79e1cd; font-size: 15px; font-weight: bold;")
         root.addWidget(self.meaning_label)
 
         self.nuance_label = QLabel(self.parsed_explanation["nuance"])
@@ -284,26 +285,26 @@ class WordCardWidget(QFrame):
             self.context_label.hide()
         footer.addWidget(self.context_label, 1)
 
-        self.edit_button = QPushButton("✎")
+        self.edit_button = QPushButton("수정")
         self.edit_button.setObjectName("card_edit")
         self.edit_button.setFlat(True)
         self.edit_button.setToolTip("단어 수정")
         self.edit_button.setCursor(Qt.CursorShape.PointingHandCursor if hasattr(Qt, "CursorShape") else 1)
         self.edit_button.setStyleSheet(
             "background: transparent; border: 1px solid #3b4261; border-radius: 4px; "
-            "color: #7aa2f7; font-size: 12px; padding: 2px 7px;"
+            "color: #7aa2f7; font-size: 12px; padding: 4px 10px;"
         )
         self.edit_button.clicked.connect(lambda _checked=False: self.edit_clicked.emit(self.row_id))
         footer.addWidget(self.edit_button)
 
-        self.delete_button = QPushButton("✕")
+        self.delete_button = QPushButton("삭제")
         self.delete_button.setObjectName("card_delete")
         self.delete_button.setFlat(True)
         self.delete_button.setToolTip("단어 삭제")
         self.delete_button.setCursor(Qt.CursorShape.PointingHandCursor if hasattr(Qt, "CursorShape") else 1)
         self.delete_button.setStyleSheet(
             "background: transparent; border: 1px solid #3b4261; border-radius: 4px; "
-            "color: #f7768e; font-size: 12px; padding: 2px 7px;"
+            "color: #f7768e; font-size: 12px; padding: 4px 10px;"
         )
         self.delete_button.clicked.connect(lambda _checked=False: self.delete_clicked.emit(self.row_id))
         footer.addWidget(self.delete_button)

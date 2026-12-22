@@ -1,5 +1,17 @@
 # 해결 기록
 
+- [x] **ST-041 · P2 · 다중 기기 동기화에서 AI 정제 허용과 정제 결과가 예전 설명으로 되돌아감** (`390c394..0f18fe0`, [단어장 병합](../review/store.py#L493), [편집 창](../review/view.py#L180), [Supabase 스키마](../supabase/schema.sql))
+  - 두 기기에서 공유하던 수동 설명을 A에서 AI 정제 허용으로 전환한 뒤, B에서 별표나 복습만 바꿔도 병합 시 B의 오래된 수동 설명이 우선해 서버까지 덮어썼습니다.
+  - 수동 설명 저장과 AI 정제 허용 시각을 `refine_policy_updated_at`으로 기록합니다. 설명, 보호 상태, 선택 시각은 최신 사용자 선택에서 가져옵니다. 시각이 같거나 양쪽 모두 시각을 기록하지 않은 경우에는 기존 보호 규칙을 적용합니다. 읽기·예문만 편집할 때는 설명을 다시 저장하지 않습니다.
+  - 수정 전후 회귀 테스트에서 두 SQLite DB와 모의 Supabase 서버로 설명, 별표, 복습 기록의 왕복을 검증했습니다. 최신 선택 우선, 기존 수동 설명 보호, SQLite v3 마이그레이션, 서버 스키마 누락 안내도 확인했습니다. 전체 `pytest` 245 passed / 74 subtests passed, 변경 Python 파일 `ruff check` 통과.
+
+## 번역 오버레이 후리가나 수정 — `479f5da` 이후
+
+- [x] **ST-045 · P2 · 원샷 LLM 읽기 누락·한자 반환 및 표면형 불일치 시 번역 오버레이 후리가나가 표시되지 않고 버튼이 무반응처럼 보임** (`479f5da`, [llm/backend.py](../llm/backend.py#L521), [morph/tokenizer.py](../morph/tokenizer.py#L218), [ui/overlay.py](../ui/overlay.py#L81), [ui/overlay.py](../ui/overlay.py#L760))
+  - 원인: 원샷 LLM 응답의 `words[].r`이 누락되거나 한자 원문 그대로(`r == s`) 반환되면 `parse_scene_json()`이 로컬 `fugashi` 보완 없이 `reading = surface`로 저장(영속 캐시 `llm_cache.db` 포함)해 `_render_sentence_with_readings()`가 후리가나를 0건 렌더링했습니다(실측 `llm_cache.db`에서 `愛乃に促され、高台の方に向かう小詠。` 6개 단어 전부 `r == s` 재현). 또한 LLM이 표면형 대신 기본형(`決める` vs `決めました`)을 반환하거나 일반 한자어를 생략·순서 변경하면 해당 구간 후리가나가 누락되었고, `#transBtn:hover`와 `#transBtn:checked` 색상 대비·라벨 변화가 없어 버튼이 무반응처럼 보였습니다.
+  - 해결: `morph/tokenizer.py`에 `is_valid_reading()`·`backfill_morph_readings()` 및 하이브리드 스팬 병합(`_collect_reading_spans` + 미커버 한자 구간 `tokenize(sentence)` 보충)을 추가해 유효한 LLM 고유명사 읽기는 유지하고 무효/미매칭/누락 한자만 로컬 `fugashi`로 보완했습니다. `llm/backend.py`에서 프롬프트 `r` 규칙을 명확화하고 `parse_scene_json()`이 `backfill_morph_readings()`를 호출해 신규 응답과 기존 `llm_cache.db` 항목 모두 자동 복구되도록 했습니다. `ui/overlay.py`에서 `self._text`를 `Qt.TextFormat.RichText`로 고정하고, `_sync_furigana_button()`으로 체크 상태·라벨(`후리가나 ON (F)`/`후리가나 (F)`) 및 `#transBtn:checked`/`checked:hover` 대비를 강화했으며 빈 `morphs`·로딩 중 토글 가드를 추가했습니다.
+  - 검증: `tests/test_release_fixes.py`의 `ST-045` 회귀 테스트 3건(RED → GREEN), 관련 5개 테스트 파일 76건, 전체 `pytest` 241 passed / 62 subtests passed, `ruff check` 변경 파일 0건, `main.py --selftest` OK, 실제 `llm_cache.db` 25/25 캐시 장면 후리가나·유효 읽기 생성 확인.
+
 ## P2 일괄 수정 리뷰 — `2843e4e` 이후
 
 `2843e4e` 이후 P2 일괄 수정분(`pytest` 220/220 통과, `ruff check .` 0건, `main.py --selftest` 통과, 실제 `jamdict.db` 검증 통과)을 검토했습니다.
@@ -196,3 +208,10 @@
   - 실제 영향: 설치가 장시간 정지하거나 손상된 파일이 압축 해제 단계까지 전달됩니다.
   - 최소 수정안: 명시적 타임아웃과 PyPI 메타데이터의 SHA-256 검증을 적용합니다.
   - 기존 수정 재검증: `test_p1_9_setup_jamdict_db_verifies_integrity_sha256_timeout_and_atomic_replace`에서 제한 시간 전달과 SHA-256 불일치 거절을 확인했습니다.
+
+## ST-044 · P3 · 단어장 검색창 축소와 카드 가독성 개선
+
+- [x] 로컬 수정 전후 비교(커밋 정보 없음). 대상 파일은 review/view.py, review/card.py, review/study.py, ui/overlay.py.
+- 기본 폭에서 단어장 작업 버튼이 검색창을 밀어 안내가 말줄임표로 축소되고 카드 배경이 글자 뒤에서 끊겼다. 결과가 없는 필터는 빈 목록만 표시했다.
+- 내보내기와 동기화를 하단에 배치하고 카드 라벨 배경과 글자 대비를 조정했다. 빈 목록 안내, 번역창 단축키와 선택 상태를 표시하고 복습창의 빈 알림 공간을 제거했다.
+- Windows에서 임시 단어 3개로 Computer Use를 통해 수정 전과 두 차례 수정 후의 화면을 비교했다. N1 결과 없음, N4 카드 복귀, 수정 취소, 빈칸 문제와 정답 전환을 확인했다. pytest 238건과 하위 테스트 62건, 변경 파일 Ruff 검사 통과.

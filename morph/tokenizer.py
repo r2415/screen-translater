@@ -214,6 +214,137 @@ def has_kanji(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf" for ch in text)
 
 
+def is_valid_reading(surface: str, reading: str) -> bool:
+    """표면형에 대한 유효한 비한자(가나) 읽기인지 검증."""
+    rd = (reading or "").strip()
+    if not rd or rd == "*" or rd == surface:
+        return False
+    return not has_kanji(rd)
+
+
+def _locate_tokens_in_sentence(
+    sentence: str,
+    tokens: list[Morpheme],
+) -> list[tuple[int, int, Morpheme]]:
+    """토큰 목록을 원문 내 (start, end, morph) 스팬 목록으로 정렬 매핑."""
+    located: list[tuple[int, int, Morpheme]] = []
+    pos = 0
+    for tok in tokens:
+        surf = getattr(tok, "surface", "") or ""
+        if not surf:
+            continue
+        idx = sentence.find(surf, pos)
+        if idx == -1:
+            continue
+        end = idx + len(surf)
+        located.append((idx, end, tok))
+        pos = end
+    return located
+
+
+def _reading_from_located_span(
+    located: list[tuple[int, int, Morpheme]],
+    start: int,
+    end: int,
+    expected_surface: str,
+) -> str:
+    """원문 [start, end) 구간과 정확히 일치하는 연속 토큰들의 읽기를 결합."""
+    matched = [tok for s, e, tok in located if s >= start and e <= end]
+    if not matched:
+        return ""
+    if "".join(t.surface for t in matched) != expected_surface:
+        return ""
+    parts = []
+    for tok in matched:
+        rd = (getattr(tok, "reading", "") or "").strip()
+        parts.append(rd if rd and rd != "*" else tok.surface)
+    return to_hiragana("".join(parts))
+
+
+def backfill_morph_readings(sentence: str, morphs: list[Morpheme]) -> list[Morpheme]:
+    """원샷 LLM이 읽기를 누락하거나 한자 그대로(r==s) 반환한 항목을 로컬 토크나이저로 보완."""
+    if not morphs:
+        return morphs
+    needs_fix = [
+        m for m in morphs
+        if has_kanji(getattr(m, "surface", "") or "")
+        and not is_valid_reading(m.surface, to_hiragana(getattr(m, "reading", "") or ""))
+    ]
+    if not needs_fix:
+        return morphs
+
+    located = _locate_tokens_in_sentence(sentence, tokenize(sentence)) if sentence else []
+    search_pos = 0
+    for m in morphs:
+        surf = getattr(m, "surface", "") or ""
+        if not surf:
+            continue
+        idx = sentence.find(surf, search_pos) if sentence else -1
+        if idx == -1 and sentence:
+            idx = sentence.find(surf)
+        if idx != -1 and idx >= search_pos:
+            search_pos = idx + len(surf)
+        if not has_kanji(surf):
+            continue
+        cur_reading = to_hiragana((getattr(m, "reading", "") or "").strip())
+        if is_valid_reading(surf, cur_reading):
+            m.reading = cur_reading
+            continue
+
+        candidate = ""
+        if idx != -1 and located:
+            candidate = _reading_from_located_span(located, idx, idx + len(surf), surf)
+        if not is_valid_reading(surf, candidate):
+            surf_tokens = tokenize(surf)
+            candidate = to_hiragana(
+                "".join(
+                    (t.reading if t.reading and t.reading != "*" else t.surface)
+                    for t in surf_tokens
+                )
+            )
+        if is_valid_reading(surf, candidate):
+            m.reading = candidate
+    return morphs
+
+
+def _collect_reading_spans(
+    sentence: str,
+    morphs: list[Morpheme],
+    occupied: list[bool],
+) -> list[tuple[int, int, str]]:
+    """원문에서 아직 점유되지 않은 한자 단어의 (start, end, reading) 스팬 수집."""
+    spans: list[tuple[int, int, str]] = []
+    curr_pos = 0
+    for m in morphs:
+        surf = getattr(m, "surface", "") or ""
+        if not surf:
+            continue
+        idx = sentence.find(surf, curr_pos)
+        while idx != -1 and any(occupied[idx : idx + len(surf)]):
+            idx = sentence.find(surf, idx + 1)
+        if idx == -1:
+            search_from = 0
+            while True:
+                cand = sentence.find(surf, search_from)
+                if cand == -1:
+                    break
+                if not any(occupied[cand : cand + len(surf)]):
+                    idx = cand
+                    break
+                search_from = cand + 1
+        if idx == -1:
+            continue
+        if idx >= curr_pos:
+            curr_pos = idx + len(surf)
+        reading = to_hiragana((getattr(m, "reading", "") or "").strip())
+        if has_kanji(surf) and is_valid_reading(surf, reading):
+            end = idx + len(surf)
+            for i in range(idx, end):
+                occupied[i] = True
+            spans.append((idx, end, reading))
+    return spans
+
+
 def _render_sentence_with_readings(
     sentence: str,
     morphs: list[Morpheme],
@@ -221,28 +352,29 @@ def _render_sentence_with_readings(
 ) -> str:
     if not sentence:
         return ""
-    if not morphs:
+    if not has_kanji(sentence):
         return html.escape(sentence)
 
-    curr_pos = 0
-    pieces: list[str] = []
+    occupied = [False] * len(sentence)
+    spans = _collect_reading_spans(sentence, morphs or [], occupied)
 
-    for m in morphs:
-        surf = getattr(m, "surface", "")
-        if not surf:
-            continue
-        idx = sentence.find(surf, curr_pos)
-        if idx != -1:
-            if idx > curr_pos:
-                pieces.append(html.escape(sentence[curr_pos:idx]))
-            reading = getattr(m, "reading", "")
-            valid_reading = reading and reading != "*" and reading != surf
-            esc_surf = html.escape(surf)
-            if has_kanji(surf) and valid_reading:
-                pieces.append(format_kanji_token(esc_surf, html.escape(reading)))
-            else:
-                pieces.append(esc_surf)
-            curr_pos = idx + len(surf)
+    # 유효한 LLM 읽기는 보존하고, 미매칭·누락·무효 읽기 한자 구간만 로컬 토크나이저로 보충
+    if any(has_kanji(ch) and not occupied[i] for i, ch in enumerate(sentence)):
+        fallback_morphs = tokenize(sentence)
+        if fallback_morphs:
+            spans.extend(_collect_reading_spans(sentence, fallback_morphs, occupied))
+
+    if not spans:
+        return html.escape(sentence)
+
+    spans.sort(key=lambda item: item[0])
+    pieces: list[str] = []
+    curr_pos = 0
+    for start, end, reading in spans:
+        if start > curr_pos:
+            pieces.append(html.escape(sentence[curr_pos:start]))
+        pieces.append(format_kanji_token(html.escape(sentence[start:end]), html.escape(reading)))
+        curr_pos = end
 
     if curr_pos < len(sentence):
         pieces.append(html.escape(sentence[curr_pos:]))
