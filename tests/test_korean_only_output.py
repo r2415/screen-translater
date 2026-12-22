@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import os
-import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -28,8 +26,7 @@ from llm.backend import (
     TRANSLATE_PROMPT,
     VOCAB_REFINE_PROMPT,
     Explainer,
-    GeminiExplainer,
-    GeminiFallbackExplainer,
+    HaikuExplainer,
     OpenAICompatExplainer,
     RefinedEntry,
     parse_refine_json,
@@ -40,57 +37,6 @@ from morph.tokenizer import Morpheme
 from review.store import LEECH_LAPSE_THRESHOLD, Saved, VocabStore
 from review.study import STUDY_MODES, ReviewSession
 from ui.overlay import Overlay
-
-
-def _fake_google_modules_recording(
-    recorded_configs: list[dict],
-    text_response: str = "",
-    stream_response: str = "",
-):
-    google_mod = types.ModuleType("google")
-    genai_mod = types.ModuleType("google.genai")
-    types_mod = types.ModuleType("google.genai.types")
-
-    class _HttpOptions:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class _GenerateContentConfig:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-            recorded_configs.append(dict(kwargs))
-
-    class _Part:
-        @staticmethod
-        def from_bytes(data=b"", mime_type="image/webp"):
-            return (data, mime_type)
-
-    class _Chunk:
-        def __init__(self, text: str):
-            self.text = text
-
-    class _Models:
-        def generate_content(self, **_kwargs):
-            return _Chunk(text_response)
-
-        def generate_content_stream(self, **_kwargs):
-            return [_Chunk(stream_response or text_response)]
-
-    class _Client:
-        def __init__(self, **_kwargs):
-            self.models = _Models()
-
-    types_mod.HttpOptions = _HttpOptions
-    types_mod.GenerateContentConfig = _GenerateContentConfig
-    types_mod.Part = _Part
-    genai_mod.Client = _Client
-    genai_mod.types = types_mod
-    google_mod.genai = genai_mod
-    return {
-        "google": google_mod,
-        "google.genai": genai_mod,
-        "google.genai.types": types_mod,
-    }
 
 
 class KoreanOnlyOutputTests(unittest.TestCase):
@@ -143,18 +89,16 @@ class KoreanOnlyOutputTests(unittest.TestCase):
         self.assertNotIn("betrayal", entry.formatted_explanation)
         self.assertNotIn("abandonment", entry.formatted_explanation)
 
-        recorded: list[dict] = []
-        with patch.dict(sys.modules, _fake_google_modules_recording(recorded)):
-            expl = GeminiExplainer(api_key="k", model="m")
-            expl._gen = MagicMock(return_value="먹다 (to eat)")
-            self.assertEqual(expl.explain("食べる", "食べる"), "먹다")
-            expl._gen = MagicMock(return_value="괜찮아 (it is fine)")
-            self.assertEqual(expl.translate("大丈夫"), "괜찮아")
-            expl._gen = MagicMock(return_value='{"行く": "가다 (to go)"}')
-            res = expl.prefetch_explanations(
-                "行く", [Morpheme(surface="行く", lemma="行く", reading="いく", pos="動詞")]
-            )
-            self.assertEqual(res["行く"], "가다")
+        expl = HaikuExplainer(api_key="k")
+        expl._call_text_llm = MagicMock(return_value="먹다 (to eat)")
+        self.assertEqual(expl.explain("食べる", "食べる"), "먹다")
+        expl._call_text_llm = MagicMock(return_value="괜찮아 (it is fine)")
+        self.assertEqual(expl.translate("大丈夫"), "괜찮아")
+        expl._call_text_llm = MagicMock(return_value='{"行く": "가다 (to go)"}')
+        res = expl.prefetch_explanations(
+            "行く", [Morpheme(surface="行く", lemma="行く", reading="いく", pos="動詞")]
+        )
+        self.assertEqual(res["行く"], "가다")
 
     def test_prompts_and_system_instruction_forbid_english_and_set_temperature(self) -> None:
         self.assertIn("영어", SYSTEM_INSTRUCTION)
@@ -169,21 +113,6 @@ class KoreanOnlyOutputTests(unittest.TestCase):
         ):
             self.assertIn("영어", p)
         self.assertTrue(BATCH_EXPLAIN_PROMPT.splitlines()[-1].startswith("단어 목록:"))
-
-        recorded: list[dict] = []
-        stream_json = '{"sentence": "猫", "translation": "고양이", "words": []}'
-        with patch.dict(
-            sys.modules,
-            _fake_google_modules_recording(recorded, text_response="고양이", stream_response=stream_json),
-        ):
-            g_expl = GeminiExplainer(api_key="k", model="m")
-            self.assertEqual(g_expl.translate("猫"), "고양이")
-            g_expl.analyze_image_stream(Image.new("RGB", (20, 20), "white"))
-
-        self.assertGreaterEqual(len(recorded), 2)
-        for cfg in recorded:
-            self.assertEqual(cfg.get("system_instruction"), SYSTEM_INSTRUCTION)
-            self.assertEqual(cfg.get("temperature"), 0.2)
 
         oai_expl = OpenAICompatExplainer(api_key="k", model="m")
         captured_payloads: list[dict] = []
@@ -334,38 +263,30 @@ class KoreanOnlyOutputTests(unittest.TestCase):
         for token in ("[핵심]", "[문맥]", "[한자]", "음독", "훈독", "영어"):
             self.assertIn(token, DETAIL_EXPLAIN_PROMPT)
 
-        recorded: list[dict] = []
         raw_detail = (
             "[핵심] 배신, 배반 (betrayal)\n"
             "[문맥] 믿음을 저버린 행위를 강하게 비난하는 표현\n"
             "[한자] 裏(속 리 · 音 リ · 訓 うら) · 切(끊을 절 · 音 セツ · 訓 きる)"
         )
-        with patch.dict(sys.modules, _fake_google_modules_recording(recorded)):
-            expl = GeminiExplainer(api_key="k", model="m")
-            expl._gen = MagicMock(return_value=raw_detail)
-            expl._text_cache.put("exp:裏切り|裏切りは許さない", "배신")
+        expl = HaikuExplainer(api_key="k")
+        expl._call_text_llm = MagicMock(return_value=raw_detail)
+        expl._text_cache.put("exp:裏切り|裏切りは許さない", "배신")
 
-            res1 = expl.explain_detail("裏切り", "裏切りは許さない")
-            self.assertIn("[핵심] 배신, 배반", res1)
-            self.assertNotIn("betrayal", res1)
-            self.assertIn("音 リ", res1)
-            self.assertIn("訓 うら", res1)
-            self.assertEqual(expl._gen.call_count, 1)
+        res1 = expl.explain_detail("裏切り", "裏切りは許さない")
+        self.assertIn("[핵심] 배신, 배반", res1)
+        self.assertNotIn("betrayal", res1)
+        self.assertIn("音 リ", res1)
+        self.assertIn("訓 うら", res1)
+        self.assertEqual(expl._call_text_llm.call_count, 1)
 
-            res2 = expl.explain_detail("裏切り", "裏切りは許さない")
-            self.assertEqual(res2, res1)
-            self.assertEqual(expl._gen.call_count, 1)
-            self.assertEqual(
-                expl.get_cached_detail_explanation("裏切り", "裏切りは許さない"),
-                res1,
-            )
+        res2 = expl.explain_detail("裏切り", "裏切りは許さない")
+        self.assertEqual(res2, res1)
+        self.assertEqual(expl._call_text_llm.call_count, 1)
+        self.assertEqual(
+            expl.get_cached_detail_explanation("裏切り", "裏切りは許さない"),
+            res1,
+        )
 
-        free = MagicMock()
-        paid = MagicMock()
-        free.explain_detail.return_value = "[핵심] 꽃"
-        fb = GeminiFallbackExplainer(free, paid)
-        self.assertEqual(fb.explain_detail("花", "花が咲く"), "[핵심] 꽃")
-        free.explain_detail.assert_called_once_with("花", "花が咲く")
 
     def test_overlay_chip_click_fetches_detail_explanation_and_renders_kanji_on_kun(self) -> None:
         gate = threading.Event()

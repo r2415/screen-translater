@@ -37,7 +37,6 @@ from capture.region_select import (
     select_and_capture,
 )
 from config import (
-    APP_DIR,
     CAPTURE_HOTKEY,
     DEFAULT_CAPTURE_HOTKEY,
     DEFAULT_QUIT_HOTKEY,
@@ -48,6 +47,7 @@ from config import (
     RECAPTURE_HOTKEY,
     REVIEW_HOTKEY,
     is_supabase_configured,
+    select_model,
 )
 from dictionary.lookup import Dictionary
 from llm.backend import (
@@ -56,6 +56,7 @@ from llm.backend import (
     build_explainer,
     compute_dhash,
     hamming_distance,
+    is_remote_failure,
     needs_prefetch,
 )
 
@@ -153,6 +154,7 @@ def _make_debounced(
 from morph.tokenizer import tokenize
 from ocr import build_ocr
 from ocr.base import call_ocr
+from ocr.fallback import CaptureState, OcrWithFallback
 from review.store import VocabStore
 from review.supabase_sync import SupabaseConfig, SupabaseSyncManager
 from review.view import ReviewWindow
@@ -174,8 +176,10 @@ def _selftest() -> int:
     d = Dictionary()
     vocab = VocabStore()           # frozen DB 경로 쓰기 검증
     try:
-        explainer = build_explainer()  # .env 로드 검증
-        vision = build_vision_ocr()    # 비전 OCR 구성 검증 (.env 키)
+        selection = select_model()
+        print(selection.summary)
+        explainer = build_explainer(selection)
+        vision = build_vision_ocr(selection)    # 비전 OCR 구성 검증 (.env 키)
         Overlay(d, explainer, vocab)   # GUI 위젯 생성 검증
         print(
             f"SELFTEST OK | torch {torch.__version__} | tokens {toks} | "
@@ -441,9 +445,10 @@ class CaptureCoordinator:
                 self.bridge.partial_result.emit(req_id, sent, trans, rect)
 
         try:
+            state = CaptureState()
             text, morphs, translation = _analyze_capture(
                 image, self.ocr, self.explainer, self._one_shot,
-                on_partial=_on_partial, is_cancelled=_is_cancelled,
+                on_partial=_on_partial, is_cancelled=_is_cancelled, state=state,
             )
             if _is_cancelled():
                 return
@@ -453,6 +458,7 @@ class CaptureCoordinator:
             self.bridge.result.emit(req_id, text, morphs, rect, translation)
             if (
                 self.explainer is not None
+                and not state.remote_failed
                 and hasattr(self.explainer, "prefetch_explanations")
                 and needs_prefetch(morphs)
             ):
@@ -558,7 +564,7 @@ def _setup_tray(
         return None
 
 
-def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, is_cancelled=lambda: False):
+def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, is_cancelled=lambda: False, state=None):
     """워커 스레드용 분석 파이프라인: (text, morphs, translation) 반환.
 
     1순위: one_shot=True 이고 explainer 가 있으면 analyze_image_stream(또는 analyze_image)
@@ -569,6 +575,7 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, 
     if is_cancelled():
         return "", [], ""
 
+    state = state or CaptureState()
     if one_shot and explainer is not None:
         try:
             if isinstance(explainer, Explainer):
@@ -586,12 +593,16 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, 
                 morphs = scene.morphs if scene.morphs else tokenize(scene.sentence)
                 return scene.sentence, morphs, scene.translation
         except Exception as e:  # noqa: BLE001
+            state.remote_failed = is_remote_failure(e)
             print(f"원샷 비전 분석 실패 → OCR 폴백 전환: {e}", file=sys.stderr)
 
     if is_cancelled():
         return "", [], ""
     try:
-        text = (call_ocr(ocr, image, is_cancelled=is_cancelled) or "").strip()
+        if isinstance(ocr, OcrWithFallback):
+            text = ocr.ocr(image, is_cancelled=is_cancelled, state=state).strip()
+        else:
+            text = (call_ocr(ocr, image, is_cancelled=is_cancelled) or "").strip()
     except Exception:
         if is_cancelled():
             return "", [], ""
@@ -599,7 +610,7 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, 
     if not text or is_cancelled():
         return "", [], ""
 
-    if one_shot and explainer is not None:
+    if one_shot and explainer is not None and not state.remote_failed:
         try:
             if _accepts_is_cancelled(explainer.analyze_text):
                 scene = explainer.analyze_text(text, is_cancelled=is_cancelled)
@@ -614,6 +625,7 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, 
         except Exception as e:  # noqa: BLE001
             if is_cancelled():
                 return "", [], ""
+            state.remote_failed = is_remote_failure(e)
             print(f"원샷 텍스트 분석 실패 → 로컬 형태소 분석 폴백: {e}", file=sys.stderr)
 
     if is_cancelled():
@@ -737,7 +749,9 @@ def main() -> int:
         app.setFont(QFont("Yu Gothic UI", 10))
 
         # 비전 키가 있으면 설정된 LLM을 사용하고, OCR 실패 시 manga-ocr을 지연 로드
-        ocr = build_ocr()
+        selection = select_model()
+        print(selection.summary)
+        ocr = build_ocr(selection=selection)
 
         # 오프라인 사전 (JMdict + KANJIDIC2 + 내장 한국어 한자 훈음 테이블)
         dictionary = None
@@ -754,10 +768,10 @@ def main() -> int:
             )
 
         # LLM 설명기 및 SQLite 영속 캐시 연결
-        explainer = build_explainer()
+        explainer = build_explainer(selection)
         if explainer is not None and hasattr(explainer, "enable_persistent_cache"):
             try:
-                explainer.enable_persistent_cache(APP_DIR / "llm_cache.db")
+                explainer.enable_persistent_cache(selection.cache_path)
             except Exception as e:  # noqa: BLE001
                 print(f"영속 LLM 캐시 초기화 실패(메모리 캐시만 사용): {e}", file=sys.stderr)
         vocab = VocabStore()
@@ -840,6 +854,8 @@ def main() -> int:
                 overlay.show_last_result()
 
         _tray = _setup_tray(app, overlay, bridge, open_review, show_last_fn=show_last_if_idle)
+        if _tray is not None:
+            _tray.showMessage("화면 번역", selection.summary)
 
         try:
             from PySide6.QtCore import QTimer

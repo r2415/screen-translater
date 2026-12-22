@@ -205,7 +205,7 @@ class TestOpenAIUrlSecurity(unittest.TestCase):
             self.assertEqual(reply, "안녕하세요")
 
             partials: list[tuple[str, str]] = []
-            explainer = OpenAICompatExplainer(api_key="local-key", base_url=srv.base_url)
+            explainer = OpenAICompatExplainer(api_key="local-key", base_url=srv.base_url, model="compat-test")
             img = Image.new("RGB", (32, 32), "white")
             scene = explainer.analyze_image_stream(
                 img, on_partial=lambda s, t: partials.append((s, t))

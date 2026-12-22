@@ -1,9 +1,36 @@
 import unittest
 
-from morph.tokenizer import Morpheme, format_ruby_text
+from morph.tokenizer import Morpheme, format_inline_furigana, format_ruby_text
 
 
 class TestRubyFormatter(unittest.TestCase):
+    def test_fallback_respects_repeated_kanji_positions(self):
+        sentence = "生の魚と生物"
+        morphs = [Morpheme("生", "生", "なま", "名詞")]
+        self.assertIn("生物<rt>せいぶつ</rt>", format_ruby_text(sentence, morphs))
+        rendered = format_inline_furigana(sentence, morphs)
+        self.assertEqual(rendered.count("(なま)"), 1)
+        self.assertIn("(せいぶつ)", rendered)
+
+    def test_non_kana_reading_falls_back(self):
+        from morph.tokenizer import backfill_morph_readings, is_valid_reading
+
+        for bad in ("N/A", "taka", "たか1", "ー", "・", "???"):
+            with self.subTest(reading=bad):
+                morphs = [Morpheme("高台", "高台", bad, "名詞")]
+                self.assertIn("(たかだい)", format_inline_furigana("高台", morphs))
+                self.assertEqual(backfill_morph_readings("高台", morphs)[0].reading, "たかだい")
+        self.assertTrue(is_valid_reading("珈琲", "コーヒー"))
+        self.assertTrue(is_valid_reading("続", "つゞく"))
+
+    def test_partial_inflection_keeps_uncovered_kanji(self):
+        sentence = "本を読んで行く。"
+        morphs = [Morpheme("読んで", "読む", "よんで", "動詞")]
+        rendered = format_ruby_text(sentence, morphs)
+        self.assertIn("読んで<rt>よんで</rt>", rendered)
+        self.assertIn("行く<rt>いく</rt>", rendered)
+        self.assertIn("(いく)", format_inline_furigana(sentence, morphs))
+
     def test_adds_ruby_to_kanji_words_only(self):
         sentence = "君が好きだったんだ。"
         morphs = [

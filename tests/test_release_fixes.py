@@ -20,6 +20,37 @@ from ui.overlay import Overlay
 
 
 class ChipDragReplacementTests(unittest.TestCase):
+    def test_loading_or_closing_cancels_pending_chip_release(self) -> None:
+        from PySide6.QtCore import QPoint
+
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        rect = QRect(100, 100, 240, 80)
+        for action in ("loading", "button", "close"):
+            with self.subTest(action=action):
+                overlay = Overlay()
+                try:
+                    overlay._open_detail_for_morph = MagicMock()
+                    morph = Morpheme("猫", "猫", "ねこ", "名詞")
+                    overlay.show_result("猫", [morph], rect)
+                    app.processEvents()
+                    chip = overlay._chips[0]
+                    chip.pressed.emit(morph)
+                    self.assertTrue(overlay._drag_selecting)
+                    if action == "loading":
+                        overlay.show_loading(rect)
+                    elif action == "button":
+                        overlay._on_close_clicked()
+                    else:
+                        overlay.close()
+                    chip.released.emit(QPoint(-1000, -1000))
+                    app.processEvents()
+                    overlay._open_detail_for_morph.assert_not_called()
+                    self.assertEqual((overlay._drag_selecting, overlay._drag_anchor_idx), (False, -1))
+                finally:
+                    overlay.close()
+                    overlay.deleteLater()
+                    app.processEvents()
+
     def test_show_result_cancels_drag_before_replacing_chips(self) -> None:
         from PySide6.QtCore import QPoint, Qt
         from PySide6.QtTest import QTest
@@ -383,94 +414,11 @@ class P1ReleaseFixesTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._app = QApplication.instance() or QApplication([])
 
-    def test_p1_1_cancellation_stops_stream_and_blocks_paid_fallback_and_cascading_timeout(self) -> None:
-        import sys
-        import types
-        from unittest.mock import patch
-
-        from llm.backend import GeminiExplainer, GeminiFallbackExplainer
-
-        # 1) 스트리밍 중 취소 시 루프 즉시 중단 + analyze_image 폴백 미호출
-        cancelled = {"v": False}
-        chunks_yielded = []
-        stream_closed = {"v": False}
-
-        class _Chunk:
-            def __init__(self, text: str):
-                self.text = text
-
-        class _FakeStream:
-            def __iter__(self):
-                chunks_yielded.append(1)
-                yield _Chunk('{"sentence":"最初"')
-                cancelled["v"] = True
-                chunks_yielded.append(2)
-                yield _Chunk(',"translation":"처음"}')
-                chunks_yielded.append(3)
-                yield _Chunk("should-not-read")
-
-            def close(self):
-                stream_closed["v"] = True
-
-        google_mod = types.ModuleType("google")
-        genai_mod = types.ModuleType("google.genai")
-        types_mod = types.ModuleType("google.genai.types")
-        types_mod.HttpOptions = lambda **kw: kw
-        types_mod.GenerateContentConfig = lambda **kw: kw
-        types_mod.Part = types.SimpleNamespace(from_bytes=lambda **kw: kw)
-        gen_calls = {"n": 0}
-
-        class _Models:
-            def generate_content(self, **_kw):
-                gen_calls["n"] += 1
-                raise TimeoutError("timed out")
-
-            def generate_content_stream(self, **_kw):
-                return _FakeStream()
-
-        genai_mod.Client = lambda **_kw: types.SimpleNamespace(models=_Models())
-        genai_mod.types = types_mod
-        google_mod.genai = genai_mod
-
-        img = Image.new("RGB", (32, 32), "white")
-        with patch.dict(
-            sys.modules,
-            {"google": google_mod, "google.genai": genai_mod, "google.genai.types": types_mod},
-        ):
-            expl = GeminiExplainer(api_key="free-key", model="m")
-            scene = expl.analyze_image_stream(img, is_cancelled=lambda: cancelled["v"])
-            self.assertEqual(scene.sentence, "")
-            self.assertTrue(stream_closed["v"])
-            self.assertEqual(gen_calls["n"], 0)
-            self.assertEqual(chunks_yielded, [1, 2])
-
-            # 2) 타임아웃 시 json_mode=False 로 연쇄 2차 재호출하지 않음
-            with self.assertRaises(TimeoutError):
-                expl.analyze_image(img)
-            self.assertEqual(gen_calls["n"], 1)
-
-        # 3) 무료키 실패 시점에 이미 취소되었으면 유료키로 전환하지 않음
-        free = MagicMock()
-        paid = MagicMock()
-        cancel_flag = {"v": False}
-
-        def _fail_after_cancel(*_args, **_kwargs):
-            cancel_flag["v"] = True
-            raise RuntimeError("429 RESOURCE_EXHAUSTED")
-
-        free.analyze_image_stream.side_effect = _fail_after_cancel
-        fb = GeminiFallbackExplainer(free, paid)
-        with self.assertRaises(RuntimeError):
-            fb.analyze_image_stream(img, is_cancelled=lambda: cancel_flag["v"])
-        paid.analyze_image_stream.assert_not_called()
 
     def test_p1_2_invalid_hotkeys_and_blank_vision_timeout_fallback_safely(self) -> None:
-        import sys
-        import types
         from unittest.mock import patch
 
         from main import _build_safe_hotkeys
-        from ocr.vision import GeminiVisionOcr
 
         cb1, cb2, cb3, cb4, esc = (lambda: 1, lambda: 2, lambda: 3, lambda: 4, lambda: 5)
         hotkeys = _build_safe_hotkeys(
@@ -486,26 +434,9 @@ class P1ReleaseFixesTests(unittest.TestCase):
         self.assertIn("<alt>+r", hotkeys)
         self.assertIn("<esc>", hotkeys)
 
-        # 빈 문자열/비정수 GEMINI_VISION_TIMEOUT_MS 에서도 크래시하지 않고 기본값 사용
-        captured = {}
-        google_mod = types.ModuleType("google")
-        genai_mod = types.ModuleType("google.genai")
-        types_mod = types.ModuleType("google.genai.types")
-        types_mod.HttpOptions = lambda **kw: captured.setdefault("http_options", kw)
-        genai_mod.Client = lambda **kw: types.SimpleNamespace(models=MagicMock())
-        genai_mod.types = types_mod
-        google_mod.genai = genai_mod
-
-        with (
-            patch.dict(os.environ, {"GEMINI_VISION_TIMEOUT_MS": ""}),
-            patch.dict(
-                sys.modules,
-                {"google": google_mod, "google.genai": genai_mod, "google.genai.types": types_mod},
-            ),
-        ):
-            ocr = GeminiVisionOcr(api_key="test-key")
-            self.assertIsNotNone(ocr)
-            self.assertEqual(captured["http_options"]["timeout"], 30000)
+        from config import _env_int
+        with patch.dict(os.environ, {"LLM_TIMEOUT_MS": ""}):
+            self.assertEqual(_env_int("LLM_TIMEOUT_MS", 30000), 30000)
 
     def test_p1_3_batch_refine_aborts_on_error_avoids_repeat_loop_and_restores_scroll(self) -> None:
         from review.store import Saved, VocabStore
@@ -644,7 +575,6 @@ class P1ReleaseFixesTests(unittest.TestCase):
 
     def test_p1_6_persistent_cache_delegation_and_jlpt_normalization(self) -> None:
         from llm.backend import (
-            GeminiFallbackExplainer,
             OpenAICompatExplainer,
             parse_refine_json,
             parse_scene_json,
@@ -666,22 +596,14 @@ class P1ReleaseFixesTests(unittest.TestCase):
         self.assertEqual(refined["猫"].jlpt, "기타")
         self.assertEqual(refined["犬"].jlpt, "N5")
 
-        # 2) GeminiFallbackExplainer 중첩 구조에서 영속 캐시 공유 및 close()
         with tempfile.TemporaryDirectory() as tmpdir:
-            db_path = Path(tmpdir) / "llm_cache.db"
-            c1 = OpenAICompatExplainer(api_key="k1", model="m1")
-            c2 = OpenAICompatExplainer(api_key="k2", model="m2")
-            fb = GeminiFallbackExplainer(c1, c2)
-            cache = fb.enable_persistent_cache(db_path)
-            try:
-                self.assertIs(c1._persistent_cache, cache)
-                self.assertIs(c2._persistent_cache, cache)
-                cache.put_text("tr:猫", "고양이")
-                self.assertEqual(c2.translate("猫"), "고양이")
-            finally:
-                fb.close()
-            self.assertIsNone(c1._persistent_cache)
-            self.assertIsNone(c2._persistent_cache)
+            client = OpenAICompatExplainer("k")
+            cache = client.enable_persistent_cache(Path(tmpdir) / "cache.db")
+            client.close()
+            client.close()
+            import sqlite3
+            with self.assertRaises(sqlite3.ProgrammingError):
+                cache._conn.execute("SELECT 1")
 
     def test_p1_7_overlay_close_event_cancels_loading_and_region_selector_handles_no_screen(self) -> None:
         from unittest.mock import patch
@@ -980,19 +902,17 @@ class P1ReleaseFixesTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_p1_review_3_readonly_persistent_cache_write_error_does_not_trigger_paid_fallback(
+    def test_p1_review_3_readonly_persistent_cache_write_error_preserves_response(
         self,
     ) -> None:
         import sqlite3
         from unittest.mock import patch
 
-        from llm.backend import GeminiFallbackExplainer, OpenAICompatExplainer
+        from llm.backend import OpenAICompatExplainer
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "ro_cache.db"
-            free = OpenAICompatExplainer(api_key="free-key", model="m-free")
-            paid = MagicMock()
-            fb = GeminiFallbackExplainer(free, paid)
+            fb = OpenAICompatExplainer("k")
             cache = fb.enable_persistent_cache(db_path)
             try:
                 # 캐시 SQLite 연결을 읽기 전용으로 교체해 쓰기 오류(OperationalError) 재현
@@ -1004,7 +924,6 @@ class P1ReleaseFixesTests(unittest.TestCase):
                 with patch("llm.backend.post_openai_chat", return_value="고양이"):
                     tr = fb.translate("猫")
                 self.assertEqual(tr, "고양이")
-                paid.translate.assert_not_called()
 
                 img = Image.new("RGB", (32, 32), "white")
                 scene_json = '{"sentence":"猫だ","translation":"고양이다","words":[]}'
@@ -1012,7 +931,7 @@ class P1ReleaseFixesTests(unittest.TestCase):
                     scene = fb.analyze_image(img)
                 self.assertEqual(scene.sentence, "猫だ")
                 self.assertEqual(scene.translation, "고양이다")
-                paid.analyze_image.assert_not_called()
+
             finally:
                 fb.close()
 
@@ -1165,71 +1084,15 @@ class P1ReleaseFixesTests(unittest.TestCase):
             finally:
                 store_b2.close()
 
-    def test_p1_review_6_cancelled_gemini_vision_ocr_does_not_call_paid_key_or_local_fallback(
-        self,
-    ) -> None:
-        from main import _analyze_capture
+    def test_cancelled_vision_ocr_does_not_load_local_fallback(self):
         from ocr.fallback import OcrWithFallback
-        from ocr.vision import GeminiVisionFallbackOcr
-
-        img = Image.new("RGB", (32, 32), "white")
-
-        # 1) 무료 OCR 요청 중 Esc 취소 후 429 발생 → 유료 OCR 호출 차단
-        cancelled = {"v": False}
-        free = MagicMock()
-        paid = MagicMock()
-
-        def _free_fail(_img):
-            cancelled["v"] = True
-            err = RuntimeError("429 RESOURCE_EXHAUSTED")
-            err.code = 429
-            raise err
-
-        free.ocr.side_effect = _free_fail
-        vision_fb = GeminiVisionFallbackOcr(free, paid)
-        text, morphs, trans = _analyze_capture(
-            img,
-            vision_fb,
-            explainer=None,
-            one_shot=False,
-            is_cancelled=lambda: cancelled["v"],
-        )
-        self.assertEqual((text, morphs, trans), ("", [], ""))
-        paid.ocr.assert_not_called()
-
-        # 2) 실제 build_ocr() 구조(OcrWithFallback 래핑)에서도 유료 OCR·로컬 폴백·쿨다운 오염 모두 차단
-        cancelled2 = {"v": False}
-        free2 = MagicMock()
-        paid2 = MagicMock()
-        local_factory = MagicMock()
-
-        def _free_fail2(_img):
-            cancelled2["v"] = True
-            err = RuntimeError("429 RESOURCE_EXHAUSTED")
-            err.code = 429
-            raise err
-
-        free2.ocr.side_effect = _free_fail2
-        wrapped = OcrWithFallback(GeminiVisionFallbackOcr(free2, paid2), local_factory)
-        text2, morphs2, trans2 = _analyze_capture(
-            img,
-            wrapped,
-            explainer=None,
-            one_shot=False,
-            is_cancelled=lambda: cancelled2["v"],
-        )
-        self.assertEqual((text2, morphs2, trans2), ("", [], ""))
-        paid2.ocr.assert_not_called()
-        local_factory.assert_not_called()
-        self.assertEqual(wrapped._primary_blocked_until, 0.0)
-
-        # 3) 사전 취소 상태에서는 무료/유료 모두 호출하지 않음
-        free3 = MagicMock()
-        paid3 = MagicMock()
-        vision_fb3 = GeminiVisionFallbackOcr(free3, paid3)
-        self.assertEqual(vision_fb3.ocr(img, is_cancelled=lambda: True), "")
-        free3.ocr.assert_not_called()
-        paid3.ocr.assert_not_called()
+        primary = MagicMock()
+        primary.ocr.side_effect = TimeoutError()
+        factory = MagicMock()
+        wrapped = OcrWithFallback(primary, factory)
+        self.assertEqual(wrapped.ocr(None, is_cancelled=lambda: primary.ocr.called), "")
+        primary.ocr.assert_called_once()
+        factory.assert_not_called()
 
     def test_p1_review_7_legacy_structured_ungraded_and_cleared_explanations_are_protected(
         self,
@@ -1365,14 +1228,10 @@ class P1ReleaseFixesTests(unittest.TestCase):
             finally:
                 store_v1.close()
 
-    def test_p1_review_8_cancelled_post_ocr_text_analysis_does_not_call_paid_key(
+    def test_p1_review_8_cancelled_post_ocr_text_analysis_discards_result(
         self,
     ) -> None:
-        import sys
-        import types
-        from unittest.mock import patch
-
-        from llm.backend import GeminiExplainer, GeminiFallbackExplainer, SceneAnalysis
+        from llm.backend import SceneAnalysis
         from main import _analyze_capture
 
         img = Image.new("RGB", (32, 32), "white")
@@ -1380,92 +1239,25 @@ class P1ReleaseFixesTests(unittest.TestCase):
         ocr.ocr.return_value = "猫がいる。"
 
         # 1) 비전 원샷이 빈 결과를 반환해 OCR 이후 텍스트 원샷 경로로 진입한 경우:
-        #    무료 텍스트 요청 중 취소 후 TimeoutError 발생 시 유료 텍스트 요청·쿨다운 오염 모두 차단
         cancelled = {"v": False}
-        free = MagicMock()
-        paid = MagicMock()
-        free.analyze_image.return_value = SceneAnalysis()
-        free.analyze_image_stream.return_value = SceneAnalysis()
+        client = MagicMock()
+        client.analyze_image.return_value = SceneAnalysis()
+        client.analyze_image_stream.return_value = SceneAnalysis()
 
-        def _free_text_timeout(_text):
+        def _client_text_timeout(_text):
             cancelled["v"] = True
             raise TimeoutError("text request timed out")
 
-        free.analyze_text.side_effect = _free_text_timeout
-        fb = GeminiFallbackExplainer(free, paid)
+        client.analyze_text.side_effect = _client_text_timeout
 
         text, morphs, trans = _analyze_capture(
             img,
             ocr,
-            fb,
+            client,
             one_shot=True,
             is_cancelled=lambda: cancelled["v"],
         )
         self.assertEqual((text, morphs, trans), ("", [], ""))
-        paid.analyze_text.assert_not_called()
-        self.assertEqual(fb._fb._free_blocked_until, 0.0)
-
-        # 2) 실제 GeminiExplainer(free/paid) + GeminiFallbackExplainer 조합에서도
-        #    무료 텍스트 호출 중 취소 후 예외 시 json_mode 재시도 및 유료 호출 모두 차단
-        cancelled2 = {"v": False}
-        free_calls = {"n": 0}
-        paid_calls = {"n": 0}
-
-        google_mod = types.ModuleType("google")
-        genai_mod = types.ModuleType("google.genai")
-        types_mod = types.ModuleType("google.genai.types")
-        types_mod.HttpOptions = lambda **kw: kw
-        types_mod.GenerateContentConfig = lambda **kw: kw
-        types_mod.Part = types.SimpleNamespace(from_bytes=lambda **kw: kw)
-
-        class _Client:
-            def __init__(self, api_key: str, **_kw):
-                self._api_key = api_key
-                self.models = self
-
-            def generate_content(self, **_kw):
-                if self._api_key == "free-key":
-                    free_calls["n"] += 1
-                    cancelled2["v"] = True
-                    raise TimeoutError("free text timed out")
-                paid_calls["n"] += 1
-                return types.SimpleNamespace(text='{"sentence":"猫がいる。","translation":"고양이가 있다.","words":[]}')
-
-        genai_mod.Client = _Client
-        genai_mod.types = types_mod
-        google_mod.genai = genai_mod
-
-        with patch.dict(
-            sys.modules,
-            {"google": google_mod, "google.genai": genai_mod, "google.genai.types": types_mod},
-        ):
-            g_free = GeminiExplainer(api_key="free-key", model="m")
-            g_paid = GeminiExplainer(api_key="paid-key", model="m")
-            g_fb = GeminiFallbackExplainer(g_free, g_paid)
-            with (
-                patch.object(g_free, "analyze_image", return_value=SceneAnalysis()),
-                patch.object(g_free, "analyze_image_stream", return_value=SceneAnalysis()),
-            ):
-                res2 = _analyze_capture(
-                    img,
-                    ocr,
-                    g_fb,
-                    one_shot=True,
-                    is_cancelled=lambda: cancelled2["v"],
-                )
-        self.assertEqual(res2, ("", [], ""))
-        self.assertEqual(free_calls["n"], 1)
-        self.assertEqual(paid_calls["n"], 0)
-        self.assertEqual(g_fb._fb._free_blocked_until, 0.0)
-
-        # 3) 사전 취소 상태에서는 무료·유료 텍스트 요청 모두 호출하지 않음
-        free3 = MagicMock()
-        paid3 = MagicMock()
-        fb3 = GeminiFallbackExplainer(free3, paid3)
-        scene3 = fb3.analyze_text("猫", is_cancelled=lambda: True)
-        self.assertEqual(scene3.sentence, "")
-        free3.analyze_text.assert_not_called()
-        paid3.analyze_text.assert_not_called()
 
 
 class P2ReleaseFixesTests(unittest.TestCase):
@@ -1599,7 +1391,7 @@ class P2ReleaseFixesTests(unittest.TestCase):
         from llm.backend import OpenAICompatExplainer
 
         url = "https://example.invalid/v1"
-        explainer = OpenAICompatExplainer(api_key="test", base_url=url)
+        explainer = OpenAICompatExplainer(api_key="test", base_url=url, model="compat-test")
         image = Image.new("RGB", (200, 100))
         with (
             patch("llm.backend._open_openai_request", side_effect=HTTPError(
@@ -1753,72 +1545,17 @@ class P2ReleaseFixesTests(unittest.TestCase):
                     overlay.close()
                     self._app.processEvents()
 
-    def test_gemini_transport_errors_stop_batch_and_stream_without_retry(self) -> None:
-        from importlib import import_module
-        from importlib.util import find_spec
-        from unittest.mock import patch
-
-        from llm.backend import GeminiExplainer, GeminiFallbackExplainer
-        from review.store import Saved, VocabStore
-        from review.view import ReviewWindow
-
-        transports = [import_module(name) for name in ("httpx", "httpx2") if find_spec(name)]
-        self.assertTrue(transports)
-        for transport in transports:
-            free = GeminiExplainer("test")
-            try:
-                dns_error = transport.ConnectError("[Errno 11001] getaddrinfo failed")
-                with self.subTest(transport=transport.__name__, path="batch"):
-                    store = VocabStore(":memory:")
-                    paid = MagicMock()
-                    win = ReviewWindow(store, explainer=GeminiFallbackExplainer(free, paid))
-                    try:
-                        for i in range(25):
-                            store.save(Saved(lemma=f"単語{i}", explanation="뜻"))
-                        with patch.object(free._client.models, "generate_content", side_effect=dns_error) as generate:
-                            win.show()
-                            self._finish_refine(win)
-                        self.assertEqual(generate.call_count, 1)
-                        paid.refine_words_batch.assert_not_called()
-                        self.assertIn("getaddrinfo failed", win._refine_status.text())
-                        self.assertEqual(len(store.get_unrefined_words(limit=0)), 25)
-                    finally:
-                        win.close()
-                        if win._refine_thread is not None:
-                            win._refine_thread.join(timeout=2.0)
-                        self._app.processEvents()
-                        store.close()
-
-                for error in (
-                    dns_error,
-                    transport.ReadTimeout(""),
-                    transport.ConnectTimeout(""),
-                    transport.RemoteProtocolError("Server disconnected without sending a response"),
-                ):
-                    with (
-                        self.subTest(transport=transport.__name__, error=type(error).__name__),
-                        patch.object(free._client.models, "generate_content_stream", side_effect=error),
-                        patch.object(free, "analyze_image") as fallback,
-                    ):
-                        with self.assertRaises(type(error)):
-                            free.analyze_image_stream(Image.new("RGB", (100, 50)))
-                        fallback.assert_not_called()
-            finally:
-                close_client = getattr(free._client, "close", None)
-                if close_client is not None:
-                    close_client()
 
     def test_batch_network_timeout_stops_remaining_chunks_and_surfaces_status(self) -> None:
         from unittest.mock import patch
 
-        from llm.backend import GeminiFallbackExplainer, OpenAICompatExplainer
+        from llm.backend import OpenAICompatExplainer
         from review.store import Saved, VocabStore
         from review.view import ReviewWindow
 
         store = VocabStore(":memory:")
-        free = OpenAICompatExplainer(api_key="test", base_url="https://example.invalid/v1")
-        paid = MagicMock()
-        win = ReviewWindow(store, explainer=GeminiFallbackExplainer(free, paid))
+        client = OpenAICompatExplainer(api_key="test", base_url="https://example.invalid/v1")
+        win = ReviewWindow(store, explainer=client)
         try:
             for i in range(25):
                 store.save(Saved(lemma=f"単語{i}", explanation="뜻"))
@@ -1828,7 +1565,6 @@ class P2ReleaseFixesTests(unittest.TestCase):
                 post.assert_called_once()
             self.assertIn("request timed out", win._refine_status.text())
             self.assertEqual(len(store.get_unrefined_words(limit=0)), 25)
-            paid.refine_words_batch.assert_not_called()
         finally:
             win.close()
             self._finish_refine(win)

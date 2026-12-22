@@ -21,7 +21,7 @@ Alt+C (영역 드래그) / Alt+R (직전 영역 재캡처) / 자동 감시(W)
 ## 기술 스택
 | 레이어 | 선택 |
 |---|---|
-| 원샷 비전 / LLM | Gemini Helium, Gemini 3.5 Flash-Lite, Claude Haiku 5.5, GPT-6 Luna(유료 기본값) |
+| 원샷 비전 / LLM | GPT-6 Luna(기본), Claude Haiku 5.5 |
 | 오프라인 폴백 OCR | [manga-ocr](https://github.com/kha-white/manga-ocr) (키 없음/오프라인/실패 시 지연 로드, 업스케일·대비 보정·세로/가로 줄 분할 전처리 포함) |
 | 오프라인 형태소 분석 | `fugashi` + `unidic-lite` (용언+조동사·보조동사·접미사·`名詞+する` 활용형 자동 병합) |
 | 오프라인 사전 & 한자 | `jamdict` (JMdict + KANJIDIC2 SQLite) + 내장 한국어 한자 훈음 테이블 (`dictionary/hanja_kr.json`) |
@@ -54,38 +54,26 @@ python main.py
 
 ## 환경변수 (`.env`)
 
-### 유료 모델과 API 키
+### 모델과 API 키
 
-`.env`의 `PAID_LLM_MODEL`에 아래 모델 ID를 입력하고 해당 키를 채운 뒤 앱을 다시 실행합니다. 값을 비워 두면 기존 설정을 따릅니다. 기존 `LLM_BACKEND=gemini` 설정은 무료 Gemini와 설정된 유료 Gemini 키를 사용합니다. 기존 `LLM_BACKEND=openai` 설정은 `OPENAI_BASE_URL`과 `OPENAI_MODEL`의 OpenAI 호환 서버와 모델을 우선 사용합니다. 세 키를 모두 저장해 두고 모델 ID만 바꿀 수 있습니다.
+`.env`에서 모델과 해당 공급자의 공식 키를 설정하고 앱을 다시 시작하세요. 키를 두 개 모두 저장해도 선택한 한 곳으로만 요청합니다.
 
 | 모델 | `PAID_LLM_MODEL` | API 키 |
 |---|---|---|
 | GPT-6 Luna (기본) | `gpt-6-luna` | `OPENAI_API_KEY` |
-| Gemini Helium | `gemini-helium` | `GEMINI_API_KEY_PAID` |
-| Gemini 3.5 Flash-Lite | `gemini-3.5-flash-lite` | `GEMINI_API_KEY_PAID` |
 | Claude Haiku 5.5 | `claude-haiku-5-5` | `ANTHROPIC_API_KEY` |
 
-네 모델 모두 원샷 OCR·번역·단어 풀이, 단독 OCR, 단어장 AI 정제에 사용할 수 있습니다. `GEMINI_API_KEY`를 설정하면 무료 Gemini를 먼저 사용합니다. 무료 할당량 초과나 일시 오류가 발생하면 원샷과 단독 OCR이 전환 상태를 공유하며 선택한 유료 모델을 사용합니다. 쿨다운이 지나면 무료 Gemini를 다시 시도합니다. 인증 오류가 발생한 경우에는 앱을 재시작할 때 무료 키를 다시 시도합니다.
+**업데이트 주의** 무료 Gemini 선호출과 호환 서버 지원이 종료되었습니다. 이전에 Luna나 Haiku를 예비 모델로 명시했다면 첫 요청부터 해당 모델로 과금될 수 있습니다. 모델마다 별도 캐시(`~/.screen-translater/llm_cache_<모델 ID>.db`)를 사용하므로 이전 요청도 다시 과금될 수 있습니다. 기존 캐시와 사용자 단어장은 삭제하지 않습니다.
 
-무료 키는 기본적으로 Gemini 3.5 Flash-Lite를 사용합니다. 무료·유료 모두 [Gemini Helium](https://aistudio.google.com/docs/models/gemini-helium)을 사용하려면 `.env`에 다음 두 줄을 설정합니다. 무료 키에서 Flash-Lite를 유지하려면 첫 줄을 `FREE_GEMINI_MODEL=gemini-3.5-flash-lite`로 바꿉니다.
-
-```dotenv
-FREE_GEMINI_MODEL=gemini-helium
-PAID_LLM_MODEL=gemini-helium
-```
-
-기존 설정에서 `PAID_LLM_MODEL`과 `FREE_GEMINI_MODEL`을 비워 두면 `GEMINI_MODEL`과 `GEMINI_VISION_MODEL`로 텍스트와 이미지 모델을 따로 지정할 수 있습니다.
-
-유료 모델을 처음부터 사용하려면 `GEMINI_API_KEY`를 비웁니다. 선택한 유료 모델의 키가 비어 있을 때는 설정된 무료 Gemini 또는 로컬 OCR·형태소 분석을 사용합니다.
-
-기존 `OPENAI_FALLBACK_API_KEY`만 설정한 경우 `PAID_LLM_MODEL=gpt-6-luna`를 지정하면 Luna를 사용할 수 있습니다. 유료 모델을 비운 자동 선택에서는 무료 Gemini를 구성할 수 있을 때 이 키를 폴백에 사용합니다. `OPENAI_API_KEY`로 옮길 때는 공식 OpenAI 키를 사용하고, 이전 호환 서버에 쓰던 `OPENAI_BASE_URL` 설정을 지웁니다. 자동 선택에서는 무료 Gemini와 Luna 전용 키가 함께 있으면 전용 키로 폴백합니다. 그 외에는 유료 Gemini 키가 일반 OpenAI 키보다 우선합니다. Gemini 키 없이 로컬 호환 서버를 사용하면 기존 서버 주소와 모델을 유지합니다.
+- 새 설치에서 모델을 생략하면 Luna를 사용합니다. 이전 라우팅 설정이 남아 있으면 모델을 명시하세요. 지원하지 않는 모델이거나 해당 키가 비어 있으면 로컬 OCR과 사전·단어장만 사용합니다.
+- 기존 `GEMINI_*`, `FREE_GEMINI_MODEL`, `FREE_KEY_COOLDOWN_SEC`, `LLM_BACKEND`, `OPENAI_MODEL`, `OPENAI_FALLBACK_API_KEY`를 정리하세요. Luna는 공식 OpenAI 키를 확인한 후 `OPENAI_BASE_URL` 설정 줄을 삭제하세요. 빈 주소도 거부합니다.
+- 원샷 응답이 비거나 파싱에 실패하면 같은 모델로 OCR·텍스트 분석을 추가 요청할 수 있습니다. 인증·할당량·네트워크 장애가 발생하면 해당 캡처의 추가 원격 요청을 중단합니다.
 
 ### 파이프라인과 단축키
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `FREE_KEY_COOLDOWN_SEC` | `60.0` | 무료키 실패 후 유료키 유지 및 무료키 재시도까지의 쿨다운(초) |
-| `GEMINI_VISION_TIMEOUT_MS` | `30000` | 네 모델의 네트워크 요청 타임아웃(ms) |
+| `LLM_TIMEOUT_MS` | `30000` | 두 모델의 네트워크 요청 타임아웃(ms) |
 | `ONE_SHOT_MODE` | `true` | 캡처 1회 호출로 원문+번역+단어풀이를 동시 수신 (`0`/`false`/`no`/`off`로 비활성화) |
 | `VISION_MAX_DIM` | `1080` | 비전 LLM 전송 이미지 긴 변 최대 픽셀(리사이즈) |
 | `VISION_WEBP_QUALITY` | `80` | 비전 LLM 전송 WebP 압축 품질 (작은 캡처 `max(w, h) < 400`은 샤프닝 및 최소 품질 `92` 적용) |
@@ -96,7 +84,7 @@ PAID_LLM_MODEL=gemini-helium
 
 > **참고**: 기본 단축키는 게임 스킵 키(`Ctrl`)와 Windows 입력기 전환(`Alt+Shift`)을 피하도록 구성되어 있습니다.
 >
-> ⚠️ Gemini 무료 티어는 입력이 학습에 쓰일 수 있습니다. 개인정보 입력을 피하세요(미연시·만화 대사는 저위험).
+> 캡처 이미지와 분석할 텍스트가 선택한 공급자로 전송됩니다. 민감한 정보는 캡처에서 제외하세요.
 
 ### Supabase 단어장 양방향 동기화 (선택)
 
@@ -116,6 +104,8 @@ PAID_LLM_MODEL=gemini-helium
 앱 시작, 단어장 열기, 로컬 변경 후에 자동으로 동기화합니다. 단어장의 **Supabase 동기화** 버튼으로 즉시 실행할 수도 있습니다. 연결이 끊겨도 로컬에서 단어장과 복습 기능을 계속 사용할 수 있습니다. 미전송 변경은 다음 동기화에 포함됩니다. 여러 기기에서 같은 프로젝트와 계정을 사용하세요. 처음 연결한 계정과 프로젝트는 로컬 단어장에 기록됩니다.
 
 같은 단어의 수동 설명과 **이 설명의 AI 정제 허용**이 충돌하면 사용자 선택을 저장한 시각을 비교합니다. 별표와 복습 기록은 설명과 별도로 병합합니다.
+
+SQLite v5는 앱 시작 시 자동으로 적용됩니다. Supabase 사용자는 새 앱을 실행하기 전에 위 절차대로 서버에 `explanation_updated_at`, `explanation_edited`, `pending_refinement`, `pending_refinement_at` 열을 추가하세요. 양쪽에서 AI 정제를 허용했다면 일반 캡처 요약보다 정제된 설명과 직접 편집한 설명을 우선하고, 같은 우선순위에서는 설명을 마지막으로 수정한 시각을 비교합니다. 정제 허용만 바꾸면 설명 수정 시각과 직접 편집 여부는 유지됩니다. 다른 기기의 정제 결과가 보호 중인 수동 설명보다 늦으면 한 건을 별도로 보관합니다. 더 최근의 정제 허용이 동기화되면 이 결과도 비교합니다.
 
 다른 기기의 편집과 업로드가 겹치면 서버가 해당 배치를 거부합니다. 다음 동기화에서 원격 변경을 불러와 보관된 로컬 변경과 병합합니다.
 

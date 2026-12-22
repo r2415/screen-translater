@@ -52,6 +52,10 @@ CREATE TABLE IF NOT EXISTS saved_words (
   jlpt               TEXT DEFAULT '',
   manual_edited      INTEGER DEFAULT 0,
   refine_policy_updated_at TEXT,
+  explanation_updated_at TEXT,
+  explanation_edited INTEGER,
+  pending_refinement TEXT,
+  pending_refinement_at TEXT,
   updated_at         TEXT,
   srs_updated_at     TEXT,
   starred_updated_at TEXT,
@@ -68,7 +72,7 @@ CREATE TABLE IF NOT EXISTS sync_meta (
 );
 """
 
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 
 _SRS_COLUMNS = [
     ("srs_due", "TEXT"),
@@ -79,6 +83,10 @@ _SRS_COLUMNS = [
     ("jlpt", "TEXT DEFAULT ''"),
     ("manual_edited", "INTEGER DEFAULT 0"),
     ("refine_policy_updated_at", "TEXT"),
+    ("explanation_updated_at", "TEXT"),
+    ("explanation_edited", "INTEGER"),
+    ("pending_refinement", "TEXT"),
+    ("pending_refinement_at", "TEXT"),
     ("updated_at", "TEXT"),
     ("srs_updated_at", "TEXT"),
     ("starred_updated_at", "TEXT"),
@@ -256,6 +264,10 @@ _SYNC_COLUMNS = (
     "jlpt",
     "manual_edited",
     "refine_policy_updated_at",
+    "explanation_updated_at",
+    "explanation_edited",
+    "pending_refinement",
+    "pending_refinement_at",
     "updated_at",
     "srs_updated_at",
     "starred_updated_at",
@@ -268,6 +280,8 @@ _SYNC_TEXT_COLUMNS = ("surface", "reading", "pos", "gloss", "explanation", "cont
 _SYNC_TS_COLUMNS = (
     "updated_at",
     "refine_policy_updated_at",
+    "explanation_updated_at",
+    "pending_refinement_at",
     "srs_updated_at",
     "starred_updated_at",
     "meta_updated_at",
@@ -308,7 +322,7 @@ def _clean_opt_ts(value: Any) -> str | None:
     return text if text else None
 
 
-def _next_refine_policy_stamp(now: str, previous: str | None) -> str:
+def _next_change_stamp(now: str, previous: str | None) -> str:
     last = _parse_utc_ts(previous)
     current = _parse_utc_ts(now)
     if last is not None and current is not None and last >= current:
@@ -332,6 +346,12 @@ def _normalize_word_row(
     row: Mapping[str, Any], *, remote_seen_utc: bool = False
 ) -> dict[str, Any]:
     raw = dict(row)
+    edited = raw.get("explanation_edited")
+    if edited is None:
+        # 편집 표시가 없던 초기 v5 행만 기존 시각 규칙으로 판별한다.
+        stamp = _parse_utc_ts(raw.get("explanation_updated_at"))
+        policy = _parse_utc_ts(raw.get("refine_policy_updated_at"))
+        edited = stamp is not None and policy is not None and stamp <= policy
     seen_val = raw.get("seen_count")
     ease_val = raw.get("srs_ease")
     due_val = raw.get("srs_due")
@@ -355,6 +375,8 @@ def _normalize_word_row(
         "srs_reps": int(raw.get("srs_reps") or 0),
         "srs_lapses": int(raw.get("srs_lapses") or 0),
         "manual_edited": int(bool(raw.get("manual_edited"))),
+        "explanation_edited": int(bool(edited)),
+        "pending_refinement": raw.get("pending_refinement") or None,
         **{col: _clean_opt_ts(raw.get(col)) for col in _SYNC_TS_COLUMNS},
     }
 
@@ -406,6 +428,36 @@ def _synced_rows_equal(a: dict[str, Any], b: dict[str, Any]) -> bool:
         if av != bv:
             return False
     return True
+
+
+def _merge_pending_refinement(
+    merged: dict[str, Any], loc: dict[str, Any], rem: dict[str, Any]
+) -> None:
+    # 수동 보호 중에는 더 늦게 완성된 정제 한 건을 따로 보관한다.
+    # 다른 기기의 더 최근 허용이 도착하면 그때 설명 시각을 비교한다.
+    merged["pending_refinement"] = None
+    merged["pending_refinement_at"] = None
+    if not (loc["manual_edited"] or rem["manual_edited"]):
+        return
+    latest = _parse_utc_ts(merged["explanation_updated_at"])
+    for row in (loc, rem):
+        if row["manual_edited"]:
+            text, stamp = row["pending_refinement"], row["pending_refinement_at"]
+        elif merged["manual_edited"] and not row["explanation_edited"]:
+            text, stamp = row["explanation"], row["explanation_updated_at"]
+        else:
+            continue
+        dt = _parse_utc_ts(stamp)
+        if not text or not _is_structured_explanation(text) or not _ts_gt(dt, latest):
+            continue
+        latest = dt
+        if merged["manual_edited"]:
+            merged["pending_refinement"] = text
+            merged["pending_refinement_at"] = stamp
+        else:
+            merged["explanation"] = text
+            merged["explanation_updated_at"] = stamp
+            merged["explanation_edited"] = 0
 
 
 def merge_word_rows(
@@ -494,27 +546,65 @@ def merge_word_rows(
     r_manual = bool(rem["manual_edited"])
     l_policy_dt = _parse_utc_ts(loc["refine_policy_updated_at"])
     r_policy_dt = _parse_utc_ts(rem["refine_policy_updated_at"])
-    if _ts_gt(l_policy_dt, r_policy_dt):
+    if not l_manual and not r_manual:
+        # 일반 캡처 요약은 저장 시각이 늦어도 정제 결과를 대체하지 않는다.
+        # 설명의 편집 여부는 다른 기기에서 바꾼 정제 정책과 독립적으로 유지한다.
+        def explanation_rank(row):
+            stamp = _parse_utc_ts(row["explanation_updated_at"])
+            structured = _is_structured_explanation(row["explanation"])
+            edited = bool(row["explanation_edited"])
+            return structured or edited, stamp is not None, stamp, structured, structured and bool(row["jlpt"].strip())
+
+        # v4에는 설명 시각이 없다. 기존 등급을 유지한 채 정제를 허용한 편집은
+        # 상대의 마지막 메타데이터 변경보다 늦으면 보존한다. 별표·복습 시각은 제외한다.
+        if (
+            meta_newer["explanation_updated_at"] is None
+            and meta_older["explanation_updated_at"] is None
+            and meta_newer["jlpt"].strip()
+            and meta_newer["jlpt"] == meta_older["jlpt"]
+            and meta_older["meta_updated_at"] is not None
+            and _ts_gt(
+                _parse_utc_ts(meta_newer["refine_policy_updated_at"]),
+                _parse_utc_ts(meta_older["meta_updated_at"]),
+            )
+        ):
+            # 같은 등급이라도 상대가 정제를 허용한 뒤 구조화 설명을 저장했다면
+            # 새 허용 시각만으로 그 결과를 되돌리지 않는다.
+            def refined_after_permission(row):
+                policy = _parse_utc_ts(row["refine_policy_updated_at"])
+                return (
+                    policy is not None
+                    and _ts_gt(_parse_utc_ts(row["meta_updated_at"]), policy)
+                    and _is_structured_explanation(row["explanation"])
+                )
+
+            # v4에서 과거 정제 이력이 있어도 마지막 변경이 별표·복습이면
+            # 그 시각을 새 정제의 근거로 삼지 않고 이후 편집을 보호한다.
+            last = _parse_utc_ts(meta_older["updated_at"])
+            activity_only = _ts_gt(last, _parse_utc_ts(meta_older["meta_updated_at"])) and last in (
+                _parse_utc_ts(meta_older["starred_updated_at"]),
+                _parse_utc_ts(meta_older["srs_updated_at"]),
+            )
+            if activity_only:
+                exp_winner = meta_newer
+            else:
+                exp_winner = max((meta_newer, meta_older), key=refined_after_permission)
+        else:
+            exp_winner = max((meta_newer, meta_older), key=explanation_rank)
+    elif _ts_gt(l_policy_dt, r_policy_dt):
         exp_winner = loc
     elif _ts_gt(r_policy_dt, l_policy_dt):
         exp_winner = rem
     elif l_manual != r_manual:
         exp_winner = loc if l_manual else rem
-    elif l_manual:
-        exp_winner = meta_newer
     else:
-        l_struct = _is_structured_explanation(loc["explanation"])
-        r_struct = _is_structured_explanation(rem["explanation"])
-        if l_struct and not r_struct:
-            exp_winner = loc
-        elif r_struct and not l_struct:
-            exp_winner = rem
-        else:
-            exp_winner = meta_newer
+        exp_winner = meta_newer
 
     merged: dict[str, Any] = {
         "lemma": loc["lemma"] or rem["lemma"],
         "explanation": exp_winner["explanation"],
+        "explanation_updated_at": exp_winner["explanation_updated_at"],
+        "explanation_edited": exp_winner["explanation_edited"],
         "context": _merge_contexts(newer["context"], older["context"], limit=_MAX_CONTEXTS),
         "seen_count": max(loc["seen_count"], rem["seen_count"]),
         "first_seen": _pick_seen_ts(loc["first_seen"], rem["first_seen"], pick_later=False),
@@ -522,12 +612,15 @@ def merge_word_rows(
         "starred": star_winner["starred"],
         "starred_updated_at": star_winner["starred_updated_at"],
         "manual_edited": exp_winner["manual_edited"],
-        "refine_policy_updated_at": exp_winner["refine_policy_updated_at"],
+        "refine_policy_updated_at": _max_ts_str(
+            loc["refine_policy_updated_at"], rem["refine_policy_updated_at"]
+        ),
         "updated_at": _max_ts_str(loc["updated_at"], rem["updated_at"]),
         "meta_updated_at": merged_meta_ts,
         "deleted_at": None,
         "reset_at": _max_ts_str(loc["reset_at"], rem["reset_at"]),
     }
+    _merge_pending_refinement(merged, loc, rem)
     for col in _SYNC_META_FILL_COLUMNS:
         merged[col] = meta_newer[col] if meta_newer[col].strip() else meta_older[col]
     for col in _SYNC_SRS_COLUMNS:
@@ -543,6 +636,7 @@ class VocabStore:
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         with self._lock:
+            self.conn.create_function("next_change_stamp", 2, _next_change_stamp)
             try:
                 self.conn.execute("PRAGMA journal_mode=WAL")
                 self.conn.execute("PRAGMA synchronous=NORMAL")
@@ -666,6 +760,10 @@ class VocabStore:
                         jlpt               = ?,
                         manual_edited      = 0,
                         refine_policy_updated_at = NULL,
+                        pending_refinement = NULL,
+                        pending_refinement_at = NULL,
+                        explanation_updated_at = ?,
+                        explanation_edited = 0,
                         updated_at         = ?,
                         srs_updated_at     = NULL,
                         starred_updated_at = NULL,
@@ -685,6 +783,7 @@ class VocabStore:
                         now,
                         now,
                         jlpt_val,
+                        now_utc if new_exp else None,
                         now_utc,
                         now_utc,
                         now_utc,
@@ -749,6 +848,10 @@ class VocabStore:
                 if meta_changed:
                     sql += ", meta_updated_at = ?"
                     params.append(now_utc)
+                if exp_changed:
+                    sql += ", explanation_edited = 0, pending_refinement = NULL, pending_refinement_at = NULL"
+                    sql += ", explanation_updated_at = next_change_stamp(?, explanation_updated_at)"
+                    params.append(now_utc)
                 sql += " WHERE id = ? AND deleted_at IS NULL"
                 params.append(row["id"])
                 cur = self.conn.execute(sql, tuple(params))
@@ -758,8 +861,9 @@ class VocabStore:
                     """
                     INSERT INTO saved_words
                         (lemma, surface, reading, pos, gloss, explanation, context,
-                         first_seen, last_seen, jlpt, updated_at, meta_updated_at, dirty)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                         first_seen, last_seen, jlpt, updated_at, meta_updated_at, explanation_updated_at,
+                         explanation_edited, dirty)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)
                     """,
                     (
                         e.lemma,
@@ -774,6 +878,7 @@ class VocabStore:
                         jlpt_val,
                         now_utc,
                         now_utc,
+                        now_utc if new_exp else None,
                     ),
                 )
                 changed = cur.rowcount > 0
@@ -822,6 +927,7 @@ class VocabStore:
             updates.append("explanation = ?")
             params.append(explanation.strip())
             updates.append("manual_edited = ?")
+            updates.extend(("pending_refinement = NULL", "pending_refinement_at = NULL"))
             params.append(0 if allow_ai_refine else 1)
             meta_changed = True
         if context is not None:
@@ -843,13 +949,21 @@ class VocabStore:
         with self._lock:
             if explanation is not None:
                 row = self.conn.execute(
-                    "SELECT refine_policy_updated_at FROM saved_words WHERE id = ? AND deleted_at IS NULL",
+                    "SELECT explanation, explanation_updated_at, refine_policy_updated_at "
+                    "FROM saved_words WHERE id = ? AND deleted_at IS NULL",
                     (row_id,),
                 ).fetchone()
                 if row is None:
                     return
+                policy_stamp = _next_change_stamp(now_utc, row["refine_policy_updated_at"])
+                if explanation.strip() != (row["explanation"] or "").strip():
+                    # 같은 편집의 두 시각은 기기 시계가 느려도 함께 전진한다.
+                    policy_stamp = _next_change_stamp(policy_stamp, row["explanation_updated_at"])
+                    updates.append("explanation_edited = 1")
+                    updates.append("explanation_updated_at = ?")
+                    params.append(policy_stamp)
                 updates.append("refine_policy_updated_at = ?")
-                params.append(_next_refine_policy_stamp(now_utc, row["refine_policy_updated_at"]))
+                params.append(policy_stamp)
             cur = self.conn.execute(
                 f"UPDATE saved_words SET {', '.join(updates)} WHERE id = ? AND deleted_at IS NULL",
                 (*params, row_id),
@@ -872,9 +986,10 @@ class VocabStore:
                 return
             cur = self.conn.execute(
                 "UPDATE saved_words SET manual_edited = 0, refine_policy_updated_at = ?, "
+                "pending_refinement = NULL, pending_refinement_at = NULL, "
                 "updated_at = ?, meta_updated_at = ?, dirty = 1 "
                 "WHERE id = ? AND deleted_at IS NULL AND manual_edited = 1",
-                (_next_refine_policy_stamp(stamp, row["refine_policy_updated_at"]), stamp, stamp, row_id),
+                (_next_change_stamp(stamp, row["refine_policy_updated_at"]), stamp, stamp, row_id),
             )
         if cur.rowcount:
             self._notify_change()
@@ -885,10 +1000,12 @@ class VocabStore:
         now_utc = _now_utc()
         with self._lock:
             cur = self.conn.execute(
-                "UPDATE saved_words SET jlpt = ?, explanation = ?, "
+                "UPDATE saved_words SET jlpt = ?, explanation = ?, explanation_edited = 0, "
+                "explanation_updated_at = next_change_stamp(?, explanation_updated_at), "
+                "pending_refinement = NULL, pending_refinement_at = NULL, "
                 "updated_at = ?, meta_updated_at = ?, dirty = 1 "
                 "WHERE id = ? AND deleted_at IS NULL",
-                (norm_jlpt, explanation.strip(), now_utc, now_utc, row_id),
+                (norm_jlpt, explanation.strip(), now_utc, now_utc, now_utc, row_id),
             )
             self.conn.commit()
             changed = cur.rowcount > 0
@@ -903,10 +1020,12 @@ class VocabStore:
         now_utc = _now_utc()
         with self._lock:
             cur = self.conn.execute(
-                "UPDATE saved_words SET jlpt = ?, explanation = ?, "
+                "UPDATE saved_words SET jlpt = ?, explanation = ?, explanation_edited = 0, "
+                "explanation_updated_at = next_change_stamp(?, explanation_updated_at), "
+                "pending_refinement = NULL, pending_refinement_at = NULL, "
                 "updated_at = ?, meta_updated_at = ?, dirty = 1 "
                 "WHERE lemma = ? AND deleted_at IS NULL",
-                (norm_jlpt, explanation.strip(), now_utc, now_utc, lemma),
+                (norm_jlpt, explanation.strip(), now_utc, now_utc, now_utc, lemma),
             )
             self.conn.commit()
             changed = cur.rowcount > 0
@@ -921,6 +1040,9 @@ class VocabStore:
             cur = self.conn.execute(
                 """
                 UPDATE saved_words SET jlpt = ?, explanation = ?,
+                       explanation_edited = 0,
+                       explanation_updated_at = next_change_stamp(?, explanation_updated_at),
+                       pending_refinement = NULL, pending_refinement_at = NULL,
                        updated_at = ?, meta_updated_at = ?, dirty = 1
                 WHERE id = ? AND lemma = ? AND first_seen IS ?
                       AND context IS ? AND explanation IS ? AND jlpt IS ?
@@ -931,6 +1053,7 @@ class VocabStore:
                 (
                     norm_jlpt,
                     explanation.strip(),
+                    now_utc,
                     now_utc,
                     now_utc,
                     original["id"],
@@ -1040,7 +1163,8 @@ class VocabStore:
         now_utc = _now_utc()
         with self._lock:
             cur = self.conn.execute(
-                "UPDATE saved_words SET deleted_at = ?, updated_at = ?, dirty = 1 "
+                "UPDATE saved_words SET deleted_at = ?, updated_at = ?, dirty = 1, "
+                "pending_refinement = NULL, pending_refinement_at = NULL "
                 "WHERE id = ? AND deleted_at IS NULL",
                 (now_utc, now_utc, row_id),
             )

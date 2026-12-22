@@ -129,7 +129,7 @@ def test_openai_stream_http_400_falls_back_to_nonstreaming(monkeypatch):
 
     from llm import backend
 
-    explainer = backend.OpenAICompatExplainer("test-key")
+    explainer = backend.OpenAICompatExplainer("test-key", model="compat-test")
     expected = backend.SceneAnalysis(translation="번역")
     fallback = Mock(return_value=expected)
     monkeypatch.setattr(explainer, "analyze_image", fallback)

@@ -1,4 +1,4 @@
-"""Gemini, Claude Haiku, GPT-6 Luna를 이용한 화면 분석, 번역과 단어 설명."""
+"""Claude Haiku, GPT-6 Luna를 이용한 화면 분석, 번역과 단어 설명."""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ import inspect
 import io
 import ipaddress
 import json
-import os
 import re
 import sqlite3
+import ssl
 import sys
 import threading
 import time
@@ -20,21 +20,18 @@ import urllib.request
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
 
 from config import (
-    DEFAULT_GEMINI_MODEL,
-    DEFAULT_OPENAI_MODEL,
-    FREE_KEY_COOLDOWN_SEC,
-    GEMINI_TIMEOUT_MS,
     HAIKU_MODEL,
-    HELIUM_MODEL,
+    LLM_TIMEOUT_MS,
     LUNA_MODEL,
     OPENAI_API_BASE_URL,
     VISION_MAX_DIM,
     VISION_WEBP_QUALITY,
-    get_gemini_models,
-    get_paid_llm,
+    ModelSelection,
+    select_model,
 )
 from morph.tokenizer import (
     Morpheme,
@@ -397,10 +394,10 @@ def post_openai_chat(
 
 
 def openai_chat_payload(
-    model: str, messages: list[dict], *, temperature: float, luna_fallback: bool
+    model: str, messages: list[dict], *, temperature: float
 ) -> dict:
     payload = {"model": model, "messages": messages}
-    if luna_fallback:
+    if model == LUNA_MODEL:
         payload["reasoning_effort"] = "none"
     else:
         payload["temperature"] = temperature
@@ -966,7 +963,7 @@ class _CachedTextExplainer(Explainer):
             raw = self._call_text_llm(prompt, json_mode=True)
             return parse_refine_json(raw)
         except Exception as e:
-            if _is_quota_error(e) or _is_auth_error(e) or _is_timeout_or_network_error(e):
+            if is_remote_failure(e):
                 raise
             return {}
 
@@ -1004,181 +1001,6 @@ class _CachedTextExplainer(Explainer):
                 self._put_cached_text(f"exp:{m.surface}|{scene.sentence}", m.meaning)
 
 
-def _gemini_sampling(model: str) -> dict[str, float]:
-    return {} if model == HELIUM_MODEL else {"temperature": 0.2}
-
-
-class GeminiExplainer(_CachedTextExplainer):
-    def __init__(
-        self,
-        api_key: str,
-        model: str | None = None,
-        vision_model: str | None = None,
-        timeout_ms: int = GEMINI_TIMEOUT_MS,
-    ):
-        super().__init__()
-        from google import genai
-        from google.genai import types
-
-        self._client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=timeout_ms),
-        )
-        self._model, default_vision = get_gemini_models(model)
-        self._vision_model = vision_model or default_vision
-
-    def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str:
-        if "_gen" in self.__dict__:
-            return self._gen(prompt, json_mode=json_mode)
-        return self._gen(prompt, json_mode=json_mode, is_cancelled=is_cancelled)
-
-    def _gen(
-        self,
-        contents,
-        model: str | None = None,
-        json_mode: bool = False,
-        *,
-        is_cancelled=None,
-    ) -> str:
-        from google.genai import types
-
-        if is_cancelled is not None and is_cancelled():
-            return ""
-        target_model = model or self._model
-        if json_mode:
-            try:
-                cfg = types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    system_instruction=SYSTEM_INSTRUCTION,
-                    **_gemini_sampling(target_model),
-                )
-                r = self._client.models.generate_content(
-                    model=target_model, contents=contents, config=cfg
-                )
-                return (r.text or "").strip()
-            except Exception as e:
-                if (
-                    _is_quota_error(e)
-                    or _is_auth_error(e)
-                    or _is_timeout_or_network_error(e)
-                    or (is_cancelled is not None and is_cancelled())
-                ):
-                    raise
-        if is_cancelled is not None and is_cancelled():
-            return ""
-        cfg = types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            **_gemini_sampling(target_model),
-        )
-        r = self._client.models.generate_content(
-            model=target_model, contents=contents, config=cfg
-        )
-        return (r.text or "").strip()
-
-    def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
-        from google.genai import types
-
-        if is_cancelled is not None and is_cancelled():
-            return SceneAnalysis()
-        img_bytes, mime_type = encode_image_for_vision(image)
-        if not img_bytes:
-            return SceneAnalysis()
-        img_hash = hashlib.md5(img_bytes).hexdigest()
-        cached = self._lookup_cached_scene(img_hash)
-        if cached is not None:
-            return cached
-
-        part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
-        if "_gen" in self.__dict__:
-            raw = self._gen([part, ONE_SHOT_VISION_PROMPT], model=self._vision_model, json_mode=True)
-        else:
-            raw = self._gen(
-                [part, ONE_SHOT_VISION_PROMPT],
-                model=self._vision_model,
-                json_mode=True,
-                is_cancelled=is_cancelled,
-            )
-        if is_cancelled is not None and is_cancelled():
-            return SceneAnalysis()
-        scene = parse_scene_json(raw, require_sentence=True)
-        self._store_cached_scene(image, img_hash, scene)
-        self._warm_cache(scene)
-        return scene
-
-    def analyze_image_stream(self, image, on_partial=None, *, is_cancelled=None) -> SceneAnalysis:
-        from google.genai import types
-
-        if is_cancelled is not None and is_cancelled():
-            return SceneAnalysis()
-        img_bytes, mime_type = encode_image_for_vision(image)
-        if not img_bytes:
-            return SceneAnalysis()
-        img_hash = hashlib.md5(img_bytes).hexdigest()
-        cached = self._lookup_cached_scene(img_hash)
-        if cached is not None:
-            return cached
-
-        # 테스트 등에서 _gen을 직접 목킹했거나 스트림 API가 없으면 기존 analyze_image 사용
-        stream_fn = getattr(self._client.models, "generate_content_stream", None)
-        if "_gen" in self.__dict__ or not callable(stream_fn):
-            return self.analyze_image(image, is_cancelled=is_cancelled)
-
-        part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
-        cfg = types.GenerateContentConfig(
-            response_mime_type="application/json",
-            system_instruction=SYSTEM_INSTRUCTION,
-            **_gemini_sampling(self._vision_model),
-        )
-        chunks: list[str] = []
-        last_sent, last_trans = "", ""
-        stream_iter = None
-        try:
-            stream_iter = stream_fn(
-                model=self._vision_model,
-                contents=[part, ONE_SHOT_VISION_PROMPT],
-                config=cfg,
-            )
-            for chunk in stream_iter:
-                if is_cancelled is not None and is_cancelled():
-                    return SceneAnalysis()
-                txt = getattr(chunk, "text", None) or ""
-                if not txt:
-                    continue
-                chunks.append(txt)
-                if on_partial is not None:
-                    sent, trans = extract_partial_scene("".join(chunks))
-                    trans = strip_english_glosses(trans) if trans else ""
-                    if (sent or trans) and (sent != last_sent or trans != last_trans):
-                        last_sent, last_trans = sent, trans
-                        on_partial(sent, trans)
-        except Exception as e:
-            if is_cancelled is not None and is_cancelled():
-                return SceneAnalysis()
-            if (
-                _is_quota_error(e)
-                or _is_auth_error(e)
-                or _is_timeout_or_network_error(e)
-            ):
-                raise
-            return self.analyze_image(image, is_cancelled=is_cancelled)
-        finally:
-            if stream_iter is not None and hasattr(stream_iter, "close"):
-                try:
-                    stream_iter.close()
-                except Exception:  # noqa: BLE001, S110
-                    pass
-
-        if is_cancelled is not None and is_cancelled():
-            return SceneAnalysis()
-        raw = "".join(chunks).strip()
-        if not raw:
-            return self.analyze_image(image, is_cancelled=is_cancelled)
-        scene = parse_scene_json(raw, require_sentence=True)
-        self._store_cached_scene(image, img_hash, scene)
-        self._warm_cache(scene)
-        return scene
-
-
 class OpenAICompatExplainer(_CachedTextExplainer):
     """OpenAI Chat Completions 백엔드."""
 
@@ -1188,19 +1010,13 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         base_url: str | None = None,
         model: str | None = None,
         timeout_sec: float | None = None,
-        *,
-        luna_fallback: bool = False,
     ):
         super().__init__()
         self._api_key = api_key.strip()
-        self._luna_fallback = luna_fallback
-        if luna_fallback:
-            self._base_url = OPENAI_API_BASE_URL
-            self._model = LUNA_MODEL
-        else:
-            self._base_url = validate_openai_base_url(base_url or OPENAI_API_BASE_URL)
-            self._model = model or LUNA_MODEL
-        self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
+        self._base_url = validate_openai_base_url(OPENAI_API_BASE_URL if base_url is None else base_url)
+        self._model = model or LUNA_MODEL
+        self._is_luna = self._model == LUNA_MODEL
+        self._timeout = timeout_sec or (LLM_TIMEOUT_MS / 1000.0)
 
     def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str:
         messages = [
@@ -1221,11 +1037,11 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         if is_cancelled is not None and is_cancelled():
             return ""
         payload = openai_chat_payload(
-            self._model, messages, temperature=0.2, luna_fallback=self._luna_fallback
+            self._model, messages, temperature=0.2
         )
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
-        if self._luna_fallback:
+        if self._is_luna:
             if is_cancelled is not None and is_cancelled():
                 return ""
             return post_openai_chat(
@@ -1308,7 +1124,6 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                 },
             ],
             temperature=0.2,
-            luna_fallback=self._luna_fallback,
         )
         payload.update(stream=True, response_format={"type": "json_object"})
         chunks: list[str] = []
@@ -1333,10 +1148,12 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                         break
                     try:
                         obj = json.loads(data_str)
+                        if isinstance(obj, dict) and obj.get("error"):
+                            raise ConnectionError("Luna 응답 스트림 오류")
                         choice = (obj.get("choices") or [{}])[0]
                         finish_reason = choice.get("finish_reason") or finish_reason
                         delta_obj = choice.get("delta") or {}
-                        if self._luna_fallback and delta_obj.get("refusal"):
+                        if self._is_luna and delta_obj.get("refusal"):
                             return SceneAnalysis()
                         delta = delta_obj.get("content") or ""
                     except (ValueError, AttributeError, IndexError, TypeError, RecursionError):
@@ -1351,7 +1168,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         except Exception as e:
             if is_cancelled is not None and is_cancelled():
                 return SceneAnalysis()
-            if self._luna_fallback:
+            if self._is_luna:
                 raise
             if isinstance(e, urllib.error.HTTPError):
                 if e.code == 400 and not (_is_auth_error(e) or _is_quota_error(e)):
@@ -1368,11 +1185,13 @@ class OpenAICompatExplainer(_CachedTextExplainer):
 
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
-        if self._luna_fallback and (not done or finish_reason != "stop"):
+        if self._is_luna and not done:
+            raise ConnectionError("Luna 응답이 [DONE] 전에 끊겼습니다.")
+        if self._is_luna and finish_reason != "stop":
             return SceneAnalysis()
         raw = "".join(chunks).strip()
         if not raw:
-            if self._luna_fallback:
+            if self._is_luna:
                 return SceneAnalysis()
             return self.analyze_image(image, is_cancelled=is_cancelled)
         scene = parse_scene_json(raw, require_sentence=True)
@@ -1441,7 +1260,7 @@ def request_haiku(
     if is_cancelled is not None and is_cancelled():
         return ""
     with _open_json_request(
-        "https://api.anthropic.com/v1/messages", headers, payload, GEMINI_TIMEOUT_MS / 1000.0
+        "https://api.anthropic.com/v1/messages", headers, payload, LLM_TIMEOUT_MS / 1000.0
     ) as response:
         if on_text is None:
             result = json.load(response)
@@ -1456,7 +1275,10 @@ def request_haiku(
                 return ""
             if not raw_line.startswith(b"data:"):
                 continue
-            event = json.loads(raw_line[5:])
+            try:
+                event = json.loads(raw_line[5:])
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise ConnectionError("Claude 응답 스트림의 이벤트를 읽을 수 없습니다.") from exc
             if event["type"] == "content_block_delta" and event["delta"]["type"] == "text_delta":
                 raw += event["delta"]["text"]
                 on_text(raw)
@@ -1465,8 +1287,10 @@ def request_haiku(
             elif event["type"] == "message_stop":
                 return raw.strip() if stop_reason == "end_turn" else ""
             elif event["type"] == "error":
-                raise RuntimeError("Claude 응답 스트림 오류")
-    return ""
+                raise ConnectionError("Claude 응답 스트림 오류")
+    if is_cancelled is not None and is_cancelled():
+        return ""
+    raise ConnectionError("Claude 응답이 message_stop 전에 끊겼습니다.")
 
 
 class HaikuExplainer(_CachedTextExplainer):
@@ -1520,280 +1344,6 @@ class HaikuExplainer(_CachedTextExplainer):
         return scene
 
 
-class _SharedKeyState:
-    """여러 GeminiKeyFallback 인스턴스(Explainer / Vision OCR) 간 쿨다운·인증실패 상태 공유."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.free_blocked_until: float = 0.0
-        self.free_permanently_dead: bool = False
-
-
-SHARED_GEMINI_KEY_STATE = _SharedKeyState()
-
-
-class GeminiKeyFallback:
-    """무료키 백엔드로 시도, 실패 시 쿨다운 동안 유료키로 전환 후 무료키 자동 복귀."""
-
-    def __init__(
-        self,
-        free,
-        paid,
-        cooldown_sec: float = FREE_KEY_COOLDOWN_SEC,
-        shared_state: _SharedKeyState | None = None,
-        *,
-        paid_model: str | None = None,
-    ):
-        self._state = shared_state if shared_state is not None else _SharedKeyState()
-        self._lock = self._state.lock
-        self._free = free
-        self._paid = paid
-        self._cooldown_sec = max(0.0, float(cooldown_sec))
-        self._paid_model = paid_model
-
-    @property
-    def _free_blocked_until(self) -> float:
-        return self._state.free_blocked_until
-
-    @_free_blocked_until.setter
-    def _free_blocked_until(self, val: float) -> None:
-        self._state.free_blocked_until = val
-
-    @property
-    def _free_permanently_dead(self) -> bool:
-        return self._state.free_permanently_dead
-
-    @_free_permanently_dead.setter
-    def _free_permanently_dead(self, val: bool) -> None:
-        self._state.free_permanently_dead = val
-
-    @property
-    def _active(self):
-        with self._lock:
-            if self._paid is None:
-                return self._free
-            if self._state.free_permanently_dead:
-                return self._paid
-            if time.monotonic() < self._state.free_blocked_until:
-                return self._paid
-            return self._free
-
-    def run(self, fn, *, is_cancelled=None, can_fallback=None):
-        if is_cancelled is not None and is_cancelled():
-            return None
-        with self._lock:
-            use_paid = (self._paid is not None) and (
-                self._state.free_permanently_dead
-                or (time.monotonic() < self._state.free_blocked_until)
-            )
-        if use_paid:
-            if is_cancelled is not None and is_cancelled():
-                return None
-            return fn(self._paid)
-
-        try:
-            return fn(self._free)
-        except Exception as e:
-            if (
-                self._paid is None
-                or (is_cancelled is not None and is_cancelled())
-                or (can_fallback is not None and not can_fallback(e))
-            ):
-                raise
-            if self._paid_model:
-                reason = _gemini_paid_fallback_reason(e)
-                if reason is None:
-                    raise
-                auth_failure = reason == "auth"
-            else:
-                auth_failure = _is_auth_error(e)
-            with self._lock:
-                if is_cancelled is not None and is_cancelled():
-                    raise
-                if auth_failure:
-                    self._state.free_permanently_dead = True
-                else:
-                    self._state.free_blocked_until = time.monotonic() + self._cooldown_sec
-                if self._paid_model:
-                    status = getattr(e, "code", None)
-                    duration = "앱 재시작까지" if auth_failure else f"{self._cooldown_sec:g}초간"
-                    print(
-                        f"Gemini → {self._paid_model} {duration} "
-                        f"(reason={reason}, status={status if isinstance(status, int) else '-'})",
-                        file=sys.stderr,
-                    )
-                elif auth_failure:
-                    print(f"무료키 인증 오류({e}) → 유료키로 영구 전환", file=sys.stderr)
-                else:
-                    reason = "할당량 제한(429)" if _is_quota_error(e) else f"에러: {e}"
-                    print(
-                        f"무료키 실패({reason}) → {int(self._cooldown_sec)}초간 유료키로 전환",
-                        file=sys.stderr,
-                    )
-            if is_cancelled is not None and is_cancelled():
-                raise
-            return fn(self._paid)
-
-
-class GeminiFallbackExplainer(Explainer):
-    """무료→유료 키 쿨다운 폴백을 적용한 설명기/분석기."""
-
-    def __init__(
-        self,
-        free: Explainer,
-        paid: Explainer,
-        cooldown_sec: float = FREE_KEY_COOLDOWN_SEC,
-        shared_state: _SharedKeyState | None = None,
-        *,
-        paid_model: str | None = None,
-    ):
-        self._fb = GeminiKeyFallback(
-            free,
-            paid,
-            cooldown_sec=cooldown_sec,
-            shared_state=shared_state,
-            paid_model=paid_model,
-        )
-        self._owned_persistent_cache: PersistentLLMCache | None = None
-
-    def _attach_persistent_cache(self, cache: PersistentLLMCache) -> None:
-        for child in (self._fb._free, self._fb._paid):
-            if child is None:
-                continue
-            attach_fn = getattr(child, "_attach_persistent_cache", None)
-            if callable(attach_fn):
-                attach_fn(cache)
-
-    def enable_persistent_cache(self, db_path: Path | str) -> PersistentLLMCache:
-        if self._owned_persistent_cache is not None:
-            try:
-                self._owned_persistent_cache.close()
-            except Exception:  # noqa: BLE001, S110
-                pass
-        cache = PersistentLLMCache(db_path)
-        self._owned_persistent_cache = cache
-        self._attach_persistent_cache(cache)
-        return cache
-
-    def close(self) -> None:
-        cache = self._owned_persistent_cache
-        self._owned_persistent_cache = None
-        if cache is not None:
-            try:
-                cache.close()
-            except Exception:  # noqa: BLE001, S110
-                pass
-        for child in (self._fb._free, self._fb._paid):
-            if child is None:
-                continue
-            if cache is not None and getattr(child, "_persistent_cache", None) is cache:
-                child._persistent_cache = None
-            elif hasattr(child, "close"):
-                try:
-                    child.close()
-                except Exception:  # noqa: BLE001, S110
-                    pass
-
-    def explain(self, word: str, sentence: str) -> str:
-        return self._fb.run(lambda b: b.explain(word, sentence))
-
-    def explain_detail(self, word: str, sentence: str) -> str:
-        return self._fb.run(lambda b: b.explain_detail(word, sentence))
-
-    def translate(self, sentence: str) -> str:
-        return self._fb.run(lambda b: b.translate(sentence))
-
-    def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
-        if is_cancelled is not None and is_cancelled():
-            return SceneAnalysis()
-
-        def _call(b):
-            if isinstance(b, Explainer):
-                return b.analyze_image(image, is_cancelled=is_cancelled)
-            return b.analyze_image(image)
-
-        res = self._fb.run(_call, is_cancelled=is_cancelled)
-        return res if res is not None else SceneAnalysis()
-
-    def analyze_image_stream(self, image, on_partial=None, *, is_cancelled=None) -> SceneAnalysis:
-        if is_cancelled is not None and is_cancelled():
-            return SceneAnalysis()
-
-        free_partial_shown = False
-
-        def _call(b):
-            def _emit_partial(sentence, translation):
-                nonlocal free_partial_shown
-                if is_cancelled is not None and is_cancelled():
-                    return
-                if b is self._fb._free:
-                    free_partial_shown = True
-                elif free_partial_shown and not (sentence and translation):
-                    return
-                on_partial(sentence, translation)
-
-            callback = (
-                _emit_partial if self._fb._paid_model and on_partial is not None else on_partial
-            )
-            if isinstance(b, Explainer):
-                return b.analyze_image_stream(
-                    image, on_partial=callback, is_cancelled=is_cancelled
-                )
-            return b.analyze_image_stream(image, on_partial=callback)
-
-        res = self._fb.run(_call, is_cancelled=is_cancelled)
-        return res if res is not None else SceneAnalysis()
-
-    def analyze_text(self, sentence: str, *, is_cancelled=None) -> SceneAnalysis:
-        if is_cancelled is not None and is_cancelled():
-            return SceneAnalysis()
-
-        def _call(b):
-            if _accepts_is_cancelled(b.analyze_text):
-                return b.analyze_text(sentence, is_cancelled=is_cancelled)
-            return b.analyze_text(sentence)
-
-        res = self._fb.run(_call, is_cancelled=is_cancelled)
-        return res if res is not None else SceneAnalysis()
-
-    def prefetch_explanations(
-        self, sentence: str, words: list[Morpheme], *, is_cancelled=None
-    ) -> dict[str, str]:
-        def _call(b):
-            prefetch = b.prefetch_explanations
-            if is_cancelled is not None and _accepts_is_cancelled(prefetch):
-                return prefetch(sentence, words, is_cancelled=is_cancelled)
-            return prefetch(sentence, words)
-
-        return self._fb.run(_call, is_cancelled=is_cancelled) or {}
-
-    def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
-        return self._fb.run(
-            lambda b: b.refine_words_batch(items),
-            can_fallback=lambda e: (
-                _gemini_paid_fallback_reason(e) != "transient"
-                if self._fb._paid_model
-                else not _is_timeout_or_network_error(e)
-            ),
-        )
-
-    def get_cached_explanation(self, word: str, sentence: str) -> str | None:
-        free_fn = getattr(self._fb._free, "get_cached_explanation", None)
-        res = free_fn(word, sentence) if free_fn else None
-        if not res and self._fb._paid:
-            paid_fn = getattr(self._fb._paid, "get_cached_explanation", None)
-            res = paid_fn(word, sentence) if paid_fn else None
-        return res
-
-    def get_cached_detail_explanation(self, word: str, sentence: str) -> str | None:
-        free_fn = getattr(self._fb._free, "get_cached_detail_explanation", None)
-        res = free_fn(word, sentence) if free_fn else None
-        if not res and self._fb._paid:
-            paid_fn = getattr(self._fb._paid, "get_cached_detail_explanation", None)
-            res = paid_fn(word, sentence) if paid_fn else None
-        return res
-
-
 def _is_quota_error(e: Exception) -> bool:
     code = getattr(e, "code", None)
     msg = str(e).upper()
@@ -1806,55 +1356,22 @@ def _is_auth_error(e: Exception) -> bool:
     return code in (401, 403) or "API_KEY_INVALID" in msg or "PERMISSION_DENIED" in msg
 
 
-_TRANSIENT_HTTP_CODES = (408, 500, 502, 503, 504)
-
-
-def _gemini_paid_fallback_reason(error: Exception) -> str | None:
-    code = getattr(error, "code", None)
-    status = getattr(error, "status", None)
-    if code in (401, 403) or status in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
-        return "auth"
-    if code == 429 or status == "RESOURCE_EXHAUSTED":
-        return "quota"
-    if code == 400:
-        # google.genai stores the response JSON in APIError.details.
-        details = getattr(error, "details", None)
-        if isinstance(details, dict):
-            body = details.get("error", details)
-            error_info = body.get("details") if isinstance(body, dict) else None
-            if isinstance(error_info, list) and any(
-                isinstance(info, dict) and info.get("reason") == "API_KEY_INVALID"
-                for info in error_info
-            ):
-                return "auth"
-    if code in _TRANSIENT_HTTP_CODES:
-        return "transient"
-    if code is not None:
-        return None
-    if isinstance(error, (TimeoutError, ConnectionError, urllib.error.URLError)):
-        return "transient"
-    for module_name in ("httpx", "httpx2"):
-        transport = sys.modules.get(module_name)
-        for name in ("TimeoutException", "NetworkError", "RemoteProtocolError", "ProxyError"):
-            error_type = getattr(transport, name, None)
-            if error_type is not None and isinstance(error, error_type):
-                return "transient"
-    return None
+def is_remote_failure(e: Exception) -> bool:
+    return _is_auth_error(e) or _is_quota_error(e) or _is_timeout_or_network_error(e)
 
 
 def _is_timeout_or_network_error(e: Exception) -> bool:
     if isinstance(e, urllib.error.HTTPError):
-        return e.code in _TRANSIENT_HTTP_CODES or e.code == 529  # Claude overloaded_error
-    if isinstance(e, (TimeoutError, ConnectionError, urllib.error.URLError)):
+        return e.code == 408 or 500 <= e.code < 600
+    if isinstance(e, (TimeoutError, ConnectionError, HTTPException, ssl.SSLError, urllib.error.URLError)):
         return True
-    # Gemini SDK releases use either httpx or httpx2. Inspect the loaded transports
-    # so other backends do not need to import either optional client.
+    # Handle optional HTTP transports without importing their packages.
     for module_name in ("httpx", "httpx2"):
         transport_error = getattr(sys.modules.get(module_name), "TransportError", None)
         if transport_error is not None and isinstance(e, transport_error):
             return True
     code = getattr(e, "code", None)
-    if code in _TRANSIENT_HTTP_CODES:
+    if isinstance(code, int) and (code == 408 or 500 <= code < 600):
         return True
     msg = str(e).upper()
     return any(
@@ -1863,62 +1380,10 @@ def _is_timeout_or_network_error(e: Exception) -> bool:
     )
 
 
-def build_gemini_route(make_gemini, make_haiku, make_openai, wrap):
-    """기존 백엔드 선택과 유료 모델 설정을 OCR 및 설명기에 같은 방식으로 적용한다."""
-    legacy = not os.environ.get("PAID_LLM_MODEL", "").strip()
-    preference = os.environ.get("LLM_BACKEND", "").strip().lower()
-
-    def compatible_openai():
-        key = os.environ.get("OPENAI_API_KEY", "").strip()
-        base_url = os.environ.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL).strip()
-        model = os.environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
-        if key and base_url:
-            try:
-                return make_openai(key, base_url=base_url, model=model)
-            except ValueError as e:
-                print(f"OpenAI 호환 백엔드 초기화 실패 ({type(e).__name__})", file=sys.stderr)
-
+def build_explainer(selection: ModelSelection | None = None) -> Explainer | None:
+    selected = selection or select_model()
+    if not selected.key:
         return None
-
-    if legacy and preference == "openai":
-        client = compatible_openai()
-        if client is not None:
-            return client
-
-    def gemini(key: str, selected: str = ""):
-        if not key:
-            return None
-        try:
-            return make_gemini(key, model=selected) if selected else make_gemini(key)
-        except Exception as e:  # noqa: BLE001 — other configured providers can still work
-            print(f"Gemini 초기화 실패 ({type(e).__name__})", file=sys.stderr)
-            return None
-
-    free_model = os.environ.get("FREE_GEMINI_MODEL", "").strip().lower()
-    if free_model and free_model not in (DEFAULT_GEMINI_MODEL, HELIUM_MODEL):
-        print("FREE_GEMINI_MODEL 설정을 무시합니다. 지원하지 않는 모델입니다.", file=sys.stderr)
-        free_model = ""
-    free = gemini(os.environ.get("GEMINI_API_KEY", "").strip(), free_model)
-    model, key = get_paid_llm(has_free_gemini=free is not None)
-    factories = {
-        DEFAULT_GEMINI_MODEL: gemini,
-        HELIUM_MODEL: lambda key: gemini(key, HELIUM_MODEL),
-        HAIKU_MODEL: make_haiku,
-        LUNA_MODEL: lambda key: make_openai(key, luna_fallback=True),
-    }
-    paid = factories[model](key) if key else None
-    if free is not None and paid is not None:
-        return wrap(free, paid, shared_state=SHARED_GEMINI_KEY_STATE, paid_model=model)
-    if free is None and paid is None and legacy and preference not in ("gemini", "openai"):
-        return compatible_openai()
-    return free if free is not None else paid
-
-
-def build_explainer() -> Explainer | None:
-    """환경변수로 설명기를 구성한다."""
-    return build_gemini_route(
-        GeminiExplainer,
-        HaikuExplainer,
-        OpenAICompatExplainer,
-        GeminiFallbackExplainer,
-    )
+    if selected.model == LUNA_MODEL:
+        return OpenAICompatExplainer(selected.key)
+    return HaikuExplainer(selected.key)

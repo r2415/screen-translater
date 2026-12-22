@@ -1,13 +1,13 @@
 # screen-translater 개발·유지보수 가이드
 
-Windows 10/11 기반 일본어 화면 캡처 번역 + 형태소/한자 풀이 + SQLite SM-2 간격반복 단어장 도구(`PySide6` + `google-genai` + `manga-ocr` + `fugashi` + `jamdict`)의 유지보수 규칙.
+Windows 10/11 기반 일본어 화면 캡처 번역 + 형태소/한자 풀이 + SQLite SM-2 간격반복 단어장 도구(`PySide6` + `urllib.request` + `manga-ocr` + `fugashi` + `jamdict`)의 유지보수 규칙.
 
 ## 1. 프로젝트 구조 맵
 - `main.py`: 진입점, 트레이 아이콘(`_setup_tray`), 핫키-GUI 스레드 브리지(`Bridge`), 캡처/재캡처/자동감시 조율(`CaptureCoordinator`), 원샷/폴백 파이프라인(`_analyze_capture`), `--selftest`.
 - `config.py`: `.env` 로드(`sys.frozen` 분기 포함), `APP_DIR` (`~/.screen-translater`), 핫키·LLM 백엔드·이미지 최적화 설정.
 - `capture/region_select.py`: `RegionSelector`(Qt 전체화면 freeze + Spotlight 드래그), `select_and_capture`, `capture_rect`.
 - `ocr/`: `build_ocr` 팩토리(`__init__.py`), 비전 OCR(`vision.py`), `manga-ocr` 지연 로드(`manga.py`), 폴백 래퍼(`fallback.py`), 전처리(`preprocess.py`), 줄 분할(`segment.py`).
-- `llm/backend.py`: `Explainer` 추상화, `_CachedTextExplainer`, `GeminiExplainer`(무료/유료 키 폴백 `GeminiKeyFallback` 포함), 원샷 JSON/스트리밍/정제 파서(`parse_scene_json`, `parse_refine_json`, `extract_partial_scene`), `PersistentLLMCache`, `compute_dhash`/`encode_image_for_vision`.
+- `llm/backend.py`: `Explainer` 추상화, `_CachedTextExplainer`, `OpenAICompatExplainer`(Luna), `HaikuExplainer`, 원샷 JSON/스트리밍/정제 파서(`parse_scene_json`, `parse_refine_json`, `extract_partial_scene`), `PersistentLLMCache`, `compute_dhash`/`encode_image_for_vision`.
 - `morph/tokenizer.py`: `fugashi`+`unidic-lite` 기반 `tokenize`, 활용형 병합(`merge_morphemes`), `Morpheme`, 루비/후리가나 포매터(`format_ruby_text`, `format_inline_furigana`).
 - `dictionary/lookup.py`: `Dictionary` (`jamdict` JMdict + KANJIDIC2 조회 및 인스턴스 캐시).
 - `review/`:
@@ -60,7 +60,7 @@ Windows 10/11 기반 일본어 화면 캡처 번역 + 형태소/한자 풀이 + 
 6. **보안·저작권**: `.env` 실제 API 키, `*.db`, 상용 미연시/만화 캡처 이미지(`docs/*.png` 제외)는 절대 커밋하지 않는다.
 
 ## 4. 연동된 MCP 서버 및 플러그인 활용
-- **`gemini-api` (`gemini-api-docs`)**: `google-genai` SDK 스펙, 모델 파라미터, 스트리밍/비전 호출 검증 시 사용.
+- 모델 선택은 `config.select_model()`에서 한 번 결정한다. 원격 요청 검증은 모의 HTTP로 수행하고 실제 키를 출력하지 않는다.
 - **`context7`**: `PySide6`, `PyInstaller`, `Pillow`, `pynput`, `mss`, `fugashi`, `jamdict` 등 라이브러리 최신 API 확인 시 사용.
 - **`serena`**: Python 심볼 정의/참조 추적 및 리팩토링 시 사용 (세션 시작 시 현재 프로젝트 활성화 후 활용).
 - **`pyside6`**: `Overlay`, `ReviewWindow` 등 실제 실행 중인 PySide6 위젯 트리 검사, 스크린샷 캡처, UI 디버깅 시 사용.

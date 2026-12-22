@@ -11,15 +11,13 @@ from __future__ import annotations
 import base64
 
 from config import (
-    GEMINI_TIMEOUT_MS,
+    LLM_TIMEOUT_MS,
     LUNA_MODEL,
     OPENAI_API_BASE_URL,
-    _env_int,
-    get_gemini_models,
+    ModelSelection,
+    select_model,
 )
 from llm.backend import (
-    GeminiKeyFallback,
-    build_gemini_route,
     encode_image_for_vision,
     openai_chat_payload,
     post_openai_chat,
@@ -27,7 +25,7 @@ from llm.backend import (
     validate_openai_base_url,
 )
 
-from .base import OcrEngine, call_ocr
+from .base import OcrEngine
 
 OCR_PROMPT = (
     "이미지에 보이는 일본어 텍스트를 한 글자도 빠짐없이 그대로 전사(transcribe)해줘.\n"
@@ -41,35 +39,6 @@ OCR_PROMPT = (
 )
 
 
-class GeminiVisionOcr(OcrEngine):
-    """단일 Gemini 키로 이미지 → 텍스트. 키 폴백은 GeminiVisionFallbackOcr 가 감싼다."""
-
-    def __init__(self, api_key: str, model: str | None = None):
-        from google import genai
-        from google.genai import types
-
-        timeout_ms = _env_int("GEMINI_VISION_TIMEOUT_MS", GEMINI_TIMEOUT_MS)
-        self._client = genai.Client(
-            api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms)
-        )
-        self._model = model or get_gemini_models()[1]
-
-    def ocr(self, image, *, is_cancelled=None) -> str:
-        from google.genai import types
-
-        if is_cancelled is not None and is_cancelled():
-            return ""
-        img_bytes, mime_type = encode_image_for_vision(image)
-        if not img_bytes or (is_cancelled is not None and is_cancelled()):
-            return ""
-        part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
-        r = self._client.models.generate_content(
-            model=self._model, contents=[part, OCR_PROMPT]
-        )
-        lines = [ln.strip() for ln in (r.text or "").splitlines() if ln.strip()]
-        return "\n".join(lines)
-
-
 class OpenAIVisionOcr(OcrEngine):
     """OpenAI Chat Completions를 이용한 비전 OCR."""
 
@@ -79,18 +48,12 @@ class OpenAIVisionOcr(OcrEngine):
         base_url: str | None = None,
         model: str | None = None,
         timeout_sec: float | None = None,
-        *,
-        luna_fallback: bool = False,
     ):
         self._api_key = api_key.strip()
-        self._luna_fallback = luna_fallback
-        if luna_fallback:
-            self._base_url = OPENAI_API_BASE_URL
-            self._model = LUNA_MODEL
-        else:
-            self._base_url = validate_openai_base_url(base_url or OPENAI_API_BASE_URL)
-            self._model = model or LUNA_MODEL
-        self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
+        self._base_url = validate_openai_base_url(OPENAI_API_BASE_URL if base_url is None else base_url)
+        self._model = model or LUNA_MODEL
+        self._is_luna = self._model == LUNA_MODEL
+        self._timeout = timeout_sec or (LLM_TIMEOUT_MS / 1000.0)
 
     def ocr(self, image, *, is_cancelled=None) -> str:
         if is_cancelled is not None and is_cancelled():
@@ -114,9 +77,8 @@ class OpenAIVisionOcr(OcrEngine):
                 }
             ],
             temperature=0.0,
-            luna_fallback=self._luna_fallback,
         )
-        if self._luna_fallback:
+        if self._is_luna:
             if is_cancelled is not None and is_cancelled():
                 return ""
             raw = post_openai_chat(
@@ -146,31 +108,10 @@ class HaikuVisionOcr(OcrEngine):
         return "\n".join(line.strip() for line in raw.splitlines() if line.strip())
 
 
-class GeminiVisionFallbackOcr(OcrEngine):
-    """무료키로 시도, 실패 시 쿨다운 동안 유료/보조 키로 전환 (GeminiKeyFallback 공유)."""
-
-    def __init__(
-        self, free: OcrEngine, paid: OcrEngine, shared_state=None, *, paid_model: str | None = None
-    ):
-        self._fb = GeminiKeyFallback(
-            free, paid, shared_state=shared_state, paid_model=paid_model
-        )
-
-    def ocr(self, image, *, is_cancelled=None) -> str:
-        if is_cancelled is not None and is_cancelled():
-            return ""
-        res = self._fb.run(
-            lambda b: call_ocr(b, image, is_cancelled=is_cancelled),
-            is_cancelled=is_cancelled,
-        )
-        return res or ""
-
-
-def build_vision_ocr() -> OcrEngine | None:
-    """환경변수로 비전 OCR을 구성한다."""
-    return build_gemini_route(
-        GeminiVisionOcr,
-        HaikuVisionOcr,
-        OpenAIVisionOcr,
-        GeminiVisionFallbackOcr,
-    )
+def build_vision_ocr(selection: ModelSelection | None = None) -> OcrEngine | None:
+    selected = selection or select_model()
+    if not selected.key:
+        return None
+    if selected.model == LUNA_MODEL:
+        return OpenAIVisionOcr(selected.key)
+    return HaikuVisionOcr(selected.key)

@@ -16,6 +16,9 @@ from __future__ import annotations
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
+
+from llm.backend import is_remote_failure
 
 from .base import OcrEngine, call_ocr
 
@@ -23,10 +26,15 @@ from .base import OcrEngine, call_ocr
 _PRIMARY_RETRY_SEC = 60.0
 
 
+@dataclass
+class CaptureState:
+    remote_failed: bool = False
+
+
 class OcrWithFallback(OcrEngine):
     def __init__(
         self,
-        primary: OcrEngine,
+        primary: OcrEngine | None,
         make_fallback: Callable[[], OcrEngine],
         retry_sec: float = _PRIMARY_RETRY_SEC,
         fallback_retry_sec: float = _PRIMARY_RETRY_SEC,
@@ -42,16 +50,22 @@ class OcrWithFallback(OcrEngine):
         self._primary_blocked_until = 0.0    # monotonic 시각; 그 전까진 주력 건너뜀
         self._fallback_blocked_until = 0.0   # 일시적 폴백 초기화 장애 재시도 쿨다운
 
-    def ocr(self, image, *, is_cancelled=None) -> str:
+    def ocr(self, image, *, is_cancelled=None, state: CaptureState | None = None) -> str:
         if is_cancelled is not None and is_cancelled():
             return ""
         # 1) 주력(비전). 최근에 실패했으면 쿨다운 동안 건너뜀.
-        if self._clock() >= self._primary_blocked_until:
+        if (
+            self._primary is not None
+            and not (state and state.remote_failed)
+            and self._clock() >= self._primary_blocked_until
+        ):
             try:
                 text = call_ocr(self._primary, image, is_cancelled=is_cancelled)
             except Exception as e:  # noqa: BLE001 — 비전 실패해도 폴백으로 인식 계속
                 if is_cancelled is not None and is_cancelled():
                     return ""
+                if state and is_remote_failure(e):
+                    state.remote_failed = True
                 print(f"비전 OCR 실패 → manga-ocr 폴백: {e}", file=sys.stderr)
                 self._primary_blocked_until = self._clock() + self._retry_sec
             else:

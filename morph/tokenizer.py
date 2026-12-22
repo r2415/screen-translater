@@ -219,7 +219,13 @@ def is_valid_reading(surface: str, reading: str) -> bool:
     rd = (reading or "").strip()
     if not rd or rd == "*" or rd == surface:
         return False
-    return not has_kanji(rd)
+    has_kana = False
+    for ch in rd:
+        if "ぁ" <= ch <= "ゖ" or "ァ" <= ch <= "ヺ" or "ｦ" <= ch <= "ﾝ" and ch != "ｰ":
+            has_kana = True
+        elif ch not in "ーｰ・ゝゞヽヾﾞﾟ\u3099\u309a":
+            return False
+    return has_kana
 
 
 def _locate_tokens_in_sentence(
@@ -360,9 +366,24 @@ def _render_sentence_with_readings(
 
     # 유효한 LLM 읽기는 보존하고, 미매칭·누락·무효 읽기 한자 구간만 로컬 토크나이저로 보충
     if any(has_kanji(ch) and not occupied[i] for i, ch in enumerate(sentence)):
-        fallback_morphs = tokenize(sentence)
-        if fallback_morphs:
-            spans.extend(_collect_reading_spans(sentence, fallback_morphs, occupied))
+        # 로컬 토큰은 원문 순서가 확정되어 있다. 겹친 토큰을 뒤의 동형어로 옮기지 않는다.
+        for merge in (True, False):
+            partial = False
+            tokens = tokenize(sentence, merge_inflections=merge)
+            for start, end, token in _locate_tokens_in_sentence(sentence, tokens):
+                if not has_kanji(token.surface):
+                    continue
+                if any(occupied[start:end]):
+                    # 활용형의 일부만 채워졌다면 남은 한자는 비병합 토큰으로 보충한다.
+                    if any(not occupied[i] and has_kanji(sentence[i]) for i in range(start, end)):
+                        partial = True
+                    continue
+                reading = to_hiragana((token.reading or "").strip())
+                if is_valid_reading(token.surface, reading):
+                    occupied[start:end] = [True] * (end - start)
+                    spans.append((start, end, reading))
+            if not partial:
+                break
 
     if not spans:
         return html.escape(sentence)

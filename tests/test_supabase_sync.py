@@ -454,6 +454,7 @@ class TestSupabaseSyncManager(unittest.TestCase):
             with patch("review.store._now_utc", return_value="2026-12-20T09:00:01Z"):
                 store_a.update_word(id_a, explanation="수동 설명")
             self.assertTrue(device_a.sync_now().ok)
+            self.assertIs(server_row["explanation_edited"], True)
             self.assertTrue(device_b.sync_now().ok)
             id_b = self.store.get_by_lemma("鳥")["id"]
 
@@ -472,8 +473,10 @@ class TestSupabaseSyncManager(unittest.TestCase):
             self.assertTrue(device_a.sync_now().ok)
             for row in (server_row, store_a.get_by_lemma("鳥"), self.store.get_by_lemma("鳥")):
                 self.assertEqual(row["explanation"], "[핵심] AI 정제 설명")
+                self.assertEqual(row["explanation_edited"], 0)
                 self.assertEqual(row["manual_edited"], 0)
                 self.assertEqual(row["refine_policy_updated_at"], "2026-12-20T09:00:02Z")
+                self.assertEqual(row["explanation_updated_at"], "2026-12-20T09:00:03Z")
                 self.assertEqual(row["starred"], 1)
                 self.assertEqual(row["srs_reps"], 2)
         finally:
@@ -483,7 +486,7 @@ class TestSupabaseSyncManager(unittest.TestCase):
 
     def test_manager_requires_new_server_schema_before_push(self):
         self.store.save(Saved(lemma="水", surface="水"))
-        server = _Opener(HTTPError("", 400, "unknown column refine_policy_updated_at", None, None))
+        server = _Opener(HTTPError("", 400, "unknown column explanation_updated_at", None, None))
         auth = SupabaseAuthClient(self.config, _Opener(_token()))
         manager = self.make_manager(auth=auth, rest=SupabaseRestClient(self.config, auth, server))
         result = manager.sync_now()
@@ -492,6 +495,10 @@ class TestSupabaseSyncManager(unittest.TestCase):
         self.assertEqual([request.get_method() for request in server.requests], ["GET"])
         query = parse_qs(urlsplit(server.requests[0].full_url).query)
         self.assertIn("refine_policy_updated_at", query["select"][0].split(","))
+        self.assertIn("explanation_updated_at", query["select"][0].split(","))
+        self.assertIn("explanation_edited", query["select"][0].split(","))
+        self.assertIn("pending_refinement", query["select"][0].split(","))
+        self.assertIn("pending_refinement_at", query["select"][0].split(","))
         self.assertEqual(len(self.store.get_dirty_rows()), 1)
 
     def test_same_timestamp_cursor_and_local_utc_roundtrip(self):

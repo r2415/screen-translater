@@ -560,6 +560,7 @@ class Overlay(QWidget):
     # ---------- 로딩 및 결과 표시 ----------
     def show_loading(self, rect: QRect) -> None:
         """캡처 완료 직후(0.1s) 캡처 위치에 로딩 오버레이 창을 즉시 표시."""
+        self.end_chip_drag()
         self._is_loading = True
         self._cancelled = False
         self._partial_sentence = ""
@@ -967,7 +968,7 @@ class Overlay(QWidget):
             if brief:
                 self._render_detail_text(brief, kanji_text)
             else:
-                self._d_llm.setText("한국어 설명: .env 에 GEMINI_API_KEY 또는 OPENAI_API_KEY 를 넣으면 표시됨")
+                self._d_llm.setText("한국어 설명: .env 에 선택한 모델의 API 키 를 넣으면 표시됨")
         else:
             if brief:
                 self._d_llm.setText(f"{brief}\n⏳ 상세 문맥 설명 불러오는 중…")
@@ -1328,6 +1329,7 @@ class Overlay(QWidget):
 
     # ---------- 배치 · 화면 경계 보정 · 자유 크기 조절 ----------
     def _on_close_clicked(self) -> None:
+        self.end_chip_drag()
         self.hidden_for_watch_capture = False
         was_loading = self._is_loading
         if self._is_loading:
@@ -1719,6 +1721,7 @@ class Overlay(QWidget):
         super().hideEvent(e)
 
     def closeEvent(self, e):
+        self.end_chip_drag()
         self.hidden_for_watch_capture = False
         was_loading = self._is_loading
         if self._is_loading:

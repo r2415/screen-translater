@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import os
-import sys
 import tempfile
-import types
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -16,14 +13,10 @@ from tests.test_ui_fixes import _install_qt_stubs_if_needed
 _install_qt_stubs_if_needed()
 
 from llm.backend import (
-    SHARED_GEMINI_KEY_STATE,
     Explainer,
-    GeminiExplainer,
-    GeminiFallbackExplainer,
+    HaikuExplainer,
     SceneAnalysis,
     _CachedTextExplainer,
-    _SharedKeyState,
-    build_explainer,
     encode_image_for_vision,
     extract_partial_scene,
 )
@@ -33,7 +26,6 @@ from morph.tokenizer import (
     merge_morphemes,
 )
 from ocr.segment import segment_lines
-from ocr.vision import GeminiVisionFallbackOcr, build_vision_ocr
 from review.store import Saved, VocabStore
 from review.study import ReviewSession, mask_cloze_context, speak_japanese
 from review.view import ReviewWindow
@@ -56,53 +48,6 @@ class _KeyEvent:
         self.accepted = True
 
 
-def _fake_google_modules(stream_chunks: list[str] | None = None):
-    google_mod = types.ModuleType("google")
-    genai_mod = types.ModuleType("google.genai")
-    types_mod = types.ModuleType("google.genai.types")
-
-    class _HttpOptions:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class _GenerateContentConfig:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class _Part:
-        @staticmethod
-        def from_bytes(data=b"", mime_type="image/webp"):
-            return (data, mime_type)
-
-    class _Chunk:
-        def __init__(self, text: str):
-            self.text = text
-
-    class _Models:
-        def __init__(self, chunks):
-            self._chunks = chunks
-
-        def generate_content_stream(self, **_kwargs):
-            return [_Chunk(c) for c in self._chunks]
-
-        def generate_content(self, **_kwargs):
-            return _Chunk("".join(self._chunks))
-
-    class _Client:
-        def __init__(self, **_kwargs):
-            self.models = _Models(stream_chunks or [])
-
-    types_mod.HttpOptions = _HttpOptions
-    types_mod.GenerateContentConfig = _GenerateContentConfig
-    types_mod.Part = _Part
-    genai_mod.Client = _Client
-    genai_mod.types = types_mod
-    google_mod.genai = genai_mod
-    return {
-        "google": google_mod,
-        "google.genai": genai_mod,
-        "google.genai.types": types_mod,
-    }
 
 
 class StudyModeAndTtsTests(unittest.TestCase):
@@ -275,13 +220,14 @@ class StreamingTranslationTests(unittest.TestCase):
         self.assertEqual(sentence, "猫が好き")
         self.assertEqual(tr, "고양이를 좋아")
 
-    def test_gemini_explainer_streams_partial_then_parses_final(self) -> None:
+    def test_haiku_explainer_streams_partial_then_parses_final(self) -> None:
         chunks = [
             '{"sentence": "猫", ',
             '"translation": "고양이", "words": []}',
         ]
-        with patch.dict(sys.modules, _fake_google_modules(chunks)):
-            expl = GeminiExplainer(api_key="k", model="m")
+        from tests.test_luna_fallback import haiku_stream
+        with patch("llm.backend._open_json_request", return_value=haiku_stream(*chunks)):
+            expl = HaikuExplainer(api_key="k")
             seen: list[tuple[str, str]] = []
             scene = expl.analyze_image_stream(
                 Image.new("RGB", (50, 50), "white"),
@@ -300,15 +246,16 @@ class StreamingTranslationTests(unittest.TestCase):
         ocr = MagicMock()
         ocr.ocr.return_value = "猫"
 
-        with patch.dict(sys.modules, _fake_google_modules(chunks)), patch("main.tokenize", return_value=[]):
-            explainer = GeminiExplainer(api_key="k", model="m")
+        from tests.test_luna_fallback import haiku_stream
+        with patch("llm.backend._open_json_request", side_effect=lambda *a: haiku_stream(*chunks)), patch("main.tokenize", return_value=[]):
+            explainer = HaikuExplainer(api_key="k")
             with patch.object(explainer, "analyze_text", return_value=SceneAnalysis(sentence="猫")):
                 sentence, _, _ = _analyze_capture(image, ocr, explainer, True, on_partial=MagicMock())
 
             self.assertEqual(sentence, "猫")
             ocr.ocr.assert_called_once_with(image)
             chunks[:] = ['{"sentence":"犬","translation":"개"}']
-            self.assertEqual(explainer.analyze_image_stream(image).sentence, "犬")
+            self.assertEqual(explainer.analyze_image_stream(image, on_partial=MagicMock()).sentence, "犬")
 
     @patch.dict("sys.modules", {"pynput": MagicMock(), "pynput.keyboard": MagicMock()})
     def test_capture_coordinator_forwards_partial_result(self) -> None:
@@ -371,45 +318,8 @@ class SegmentationAndSmallImageTests(unittest.TestCase):
 
 
 class SharedStateAndConsolidationTests(unittest.TestCase):
-    def test_explainer_and_vision_share_gemini_key_cooldown_state(self) -> None:
-        env = {
-            "PAID_LLM_MODEL": "gemini-3.5-flash-lite",
-            "GEMINI_API_KEY": "free-k",
-            "GEMINI_API_KEY_PAID": "paid-k",
-        }
-        SHARED_GEMINI_KEY_STATE.free_blocked_until = 0.0
-        SHARED_GEMINI_KEY_STATE.free_permanently_dead = False
-        try:
-            with (
-                patch.dict(sys.modules, _fake_google_modules([])),
-                patch.dict(os.environ, env, clear=False),
-            ):
-                expl = build_explainer()
-                vis = build_vision_ocr()
-                self.assertIsInstance(expl, GeminiFallbackExplainer)
-                self.assertIsInstance(vis, GeminiVisionFallbackOcr)
-                self.assertIs(expl._fb._state, SHARED_GEMINI_KEY_STATE)
-                self.assertIs(vis._fb._state, SHARED_GEMINI_KEY_STATE)
-
-                class _QuotaErr(Exception):
-                    code = 429
-
-                expl._fb._free.translate = MagicMock(side_effect=_QuotaErr("429 RESOURCE_EXHAUSTED"))
-                expl._fb._paid.translate = MagicMock(return_value="ok")
-                self.assertEqual(expl.translate("テスト"), "ok")
-
-                # Because state is shared, Vision OCR skips the blocked free backend immediately.
-                vis._fb._free.ocr = MagicMock(side_effect=AssertionError("free OCR should be skipped"))
-                vis._fb._paid.ocr = MagicMock(return_value="paid-ocr")
-                self.assertEqual(vis.ocr(Image.new("RGB", (20, 20), "white")), "paid-ocr")
-                vis._fb._free.ocr.assert_not_called()
-        finally:
-            SHARED_GEMINI_KEY_STATE.free_blocked_until = 0.0
-            SHARED_GEMINI_KEY_STATE.free_permanently_dead = False
-
     def test_cached_text_explainer_is_explainer_subclass(self) -> None:
         self.assertTrue(issubclass(_CachedTextExplainer, Explainer))
-        self.assertIsInstance(_SharedKeyState(), _SharedKeyState)
 
 
 class InPlaceVocabViewTests(unittest.TestCase):

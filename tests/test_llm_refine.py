@@ -1,19 +1,13 @@
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 # Test file for Step 1 of Task 2
 from llm.backend import (
     Explainer,
-    GeminiExplainer,
-    GeminiFallbackExplainer,
+    HaikuExplainer,
     OpenAICompatExplainer,
-    RefinedEntry,
     parse_refine_json,
 )
-
-mock_google = MagicMock()
-mock_genai = MagicMock()
-mock_google.genai = mock_genai
 
 
 class TestLlmRefine(unittest.TestCase):
@@ -69,10 +63,9 @@ class TestLlmRefine(unittest.TestCase):
         dummy = DummyExplainer()
         self.assertEqual(dummy.refine_words_batch([("言葉", "文脈")]), {})
 
-    @patch.dict("sys.modules", {"google": mock_google, "google.genai": mock_genai})
-    def test_gemini_refine_words_batch(self):
-        explainer = GeminiExplainer(api_key="fake-key")
-        explainer._gen = MagicMock(return_value='''{
+    def test_haiku_refine_words_batch(self):
+        explainer = HaikuExplainer(api_key="fake-key")
+        explainer._call_text_llm = MagicMock(return_value='''{
             "走る": {
                 "jlpt": "N5",
                 "meaning": "달리다",
@@ -100,18 +93,6 @@ class TestLlmRefine(unittest.TestCase):
         self.assertEqual(res["約束"].jlpt, "N4")
         self.assertEqual(res["約束"].meaning, "약속")
 
-    def test_gemini_fallback_refine_words_batch(self):
-        free = MagicMock()
-        paid = MagicMock()
-        free.refine_words_batch.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED")
-        paid.refine_words_batch.return_value = {
-            "花": RefinedEntry(jlpt="N5", meaning="꽃")
-        }
-        fb = GeminiFallbackExplainer(free, paid, cooldown_sec=5.0)
-        res = fb.refine_words_batch([("花", "花が咲く")])
-        self.assertIn("花", res)
-        self.assertEqual(res["花"].meaning, "꽃")
-        paid.refine_words_batch.assert_called_once()
 
 
 if __name__ == "__main__":

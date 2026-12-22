@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -90,62 +91,56 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-HELIUM_MODEL = "gemini-helium"
 HAIKU_MODEL = "claude-haiku-5-5"
 LUNA_MODEL = "gpt-6-luna"
 OPENAI_API_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_OPENAI_MODEL = "gpt-5.4-nano"
-PAID_LLM_KEYS = {
-    DEFAULT_GEMINI_MODEL: "GEMINI_API_KEY_PAID",
-    HELIUM_MODEL: "GEMINI_API_KEY_PAID",
-    HAIKU_MODEL: "ANTHROPIC_API_KEY",
-    LUNA_MODEL: "OPENAI_API_KEY",
+LLM_TIMEOUT_MS = _env_int("LLM_TIMEOUT_MS", 30000)
+_MODEL_KEYS = {LUNA_MODEL: "OPENAI_API_KEY", HAIKU_MODEL: "ANTHROPIC_API_KEY"}
+_LEGACY_OPTIONS = {
+    "LLM_BACKEND", "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_FALLBACK_API_KEY",
+    "FREE_GEMINI_MODEL", "FREE_KEY_COOLDOWN_SEC",
 }
 
 
-def get_gemini_models(model: str | None = None) -> tuple[str, str]:
-    """유료 모델을 지정하지 않은 경우 기존 텍스트·비전 설정을 적용한다."""
-    if model or os.environ.get("PAID_LLM_MODEL", "").strip():
-        return model or DEFAULT_GEMINI_MODEL, model or DEFAULT_GEMINI_MODEL
-    text = os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
-    return text, os.environ.get("GEMINI_VISION_MODEL", "").strip() or text
+@dataclass(frozen=True)
+class ModelSelection:
+    model: str
+    status: str
+    notice: str
+    key: str = field(default="", repr=False)
+
+    @property
+    def cache_path(self) -> Path:
+        return APP_DIR / f"llm_cache_{self.model}.db"
+
+    @property
+    def summary(self) -> str:
+        return f"{self.model} | {self.status} | {self.notice}"
 
 
-def get_paid_llm(*, has_free_gemini: bool) -> tuple[str, str]:
-    """선택한 유료 모델과 해당 공급자의 키를 반환한다."""
-    explicit_model = os.environ.get("PAID_LLM_MODEL", "").strip().lower()
-    model = explicit_model
-    if not model:
-        legacy_backend = os.environ.get("LLM_BACKEND", "").strip().lower()
-        paid_gemini = os.environ.get("GEMINI_API_KEY_PAID", "").strip()
-        if legacy_backend in ("gemini", "openai"):
-            return DEFAULT_GEMINI_MODEL, paid_gemini
-        fallback_key = os.environ.get("OPENAI_FALLBACK_API_KEY", "").strip()
-        if has_free_gemini and fallback_key:
-            return LUNA_MODEL, fallback_key
-        if paid_gemini:
-            return DEFAULT_GEMINI_MODEL, paid_gemini
-        model = LUNA_MODEL
-    key_name = PAID_LLM_KEYS.get(model)
-    if key_name is None:
-        print(f"PAID_LLM_MODEL은 다음 값 중 하나여야 합니다: {', '.join(PAID_LLM_KEYS)}", file=sys.stderr)
-        return model, ""
-    key = os.environ.get(key_name, "").strip()
-    if model == LUNA_MODEL:
-        # 이전 호환 서버용 키가 공식 OpenAI 엔드포인트에 전달되지 않도록 한다.
-        old_base_url = os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/")
-        if old_base_url and old_base_url != OPENAI_API_BASE_URL:
-            key = ""
-        if explicit_model:
-            key = key or os.environ.get("OPENAI_FALLBACK_API_KEY", "").strip()
-    return model, key
+def select_model() -> ModelSelection:
+    env = os.environ
+    explicit = env.get("PAID_LLM_MODEL", "").strip().lower()
+    model = explicit or LUNA_MODEL
+    if model not in _MODEL_KEYS:
+        return ModelSelection("미선택", "설정 오류", f"PAID_LLM_MODEL에 {LUNA_MODEL} 또는 {HAIKU_MODEL}을 지정하세요.")
+    if not explicit and any(k in _LEGACY_OPTIONS or k.startswith("GEMINI_") for k in env):
+        return ModelSelection("미선택", "설정 오류", "이전 설정이 있습니다. PAID_LLM_MODEL을 명시하세요.")
+    if model == LUNA_MODEL and env.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL).strip() not in (
+        OPENAI_API_BASE_URL, OPENAI_API_BASE_URL + "/",
+    ):
+        return ModelSelection(model, "설정 오류", "OPENAI_BASE_URL을 제거하고 공식 키를 확인하세요.")
+    name = _MODEL_KEYS[model]
+    key = env.get(name, "").strip()
+    if not key:
+        return ModelSelection(model, "키 없음", f"{name}을 설정하세요. 로컬 OCR만 사용합니다.")
+    if not all("!" <= char <= "~" for char in key):
+        return ModelSelection(model, "설정 오류", f"{name} 형식을 확인하세요. 공백과 줄바꿈 없이 한 줄로 입력하세요.")
+    notice = "선택한 모델만 사용합니다."
+    if any(env.get(k, "").strip() for k in ("GEMINI_API_KEY", "GEMINI_API_KEY_PAID")):
+        notice = "무료 티어가 종료되어 첫 요청부터 과금될 수 있습니다. 기존 Gemini 키를 제거하세요."
+    return ModelSelection(model, "원격 활성", notice, key)
 
-
-GEMINI_TIMEOUT_MS = _env_int("GEMINI_VISION_TIMEOUT_MS", 30000)
-
-# 무료키 실패(429 등) 시 유료키로 전환 후 다시 무료키를 시도하기까지의 쿨다운(초)
-FREE_KEY_COOLDOWN_SEC = _env_float("FREE_KEY_COOLDOWN_SEC", 60.0)
 
 # 원샷(One-Shot) 모드: 캡처 1회 호출로 [원문 OCR + 한국어 번역 + 핵심 단어 풀이] 동시 추출
 ONE_SHOT_MODE = _env_bool("ONE_SHOT_MODE", True)

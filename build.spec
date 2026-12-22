@@ -21,7 +21,6 @@ for pkg in (
     "chirptext",
     "puchikarui",
     "jaconv",
-    "google.genai",
 ):
     try:
         d, b, h = collect_all(pkg)
@@ -31,7 +30,7 @@ for pkg in (
     except Exception as e:  # 미설치 패키지는 건너뜀
         print(f"[build.spec] collect_all skipped {pkg}: {e}")
 
-hiddenimports += ["google.genai", "pynput.keyboard._win32", "pynput.mouse._win32"]
+hiddenimports += ["pynput.keyboard._win32", "pynput.mouse._win32"]
 
 a = Analysis(
     ["main.py"],

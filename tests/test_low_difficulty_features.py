@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication
 from llm.backend import (
     ONE_SHOT_TEXT_PROMPT,
     ONE_SHOT_VISION_PROMPT,
-    GeminiExplainer,
+    HaikuExplainer,
     RefinedEntry,
     needs_prefetch,
     parse_scene_json,
@@ -53,24 +53,20 @@ class TestLowDifficultyFeatures(unittest.TestCase):
         self.assertFalse(needs_prefetch(scene.morphs))
 
     def test_needs_prefetch_and_skips_preexplained_words(self):
-        mock_google = MagicMock()
-        mock_genai = MagicMock()
-        mock_google.genai = mock_genai
-        with patch.dict("sys.modules", {"google": mock_google, "google.genai": mock_genai}):
-            explainer = GeminiExplainer(api_key="fake-key")
-            explainer._gen = MagicMock(return_value='{"行く": "가다"}')
-            words = [
-                Morpheme(surface="学校", lemma="学校", reading="がっこう", pos="名詞", meaning="학교", jlpt="N5"),
-                Morpheme(surface="行く", lemma="行く", reading="いく", pos="動詞", meaning=""),
-            ]
-            self.assertTrue(needs_prefetch(words))
-            res = explainer.prefetch_explanations("学校へ行く", words)
-            self.assertEqual(res, {"行く": "가다"})
-            # 学校는 이미 meaning이 있으므로 캐시에 적재되고 API 프롬프트에서는 제외됨
-            self.assertEqual(explainer.get_cached_explanation("学校", "学校へ行く"), "학교")
-            prompt_called = explainer._gen.call_args[0][0]
-            self.assertNotIn("学校", prompt_called.splitlines()[-1])
-            self.assertIn("行く", prompt_called.splitlines()[-1])
+        explainer = HaikuExplainer(api_key="fake-key")
+        explainer._call_text_llm = MagicMock(return_value='{"行く": "가다"}')
+        words = [
+            Morpheme(surface="学校", lemma="学校", reading="がっこう", pos="名詞", meaning="학교", jlpt="N5"),
+            Morpheme(surface="行く", lemma="行く", reading="いく", pos="動詞", meaning=""),
+        ]
+        self.assertTrue(needs_prefetch(words))
+        res = explainer.prefetch_explanations("学校へ行く", words)
+        self.assertEqual(res, {"行く": "가다"})
+        # 学校는 이미 meaning이 있으므로 캐시에 적재되고 API 프롬프트에서는 제외됨
+        self.assertEqual(explainer.get_cached_explanation("学校", "学校へ行く"), "학교")
+        prompt_called = explainer._call_text_llm.call_args[0][0]
+        self.assertNotIn("学校", prompt_called.splitlines()[-1])
+        self.assertIn("行く", prompt_called.splitlines()[-1])
 
     # ---------- [1-1] 단어 저장 즉시 자동 정제(Auto-Refine on Save) ----------
     def test_auto_refine_on_save_updates_store_and_preserves_jlpt(self):
