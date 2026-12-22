@@ -140,6 +140,7 @@ class WordEditDialog(QDialog):
         if not manual and not exp_val:
             exp_val = _get_row_val(row, "gloss")
         self._explanation_edit.setPlainText(exp_val)
+        self._initial_explanation = self._explanation_edit.toPlainText().strip()
         root.addWidget(self._explanation_edit, 1)
 
         self._btn_allow_ai_refine = None
@@ -184,10 +185,11 @@ class WordEditDialog(QDialog):
             refine_options = {}
             if self._btn_allow_ai_refine and self._btn_allow_ai_refine.isChecked():
                 refine_options["allow_ai_refine"] = True
+            explanation_changed = explanation != self._initial_explanation
             self._vocab.update_word(
                 self.row_id,
                 reading=reading,
-                explanation=explanation,
+                explanation=explanation if explanation_changed or refine_options else None,
                 context=context,
                 **refine_options,
             )

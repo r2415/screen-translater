@@ -1,4 +1,4 @@
-"""SQLite v3 마이그레이션, Soft Delete, 도메인 타임스탬프 및 동기화 훅 단위 테스트."""
+"""SQLite 마이그레이션, Soft Delete, 도메인 타임스탬프 및 동기화 훅 단위 테스트."""
 
 from __future__ import annotations
 
@@ -114,7 +114,7 @@ class TestSupabaseStoreV3(unittest.TestCase):
             store = VocabStore(v2_path)
             try:
                 version = store.conn.execute("PRAGMA user_version").fetchone()[0]
-                self.assertEqual(version, 3)
+                self.assertEqual(version, 4)
 
                 tables = {
                     r["name"]
@@ -161,14 +161,14 @@ class TestSupabaseStoreV3(unittest.TestCase):
             finally:
                 reopened.close()
 
-            # v0는 기존 설명을 보호하고, v1은 편집 플래그를 반영한 뒤 v3로 업그레이드한다.
+            # v0는 기존 설명을 보호하고, v1은 기존 편집 플래그를 보존한다.
             for legacy_ver in (0, 1):
                 legacy_path = Path(tmpdir) / f"legacy_v{legacy_ver}.db"
                 _create_legacy_v1_db(legacy_path, legacy_ver)
                 legacy_store = VocabStore(legacy_path)
                 try:
                     ver = legacy_store.conn.execute("PRAGMA user_version").fetchone()[0]
-                    self.assertEqual(ver, 3)
+                    self.assertEqual(ver, 4)
                     row = legacy_store.get_by_lemma("約束")
                     self.assertIsNotNone(row)
                     assert row is not None
@@ -180,6 +180,35 @@ class TestSupabaseStoreV3(unittest.TestCase):
                     self.assertIsNone(row["reset_at"])
                 finally:
                     legacy_store.close()
+
+    def test_v3_upgrade_preserves_manual_explanation_and_pending_changes(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "v3.db"
+            store = VocabStore(path)
+            try:
+                store.save(Saved(lemma="鳥", surface="鳥"))
+                row_id = store.get_by_lemma("鳥")["id"]
+                store.update_word(row_id, explanation="수동 설명")
+                store.set_star(row_id, True)
+                store.conn.execute("ALTER TABLE saved_words DROP COLUMN refine_policy_updated_at")
+                store.conn.execute("PRAGMA user_version = 3")
+                store.conn.commit()
+                expected = dict(store.get_by_lemma("鳥"), refine_policy_updated_at=None)
+            finally:
+                store.close()
+            for _ in range(2):
+                reopened = VocabStore(path)
+                try:
+                    version = reopened.conn.execute("PRAGMA user_version").fetchone()[0]
+                    self.assertEqual(version, 4)
+                    self.assertEqual(dict(reopened.get_by_lemma("鳥")), expected)
+                    self.assertEqual(len(reopened.get_dirty_rows()), 1)
+                finally:
+                    reopened.close()
+            app.processEvents()
 
     def test_soft_delete_hides_from_all_active_queries_and_updates(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -979,6 +1008,37 @@ class TestSupabaseMergeAndApply(unittest.TestCase):
         m_c2 = merge_word_rows(local_struct_old, remote_struct_new)
         self.assertEqual(m_c2["manual_edited"], 0)
         self.assertEqual(m_c2["explanation"], "[한자] 최신")
+
+    def test_merge_uses_latest_user_choice_instead_of_latest_ai_or_metadata_write(self) -> None:
+        from review.store import merge_word_rows
+
+        stamps = [f"2026-12-20T09:00:0{second}Z" for second in range(1, 5)]
+        manual = {
+            "lemma": "鳥", "explanation": "", "manual_edited": 1,
+            "meta_updated_at": stamps[3], "updated_at": stamps[3],
+        }
+        allowed = {
+            "lemma": "鳥", "explanation": "수동 설명", "manual_edited": 0,
+            "refine_policy_updated_at": stamps[1], "meta_updated_at": stamps[1],
+            "updated_at": stamps[1],
+        }
+        refined = dict(allowed, explanation="[핵심] AI 정제", meta_updated_at=stamps[3])
+        ordinary_ai = dict(refined, refine_policy_updated_at=None)
+        for protected, automatic, expected in (
+            (manual, allowed, allowed),
+            (dict(manual, refine_policy_updated_at=stamps[0]), allowed, allowed),
+            (dict(manual, refine_policy_updated_at=stamps[1]), refined, manual),
+            (dict(manual, refine_policy_updated_at=stamps[2]), refined, manual),
+            (manual, ordinary_ai, manual),
+            (dict(manual, refine_policy_updated_at=stamps[0]), ordinary_ai, manual),
+        ):
+            for local, remote in ((protected, automatic), (automatic, protected)):
+                with self.subTest(protected=protected, automatic=automatic):
+                    merged = merge_word_rows(local, remote)
+                    self.assertEqual(merged["manual_edited"], expected["manual_edited"])
+                    self.assertEqual(merged["explanation"], expected["explanation"])
+                    winning_row = protected if expected["manual_edited"] else automatic
+                    self.assertEqual(merged["refine_policy_updated_at"], winning_row.get("refine_policy_updated_at"))
 
     def test_merge_delete_vs_active_and_reset_at_generation_dominance(self) -> None:
         from review.store import merge_word_rows

@@ -20,7 +20,7 @@ import threading
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS saved_words (
   srs_lapses   INTEGER DEFAULT 0,
   jlpt               TEXT DEFAULT '',
   manual_edited      INTEGER DEFAULT 0,
+  refine_policy_updated_at TEXT,
   updated_at         TEXT,
   srs_updated_at     TEXT,
   starred_updated_at TEXT,
@@ -67,7 +68,7 @@ CREATE TABLE IF NOT EXISTS sync_meta (
 );
 """
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 
 _SRS_COLUMNS = [
     ("srs_due", "TEXT"),
@@ -77,6 +78,7 @@ _SRS_COLUMNS = [
     ("srs_lapses", "INTEGER DEFAULT 0"),
     ("jlpt", "TEXT DEFAULT ''"),
     ("manual_edited", "INTEGER DEFAULT 0"),
+    ("refine_policy_updated_at", "TEXT"),
     ("updated_at", "TEXT"),
     ("srs_updated_at", "TEXT"),
     ("starred_updated_at", "TEXT"),
@@ -253,6 +255,7 @@ _SYNC_COLUMNS = (
     "srs_lapses",
     "jlpt",
     "manual_edited",
+    "refine_policy_updated_at",
     "updated_at",
     "srs_updated_at",
     "starred_updated_at",
@@ -264,6 +267,7 @@ _SYNC_COLUMNS = (
 _SYNC_TEXT_COLUMNS = ("surface", "reading", "pos", "gloss", "explanation", "context", "jlpt")
 _SYNC_TS_COLUMNS = (
     "updated_at",
+    "refine_policy_updated_at",
     "srs_updated_at",
     "starred_updated_at",
     "meta_updated_at",
@@ -302,6 +306,14 @@ def _clean_opt_ts(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text if text else None
+
+
+def _next_refine_policy_stamp(now: str, previous: str | None) -> str:
+    last = _parse_utc_ts(previous)
+    current = _parse_utc_ts(now)
+    if last is not None and current is not None and last >= current:
+        return (last + timedelta(milliseconds=1)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return now
 
 
 def _normalize_seen_ts(value: Any, *, assume_utc_if_naive: bool) -> str:
@@ -480,15 +492,16 @@ def merge_word_rows(
 
     l_manual = bool(loc["manual_edited"])
     r_manual = bool(rem["manual_edited"])
-    if l_manual and not r_manual:
+    l_policy_dt = _parse_utc_ts(loc["refine_policy_updated_at"])
+    r_policy_dt = _parse_utc_ts(rem["refine_policy_updated_at"])
+    if _ts_gt(l_policy_dt, r_policy_dt):
         exp_winner = loc
-        merged_manual = 1
-    elif r_manual and not l_manual:
+    elif _ts_gt(r_policy_dt, l_policy_dt):
         exp_winner = rem
-        merged_manual = 1
-    elif l_manual and r_manual:
+    elif l_manual != r_manual:
+        exp_winner = loc if l_manual else rem
+    elif l_manual:
         exp_winner = meta_newer
-        merged_manual = 1
     else:
         l_struct = _is_structured_explanation(loc["explanation"])
         r_struct = _is_structured_explanation(rem["explanation"])
@@ -498,7 +511,6 @@ def merge_word_rows(
             exp_winner = rem
         else:
             exp_winner = meta_newer
-        merged_manual = 0
 
     merged: dict[str, Any] = {
         "lemma": loc["lemma"] or rem["lemma"],
@@ -509,7 +521,8 @@ def merge_word_rows(
         "last_seen": _pick_seen_ts(loc["last_seen"], rem["last_seen"], pick_later=True),
         "starred": star_winner["starred"],
         "starred_updated_at": star_winner["starred_updated_at"],
-        "manual_edited": merged_manual,
+        "manual_edited": exp_winner["manual_edited"],
+        "refine_policy_updated_at": exp_winner["refine_policy_updated_at"],
         "updated_at": _max_ts_str(loc["updated_at"], rem["updated_at"]),
         "meta_updated_at": merged_meta_ts,
         "deleted_at": None,
@@ -610,6 +623,7 @@ class VocabStore:
                     """,
                     (updated_at, updated_at, starred_ts, srs_ts, r["id"]),
                 )
+        if user_version < _SCHEMA_VERSION:
             self.conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
         self.conn.commit()
 
@@ -651,6 +665,7 @@ class VocabStore:
                         srs_lapses         = 0,
                         jlpt               = ?,
                         manual_edited      = 0,
+                        refine_policy_updated_at = NULL,
                         updated_at         = ?,
                         srs_updated_at     = NULL,
                         starred_updated_at = NULL,
@@ -825,11 +840,19 @@ class VocabStore:
             updates.append("meta_updated_at = ?")
             params.append(now_utc)
         updates.append("dirty = 1")
-        params.append(row_id)
         with self._lock:
+            if explanation is not None:
+                row = self.conn.execute(
+                    "SELECT refine_policy_updated_at FROM saved_words WHERE id = ? AND deleted_at IS NULL",
+                    (row_id,),
+                ).fetchone()
+                if row is None:
+                    return
+                updates.append("refine_policy_updated_at = ?")
+                params.append(_next_refine_policy_stamp(now_utc, row["refine_policy_updated_at"]))
             cur = self.conn.execute(
                 f"UPDATE saved_words SET {', '.join(updates)} WHERE id = ? AND deleted_at IS NULL",
-                tuple(params),
+                (*params, row_id),
             )
             self.conn.commit()
             changed = cur.rowcount > 0
@@ -840,10 +863,18 @@ class VocabStore:
         """사용자가 선택한 단어의 설명을 자동 정제 대상으로 다시 허용한다."""
         stamp = _now_utc()
         with self._lock, self.conn:
-            cur = self.conn.execute(
-                "UPDATE saved_words SET manual_edited = 0, updated_at = ?, meta_updated_at = ?, dirty = 1 "
+            row = self.conn.execute(
+                "SELECT refine_policy_updated_at FROM saved_words "
                 "WHERE id = ? AND deleted_at IS NULL AND manual_edited = 1",
-                (stamp, stamp, row_id),
+                (row_id,),
+            ).fetchone()
+            if row is None:
+                return
+            cur = self.conn.execute(
+                "UPDATE saved_words SET manual_edited = 0, refine_policy_updated_at = ?, "
+                "updated_at = ?, meta_updated_at = ?, dirty = 1 "
+                "WHERE id = ? AND deleted_at IS NULL AND manual_edited = 1",
+                (_next_refine_policy_stamp(stamp, row["refine_policy_updated_at"]), stamp, stamp, row_id),
             )
         if cur.rowcount:
             self._notify_change()
@@ -893,6 +924,7 @@ class VocabStore:
                        updated_at = ?, meta_updated_at = ?, dirty = 1
                 WHERE id = ? AND lemma = ? AND first_seen IS ?
                       AND context IS ? AND explanation IS ? AND jlpt IS ?
+                      AND refine_policy_updated_at IS ?
                       AND COALESCE(manual_edited, 0) = 0
                       AND deleted_at IS NULL
                 """,
@@ -907,6 +939,7 @@ class VocabStore:
                     original["context"],
                     original["explanation"],
                     original["jlpt"],
+                    original["refine_policy_updated_at"],
                 ),
             )
             self.conn.commit()

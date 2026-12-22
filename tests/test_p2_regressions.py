@@ -196,12 +196,36 @@ def test_manual_refine_permission_applies_with_edits_only_on_save(review_window,
                 assert row["reading"] == "とり"
                 assert row["explanation"] == explanation
                 assert row["manual_edited"] == 0
+                assert row["refine_policy_updated_at"] != original["refine_policy_updated_at"]
                 assert row["dirty"] == 1
             else:
                 assert dict(row) == dict(original)
         finally:
             dialog.close()
             QApplication.processEvents()
+
+
+def test_reading_only_edit_preserves_existing_explanation_policy(review_window):
+    from review.view import WordEditDialog
+
+    _, store, _, _ = review_window
+    store.save(Saved(lemma="鳥", gloss="bird"))
+    row_id = store.get_by_lemma("鳥")["id"]
+    store.update_word(row_id, explanation="수동 설명")
+    original = store.get_by_lemma("鳥")
+    dialog = WordEditDialog(store, original)
+    try:
+        dialog._reading_edit.setText("とり")
+        dialog._btn_save.click()
+        QApplication.processEvents()
+        row = store.get_by_lemma("鳥")
+        assert row["reading"] == "とり"
+        assert row["explanation"] == original["explanation"]
+        assert row["manual_edited"] == original["manual_edited"]
+        assert row["refine_policy_updated_at"] == original["refine_policy_updated_at"]
+    finally:
+        dialog.close()
+        QApplication.processEvents()
 
 
 def test_watch_captures_under_overlapping_overlay_and_restores_it(review_window):

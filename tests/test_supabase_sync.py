@@ -424,15 +424,74 @@ class TestSupabaseSyncManager(unittest.TestCase):
         self.assertEqual(self.store.get_saved_lemmas(), {"鳥", "猫"})
         self.assertEqual(self.store.get_sync_meta("last_pulled_revision"), "42")
 
+    def test_refine_permission_survives_another_devices_star_and_review(self):
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        server_row = {}
+
+        def open_request(request, *, timeout):
+            if request.get_method() == "GET":
+                query = parse_qs(urlsplit(request.full_url).query)
+                cursor = int(query["server_revision"][0].removeprefix("gt."))
+                page = [server_row] if server_row.get("server_revision", 0) > cursor else []
+                return BytesIO(json.dumps(page).encode())
+            payload, = json.loads(request.data)
+            revision = server_row.get("server_revision", 0) + 1
+            server_row.update(payload, server_revision=revision)
+            return BytesIO(json.dumps([{"lemma": payload["lemma"], "server_revision": revision}]).encode())
+
+        server = Mock()
+        server.open.side_effect = open_request
+        auth = SupabaseAuthClient(self.config, _Opener(_token()))
+        rest = SupabaseRestClient(self.config, auth, server)
+        device_b = self.make_manager(auth=auth, rest=rest)
+        store_a = VocabStore(":memory:")
+        device_a = SupabaseSyncManager(store_a, self.config, auth, rest)
+        try:
+            store_a.save(Saved(lemma="鳥", surface="鳥"))
+            id_a = store_a.get_by_lemma("鳥")["id"]
+            with patch("review.store._now_utc", return_value="2026-12-20T09:00:01Z"):
+                store_a.update_word(id_a, explanation="수동 설명")
+            self.assertTrue(device_a.sync_now().ok)
+            self.assertTrue(device_b.sync_now().ok)
+            id_b = self.store.get_by_lemma("鳥")["id"]
+
+            with patch("review.store._now_utc", return_value="2026-12-20T09:00:02Z"):
+                store_a.allow_automatic_refine(id_a)
+            original = store_a.get_by_lemma("鳥")
+            with patch("review.store._now_utc", return_value="2026-12-20T09:00:03Z"):
+                self.assertTrue(store_a.update_refined_if_unchanged(original, "N5", "[핵심] AI 정제 설명"))
+            self.assertTrue(device_a.sync_now().ok)
+
+            with patch("review.store._now_utc", return_value="2026-12-20T09:00:04Z"):
+                self.store.set_star(id_b, True)
+                self.store.update_srs(id_b, "2027-01-01", 3, 2.5, 2, 0)
+                self.store.save(Saved(lemma="鳥", surface="鳥", reading="とり"))
+            self.assertTrue(device_b.sync_now().ok)
+            self.assertTrue(device_a.sync_now().ok)
+            for row in (server_row, store_a.get_by_lemma("鳥"), self.store.get_by_lemma("鳥")):
+                self.assertEqual(row["explanation"], "[핵심] AI 정제 설명")
+                self.assertEqual(row["manual_edited"], 0)
+                self.assertEqual(row["refine_policy_updated_at"], "2026-12-20T09:00:02Z")
+                self.assertEqual(row["starred"], 1)
+                self.assertEqual(row["srs_reps"], 2)
+        finally:
+            device_a.stop(flush=False)
+            store_a.close()
+            app.processEvents()
+
     def test_manager_requires_new_server_schema_before_push(self):
         self.store.save(Saved(lemma="水", surface="水"))
-        server = _Opener(HTTPError("", 400, "unknown column server_revision", None, None))
+        server = _Opener(HTTPError("", 400, "unknown column refine_policy_updated_at", None, None))
         auth = SupabaseAuthClient(self.config, _Opener(_token()))
         manager = self.make_manager(auth=auth, rest=SupabaseRestClient(self.config, auth, server))
         result = manager.sync_now()
         self.assertFalse(result.ok)
         self.assertIn("supabase/schema.sql", result.error)
         self.assertEqual([request.get_method() for request in server.requests], ["GET"])
+        query = parse_qs(urlsplit(server.requests[0].full_url).query)
+        self.assertIn("refine_policy_updated_at", query["select"][0].split(","))
         self.assertEqual(len(self.store.get_dirty_rows()), 1)
 
     def test_same_timestamp_cursor_and_local_utc_roundtrip(self):

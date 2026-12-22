@@ -1,5 +1,10 @@
 # 해결 기록
 
+- [x] **ST-041 · P2 · 다중 기기 동기화에서 AI 정제 허용과 정제 결과가 예전 설명으로 되돌아감** (`390c394..0f18fe0`, [단어장 병합](../review/store.py#L493), [편집 창](../review/view.py#L180), [Supabase 스키마](../supabase/schema.sql))
+  - 두 기기에서 공유하던 수동 설명을 A에서 AI 정제 허용으로 전환한 뒤, B에서 별표나 복습만 바꿔도 병합 시 B의 오래된 수동 설명이 우선해 서버까지 덮어썼습니다.
+  - 수동 설명 저장과 AI 정제 허용 시각을 `refine_policy_updated_at`으로 기록합니다. 설명, 보호 상태, 선택 시각은 최신 사용자 선택에서 가져옵니다. 시각이 같거나 양쪽 모두 시각을 기록하지 않은 경우에는 기존 보호 규칙을 적용합니다. 읽기·예문만 편집할 때는 설명을 다시 저장하지 않습니다.
+  - 수정 전후 회귀 테스트에서 두 SQLite DB와 모의 Supabase 서버로 설명, 별표, 복습 기록의 왕복을 검증했습니다. 최신 선택 우선, 기존 수동 설명 보호, SQLite v3 마이그레이션, 서버 스키마 누락 안내도 확인했습니다. 전체 `pytest` 245 passed / 74 subtests passed, 변경 Python 파일 `ruff check` 통과.
+
 ## 번역 오버레이 후리가나 수정 — `479f5da` 이후
 
 - [x] **ST-045 · P2 · 원샷 LLM 읽기 누락·한자 반환 및 표면형 불일치 시 번역 오버레이 후리가나가 표시되지 않고 버튼이 무반응처럼 보임** (`479f5da`, [llm/backend.py](../llm/backend.py#L521), [morph/tokenizer.py](../morph/tokenizer.py#L218), [ui/overlay.py](../ui/overlay.py#L81), [ui/overlay.py](../ui/overlay.py#L760))
