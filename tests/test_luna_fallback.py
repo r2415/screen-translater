@@ -1,0 +1,286 @@
+"""GPT-6 Luna fallback regression tests with mocked provider responses."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import unittest
+import urllib.error
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+from llm import backend
+from ocr import vision
+
+
+class GeminiError(Exception):
+    def __init__(self, code, *, details=None):
+        super().__init__("synthetic Gemini failure")
+        self.code = code
+        self.details = details
+
+
+def completion(content, finish_reason="stop"):
+    envelope = {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]}
+    return io.BytesIO(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
+
+
+def stream(*chunks, finish_reason="stop"):
+    choices = [{"delta": {"content": part}} for part in chunks]
+    if finish_reason is not None:
+        choices.append({"delta": {}, "finish_reason": finish_reason})
+    lines = [f"data: {json.dumps({'choices': [choice]}, ensure_ascii=False)}\n\n" for choice in choices]
+    if finish_reason is not None:
+        lines.append("data: [DONE]\n\n")
+    return io.BytesIO("".join(lines).encode("utf-8"))
+
+
+SCENE = '{"sentence":"猫がいる","translation":"고양이가 있다","words":[]}'
+
+
+class TestLunaFallback(unittest.TestCase):
+    def setUp(self):
+        self.env = {
+            "LLM_BACKEND": "auto",
+            "GEMINI_API_KEY": "free-key",
+            "GEMINI_API_KEY_PAID": "gemini-paid-key",
+            "OPENAI_FALLBACK_API_KEY": " luna-key ",
+            "OPENAI_API_KEY": "compat-key",
+            "OPENAI_BASE_URL": "https://compat.example/v1",
+            "OPENAI_MODEL": "compat-model",
+        }
+        self.enterContext(patch.dict(os.environ, self.env))
+        self.state = backend._SharedKeyState()
+        self.enterContext(patch.object(backend, "SHARED_GEMINI_KEY_STATE", self.state))
+        self.enterContext(patch.object(vision, "SHARED_GEMINI_KEY_STATE", self.state))
+        self.free = Mock(spec=backend.Explainer)
+        self.free_ocr = Mock(spec=vision.OcrEngine)
+        self.make_explainer = self.enterContext(
+            patch.object(backend, "GeminiExplainer", return_value=self.free)
+        )
+        self.make_ocr = self.enterContext(
+            patch.object(vision, "GeminiVisionOcr", return_value=self.free_ocr)
+        )
+        self.opener = self.enterContext(patch.object(backend, "_OPENAI_URL_OPENER"))
+        self.image = Image.new("RGB", (32, 32), "white")
+
+    def payload(self, call=-1):
+        request = self.opener.open.call_args_list[call].args[0]
+        self.assertEqual(request.full_url, "https://api.openai.com/v1/chat/completions")
+        self.assertEqual(request.get_header("Authorization"), "Bearer luna-key")
+        payload = json.loads(request.data)
+        self.assertEqual(payload["model"], "gpt-6-luna")
+        self.assertEqual(payload["reasoning_effort"], "none")
+        self.assertNotIn("temperature", payload)
+        return payload
+
+    def test_factory_selection(self):
+        for build, make_gemini, matcher, compat_cls in (
+            (
+                backend.build_explainer, self.make_explainer,
+                backend.GeminiFallbackExplainer, backend.OpenAICompatExplainer,
+            ),
+            (vision.build_vision_ocr, self.make_ocr, vision.GeminiVisionFallbackOcr, vision.OpenAIVisionOcr),
+        ):
+            with self.subTest(factory=build.__name__):
+                make_gemini.reset_mock()
+                luna = build()
+                self.assertIsInstance(luna, matcher)
+                self.assertIsInstance(luna._fb._paid, compat_cls)
+                self.assertIs(luna._fb._state, self.state)
+                make_gemini.assert_called_once_with("free-key")
+
+                with patch.dict(os.environ, {"LLM_BACKEND": "openai"}):
+                    compat = build()
+                    self.assertIsInstance(compat, compat_cls)
+                    self.assertEqual(compat._api_key, "compat-key")
+                    self.assertEqual(compat._model, "compat-model")
+                    self.assertEqual(compat._base_url, "https://compat.example/v1")
+
+                with patch.dict(os.environ, {"LLM_BACKEND": "gemini"}):
+                    legacy = build()
+                    self.assertIsInstance(legacy, matcher)
+                    self.assertNotIsInstance(legacy._fb._paid, compat_cls)
+
+                with patch.dict(os.environ, {"OPENAI_FALLBACK_API_KEY": "  "}):
+                    legacy = build()
+                    self.assertIsInstance(legacy._fb._free, matcher)
+                    self.assertEqual(legacy._fb._paid._api_key, "compat-key")
+
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "", "GEMINI_API_KEY_PAID": ""}):
+                    self.assertEqual(build()._api_key, "compat-key")
+
+                def make_without_free(key):
+                    if key == "free-key":
+                        raise ImportError("synthetic Gemini initialization failure")
+                    return self.free
+
+                with patch.object(make_gemini, "side_effect", make_without_free):
+                    old_path = build()
+                    self.assertIsInstance(old_path, matcher)
+                    self.assertEqual(old_path._fb._paid._api_key, "compat-key")
+        self.opener.open.assert_not_called()
+
+    def test_blank_backend_uses_luna_in_both_factories(self):
+        for value in ("", "  "):
+            with self.subTest(value=value), patch.dict(os.environ, {"LLM_BACKEND": value}):
+                self.assertTrue(backend.build_explainer()._fb._luna_fallback)
+                self.assertTrue(vision.build_vision_ocr()._fb._luna_fallback)
+
+    def test_free_quota_shares_cooldown_with_ocr_and_expires(self):
+        explainer = backend.build_explainer()
+        ocr = vision.build_vision_ocr()
+        self.free.translate.side_effect = ["무료 번역", GeminiError(429), "무료 복귀"]
+        self.free_ocr.ocr.return_value = "無料の結果"
+        self.opener.open.side_effect = [completion("유료 번역"), completion("猫がいる")]
+
+        with patch.object(backend.time, "monotonic", return_value=10) as clock:
+            self.assertEqual(explainer.translate("無料"), "무료 번역")
+            self.opener.open.assert_not_called()
+            self.assertEqual(explainer.translate("有料"), "유료 번역")
+            self.assertEqual(ocr.ocr(self.image), "猫がいる")
+            self.free_ocr.ocr.assert_not_called()
+            clock.return_value = 10 + backend.FREE_KEY_COOLDOWN_SEC + 1
+            self.assertEqual(explainer.translate("復帰"), "무료 복귀")
+            self.assertEqual(ocr.ocr(self.image), "無料の結果")
+        self.assertEqual(self.opener.open.call_count, 2)
+        self.assertNotIn("response_format", self.payload(0))
+        image_content = self.payload(1)["messages"][-1]["content"][-1]
+        self.assertTrue(image_content["image_url"]["url"].startswith("data:image/webp;base64,"))
+
+    def test_ocr_auth_failure_switches_explainer_for_process_lifetime(self):
+        explainer = backend.build_explainer()
+        ocr = vision.build_vision_ocr()
+        self.free_ocr.ocr.side_effect = GeminiError(
+            400, details={"error": {"details": [{"reason": "API_KEY_INVALID"}]}}
+        )
+        self.opener.open.side_effect = [completion("猫がいる"), completion(SCENE)]
+
+        self.assertEqual(ocr.ocr(self.image), "猫がいる")
+        self.assertTrue(self.state.free_permanently_dead)
+        scene = explainer.analyze_text("猫がいる")
+        self.assertEqual(scene.translation, "고양이가 있다")
+        self.free.analyze_text.assert_not_called()
+        self.assertEqual(self.payload()["response_format"], {"type": "json_object"})
+
+    def test_unrelated_errors_and_empty_response_do_not_switch(self):
+        explainer = backend.build_explainer()
+        for error in (GeminiError(400, details={"error": {"details": "invalid"}}), GeminiError(404),
+                      ValueError("429 appeared in local input")):
+            with self.subTest(error=error), self.assertRaises(type(error)):
+                self.free.translate.side_effect = error
+                explainer.translate("猫がいる")
+        self.free.analyze_image.return_value = backend.SceneAnalysis()
+        self.assertEqual(explainer.analyze_image(self.image).sentence, "")
+        self.opener.open.assert_not_called()
+        self.assertFalse(self.state.free_permanently_dead)
+        self.assertEqual(self.state.free_blocked_until, 0)
+
+    def test_refinement_skips_timeout_but_uses_luna_for_quota(self):
+        explainer = backend.build_explainer()
+        items = [("猫", "猫がいる")]
+        self.free.refine_words_batch.side_effect = [TimeoutError(), GeminiError(429)]
+        with self.assertRaises(TimeoutError):
+            explainer.refine_words_batch(items)
+        self.opener.open.assert_not_called()
+        self.opener.open.return_value = completion('{"猫":{"jlpt":"N5","meaning":"고양이"}}')
+        refined = explainer.refine_words_batch(items)
+        self.assertEqual(refined["猫"].jlpt, "N5")
+        self.assertEqual(self.payload()["response_format"], {"type": "json_object"})
+
+    def test_cancelled_capture_never_starts_luna(self):
+        explainer = backend.build_explainer()
+        ocr = vision.build_vision_ocr()
+        cancelled = False
+
+        def fail_after_cancel(*_args, **_kwargs):
+            nonlocal cancelled
+            cancelled = True
+            raise GeminiError(429)
+
+        self.free.analyze_text.side_effect = fail_after_cancel
+        with self.assertRaises(GeminiError):
+            explainer.analyze_text("猫がいる", is_cancelled=lambda: cancelled)
+        self.assertEqual(self.state.free_blocked_until, 0)
+
+        self.state.free_permanently_dead = True
+        self.assertEqual(ocr.ocr(self.image, is_cancelled=lambda: cancelled), "")
+        self.assertEqual(explainer.prefetch_explanations("猫がいる", [], is_cancelled=lambda: cancelled), {})
+        self.opener.open.assert_not_called()
+
+    def test_stream_partial_switch_does_not_mix_providers(self):
+        explainer = backend.build_explainer()
+
+        def free_stream(_image, on_partial=None, *, is_cancelled=None):
+            on_partial("犬がいる", "개가 있다")
+            raise GeminiError(429)
+
+        self.free.analyze_image_stream.side_effect = free_stream
+        self.opener.open.return_value = stream('{"sentence":"猫がいる",', '"translation":"고양이가 있다","words":[]}')
+        partial = Mock()
+        result = explainer.analyze_image_stream(self.image, on_partial=partial)
+        self.assertEqual(result.translation, "고양이가 있다")
+        self.assertEqual([call.args for call in partial.call_args_list], [
+            ("犬がいる", "개가 있다"), ("猫がいる", "고양이가 있다")
+        ])
+        self.assertTrue(self.payload()["stream"])
+        self.assertEqual(self.payload()["response_format"], {"type": "json_object"})
+        self.opener.open.assert_called_once()
+
+    def test_luna_error_surfaces_once_and_vision_cache_blocks_duplicate_charge(self):
+        explainer = backend.build_explainer()
+        self.free.analyze_image.side_effect = GeminiError(503)
+        for streaming in (False, True):
+            for code in (400, 429, 307):
+                with self.subTest(code=code, streaming=streaming):
+                    self.opener.open.reset_mock()
+                    self.opener.open.side_effect = urllib.error.HTTPError(
+                        "https://api.openai.com/v1/chat/completions", code, "synthetic", {}, None
+                    )
+                    with self.assertRaises(urllib.error.HTTPError):
+                        if streaming:
+                            explainer.analyze_image_stream(self.image, on_partial=Mock())
+                        else:
+                            explainer.analyze_image(self.image)
+                    self.opener.open.assert_called_once()
+                    self.payload()
+        self.opener.open.reset_mock(side_effect=True)
+        self.opener.open.return_value = completion(SCENE)
+        self.assertEqual(explainer.analyze_image(self.image).translation, "고양이가 있다")
+        self.assertEqual(explainer.analyze_image(self.image).translation, "고양이가 있다")
+        self.opener.open.assert_called_once()
+        self.assertEqual(self.payload()["response_format"], {"type": "json_object"})
+
+    def test_empty_incomplete_and_cancelled_streams_are_not_retried_or_cached(self):
+        self.state.free_permanently_dead = True
+        explainer = backend.build_explainer()
+        for reply in (stream(), stream(SCENE, finish_reason=None), stream(SCENE, finish_reason="length")):
+            with self.subTest(reply=reply):
+                self.opener.open.reset_mock()
+                self.opener.open.return_value = reply
+                result = explainer.analyze_image_stream(self.image, on_partial=Mock())
+                self.assertEqual(result.sentence, "")
+                self.opener.open.assert_called_once()
+                self.assertTrue(reply.closed)
+
+        cancelled = False
+
+        def cancel(_sent, _trans):
+            nonlocal cancelled
+            cancelled = True
+
+        self.opener.open.reset_mock()
+        reply = stream(SCENE)
+        self.opener.open.return_value = reply
+        result = explainer.analyze_image_stream(self.image, on_partial=cancel, is_cancelled=lambda: cancelled)
+        self.assertTrue(reply.closed)
+        self.assertEqual(result.sentence, "")
+        self.opener.open.assert_called_once()
+
+        self.opener.open.reset_mock()
+        self.opener.open.return_value = stream(SCENE)
+        result = explainer.analyze_image_stream(self.image, on_partial=Mock())
+        self.assertEqual(result.sentence, "猫がいる")
+        self.opener.open.assert_called_once()

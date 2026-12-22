@@ -21,7 +21,7 @@ Alt+C (영역 드래그) / Alt+R (직전 영역 재캡처) / 자동 감시(W)
 ## 기술 스택
 | 레이어 | 선택 |
 |---|---|
-| 원샷 비전 / LLM | **Gemini 3.5 Flash-Lite (`gemini-3.5-flash-lite`)** 주력 (무료키 429·오류 시 유료키 쿨다운 폴백) + **OpenAI 호환 API** (`gpt-5.4-nano`, Groq `qwen/qwen3.8-27b`, DeepSeek, Ollama 등) |
+| 원샷 비전 / LLM | **Gemini 3.5 Flash-Lite (`gemini-3.5-flash-lite`)** 주력, **GPT-6 Luna** 또는 유료 Gemini 폴백, **OpenAI 호환 API** (`gpt-5.4-nano`, Groq `qwen/qwen3.8-27b`, DeepSeek, Ollama 등) |
 | 오프라인 폴백 OCR | [manga-ocr](https://github.com/kha-white/manga-ocr) (키 없음/오프라인/실패 시 지연 로드, 업스케일·대비 보정·세로/가로 줄 분할 전처리 포함) |
 | 오프라인 형태소 분석 | `fugashi` + `unidic-lite` (용언+조동사·보조동사·접미사·`名詞+する` 활용형 자동 병합) |
 | 오프라인 사전 & 한자 | `jamdict` (JMdict + KANJIDIC2 SQLite) + 내장 한국어 한자 훈음 테이블 (`dictionary/hanja_kr.json`) |
@@ -56,12 +56,13 @@ python main.py
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `GEMINI_API_KEY` | - | Google AI Studio 무료 키 (원샷 비전 OCR+번역+단어풀이 주력) |
-| `GEMINI_API_KEY_PAID` | - | 무료키 429 할당량 초과·일시 오류 시 쿨다운 동안 전환할 유료 키 (401/403 인증 오류는 영구 전환) |
+| `GEMINI_API_KEY_PAID` | - | 무료키 429 할당량 초과·일시 오류 시 쿨다운 동안 전환할 유료 Gemini 키 |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | 기본 Gemini 모델 (`gemini-3.8-flash`, `gemini-3.1-flash-lite` 등 지정 가능) |
 | `GEMINI_VISION_MODEL` | `GEMINI_MODEL` | 비전 분석만 별도 모델로 지정할 때 사용 |
 | `FREE_KEY_COOLDOWN_SEC` | `60.0` | 무료키 실패 후 유료키 유지 및 무료키 재시도까지의 쿨다운(초) |
 | `GEMINI_VISION_TIMEOUT_MS` | `30000` | 네트워크 요청 타임아웃(ms). OpenAI 호환 백엔드 기본 타임아웃에도 적용 |
-| `LLM_BACKEND` | `auto` | `auto`(Gemini 우선, 있으면 OpenAI 폴백), `gemini`, `openai` |
+| `LLM_BACKEND` | `auto` | `auto`(Gemini 우선, 설정에 따라 Luna 또는 일반 호환 API로 폴백), `gemini`, `openai` |
+| `OPENAI_FALLBACK_API_KEY` | - | `auto` 모드에서 무료 Gemini 실패 시 `gpt-6-luna`로 전환할 공식 OpenAI API 키 |
 | `OPENAI_API_KEY` | - | OpenAI / Groq / DeepSeek / OpenRouter API 키 (로컬 Ollama는 임의 문자열) |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI 호환 엔드포인트 (원격은 `https://`만 허용, `http://`는 `localhost`/`127.0.0.1`/`::1` 등 루프백만 허용) |
 | `OPENAI_MODEL` | `gpt-5.4-nano` | OpenAI 호환 모델명 (예: Groq `qwen/qwen3.8-27b`, DeepSeek `deepseek-chat`) |
@@ -78,6 +79,12 @@ python main.py
 > ⚠️ Gemini 무료 티어는 입력이 학습에 쓰일 수 있습니다. 개인정보 입력을 피하세요(미연시·만화 대사는 저위험).
 >
 > 🔒 OpenAI 호환 API 요청은 API 키·캡처 이미지·원문 보호를 위해 원격 `http://` 연결(루프백 주소 제외)과 HTTP 리다이렉트(3xx)를 차단합니다. 또한 `OPENAI_BASE_URL`에 인증정보(`user:pass@`), 쿼리(`?`), 프래그먼트(`#`)를 포함할 수 없습니다.
+
+### GPT-6 Luna 유료 폴백 (선택)
+
+`.env`에 `LLM_BACKEND=auto`, `GEMINI_API_KEY`, `OPENAI_FALLBACK_API_KEY`를 설정하고 앱을 재시작합니다. 무료 Gemini를 먼저 호출하고 할당량 초과나 일시 오류가 나면 원샷 번역과 단독 OCR이 쿨다운을 공유하며 Luna로 전환합니다. 쿨다운이 지나면 Gemini를 다시 시도합니다. Gemini 인증 오류로 전환한 경우에는 앱을 재시작할 때 Gemini를 다시 시도합니다.
+
+Luna 전용 키는 `https://api.openai.com/v1`의 `gpt-6-luna` 요청에만 사용합니다. 유료 Gemini 키를 함께 설정했으면 Luna가 우선합니다. 기존 경로로 돌아가려면 `OPENAI_FALLBACK_API_KEY`를 비우고 앱을 재시작합니다.
 
 ### Supabase 단어장 양방향 동기화 (선택)
 
