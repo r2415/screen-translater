@@ -91,7 +91,20 @@ def _env_int(name: str, default: int) -> int:
 
 
 # LLM 백엔드 선택: "auto" (기본: 설정된 키 자동 감지), "gemini", "openai"
-LLM_BACKEND = os.environ.get("LLM_BACKEND", "auto").strip().lower()
+def get_llm_backend() -> str:
+    preference = os.environ.get("LLM_BACKEND", "auto").strip().lower()
+    return preference if preference in ("gemini", "openai") else "auto"
+
+
+LLM_BACKEND = get_llm_backend()
+
+
+def get_luna_fallback_key(backend_pref: str) -> str:
+    """Luna is an opt-in fallback for automatic backend selection."""
+    if backend_pref != "auto":
+        return ""
+    return os.environ.get("OPENAI_FALLBACK_API_KEY", "").strip()
+
 
 # Google Gemini (최신 3.5 세대 Stable 초경량·최저가 멀티모달 모델)
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -106,11 +119,13 @@ FREE_KEY_COOLDOWN_SEC = _env_float("FREE_KEY_COOLDOWN_SEC", 60.0)
 
 # OpenAI 호환 API (OpenAI gpt-5.4-nano, Groq qwen/qwen3.8-27b, DeepSeek, Ollama 등)
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+OPENAI_API_BASE_URL = "https://api.openai.com/v1"
 OPENAI_BASE_URL = (
-    os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+    os.environ.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL).strip().rstrip("/")
 )
 DEFAULT_OPENAI_MODEL = "gpt-5.4-nano"
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip() or DEFAULT_OPENAI_MODEL
+LUNA_FALLBACK_MODEL = "gpt-6-luna"
 
 # 원샷(One-Shot) 모드: 캡처 1회 호출로 [원문 OCR + 한국어 번역 + 핵심 단어 풀이] 동시 추출
 ONE_SHOT_MODE = _env_bool("ONE_SHOT_MODE", True)
