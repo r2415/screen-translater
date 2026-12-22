@@ -373,7 +373,7 @@ class SegmentationAndSmallImageTests(unittest.TestCase):
 class SharedStateAndConsolidationTests(unittest.TestCase):
     def test_explainer_and_vision_share_gemini_key_cooldown_state(self) -> None:
         env = {
-            "LLM_BACKEND": "gemini",
+            "PAID_LLM_MODEL": "gemini-3.5-flash-lite",
             "GEMINI_API_KEY": "free-k",
             "GEMINI_API_KEY_PAID": "paid-k",
         }

@@ -1,16 +1,4 @@
-"""LLM 백엔드 — 원샷(One-Shot) 비전/텍스트 분석 + 단어 설명 + 문장 번역.
-
-특징:
-1. 최신 기본 모델: Gemini 3.5 Flash-Lite (`gemini-3.5-flash-lite`),
-   OpenAI 호환 기본 모델: `gpt-5.4-nano` (Groq `qwen/qwen3.8-27b`, DeepSeek, Ollama 지원).
-2. 원샷(One-Shot) 분석 (`analyze_image` / `analyze_text`):
-   단 1회 API 호출로 [일본어 원문 + 한국어 번역 + 문장 내 단어별 읽기·기본형·품사·한국어 뜻]을
-   구조화된 JSON 으로 받아 API 호출 횟수·비용·대기 시간을 대폭 절감.
-3. 이미지 경량화: WebP(Q85) + 최대 해상도 제한(1280px)으로 업로드 속도 향상 및 토큰 절약.
-4. 스마트 키 폴백 (`GeminiKeyFallback`):
-   무료키가 429(RPM 할당량 제한)나 일시 오류를 내면 쿨다운(기본 60초) 동안만 유료키를 쓰고,
-   쿨다운 후 자동으로 무료키로 복귀하여 유료 과금을 최소화 (인증 오류 401/403 은 영구 전환).
-"""
+"""Gemini, Claude Haiku, GPT-6 Luna를 이용한 화면 분석, 번역과 단어 설명."""
 
 from __future__ import annotations
 
@@ -39,12 +27,14 @@ from config import (
     DEFAULT_OPENAI_MODEL,
     FREE_KEY_COOLDOWN_SEC,
     GEMINI_TIMEOUT_MS,
-    LUNA_FALLBACK_MODEL,
+    HAIKU_MODEL,
+    HELIUM_MODEL,
+    LUNA_MODEL,
     OPENAI_API_BASE_URL,
     VISION_MAX_DIM,
     VISION_WEBP_QUALITY,
-    get_llm_backend,
-    get_luna_fallback_key,
+    get_gemini_models,
+    get_paid_llm,
 )
 from morph.tokenizer import (
     Morpheme,
@@ -356,13 +346,20 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(
             req.full_url,
             code,
-            f"HTTP redirect ({code}) is not allowed for OpenAI API requests",
+            f"HTTP redirect ({code}) is not allowed for API requests",
             headers,
             fp,
         )
 
 
 _OPENAI_URL_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _open_json_request(url: str, headers: dict, payload: dict, timeout: float):
+    headers = {"Content-Type": "application/json", "User-Agent": "screen-translater/2.0", **headers}
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    return _OPENAI_URL_OPENER.open(req, timeout=timeout)
 
 
 def _open_openai_request(
@@ -373,15 +370,9 @@ def _open_openai_request(
 ):
     """URL 검증 및 리다이렉트 차단을 적용한 OpenAI 호환 /chat/completions POST 요청."""
     validated_base = validate_openai_base_url(base_url)
-    url = f"{validated_base}/chat/completions"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-        "User-Agent": "screen-translater/2.0",
-    }
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    return _OPENAI_URL_OPENER.open(req, timeout=timeout)
+    return _open_json_request(
+        f"{validated_base}/chat/completions", {"Authorization": f"Bearer {api_key}"}, payload, timeout
+    )
 
 
 def post_openai_chat(
@@ -787,7 +778,7 @@ _VALIDATED_SCENE_PREFIX = "validated-scene:"
 
 
 class _CachedTextExplainer(Explainer):
-    """Gemini / OpenAI 호환 백엔드 공통 캐시·프롬프트·분석 로직."""
+    """LLM 백엔드 공통 캐시·프롬프트·분석 로직."""
 
     def __init__(self):
         self._text_cache = _LRUCache(256)
@@ -1013,6 +1004,10 @@ class _CachedTextExplainer(Explainer):
                 self._put_cached_text(f"exp:{m.surface}|{scene.sentence}", m.meaning)
 
 
+def _gemini_sampling(model: str) -> dict[str, float]:
+    return {} if model == HELIUM_MODEL else {"temperature": 0.2}
+
+
 class GeminiExplainer(_CachedTextExplainer):
     def __init__(
         self,
@@ -1029,16 +1024,8 @@ class GeminiExplainer(_CachedTextExplainer):
             api_key=api_key,
             http_options=types.HttpOptions(timeout=timeout_ms),
         )
-        self._model = (
-            model
-            or os.environ.get("GEMINI_MODEL", "").strip()
-            or DEFAULT_GEMINI_MODEL
-        )
-        self._vision_model = (
-            vision_model
-            or os.environ.get("GEMINI_VISION_MODEL", "").strip()
-            or self._model
-        )
+        self._model, default_vision = get_gemini_models(model)
+        self._vision_model = vision_model or default_vision
 
     def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str:
         if "_gen" in self.__dict__:
@@ -1063,7 +1050,7 @@ class GeminiExplainer(_CachedTextExplainer):
                 cfg = types.GenerateContentConfig(
                     response_mime_type="application/json",
                     system_instruction=SYSTEM_INSTRUCTION,
-                    temperature=0.2,
+                    **_gemini_sampling(target_model),
                 )
                 r = self._client.models.generate_content(
                     model=target_model, contents=contents, config=cfg
@@ -1081,7 +1068,7 @@ class GeminiExplainer(_CachedTextExplainer):
             return ""
         cfg = types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.2,
+            **_gemini_sampling(target_model),
         )
         r = self._client.models.generate_content(
             model=target_model, contents=contents, config=cfg
@@ -1140,7 +1127,7 @@ class GeminiExplainer(_CachedTextExplainer):
         cfg = types.GenerateContentConfig(
             response_mime_type="application/json",
             system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.2,
+            **_gemini_sampling(self._vision_model),
         )
         chunks: list[str] = []
         last_sent, last_trans = "", ""
@@ -1193,7 +1180,7 @@ class GeminiExplainer(_CachedTextExplainer):
 
 
 class OpenAICompatExplainer(_CachedTextExplainer):
-    """OpenAI 호환 API 백엔드 (gpt-5.4-nano, Groq qwen/qwen3.8-27b, DeepSeek, Ollama 등)."""
+    """OpenAI Chat Completions 백엔드."""
 
     def __init__(
         self,
@@ -1209,14 +1196,10 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         self._luna_fallback = luna_fallback
         if luna_fallback:
             self._base_url = OPENAI_API_BASE_URL
-            self._model = LUNA_FALLBACK_MODEL
+            self._model = LUNA_MODEL
         else:
-            self._base_url = validate_openai_base_url(
-                base_url or os.environ.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL)
-            )
-            self._model = (
-                model or os.environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
-            )
+            self._base_url = validate_openai_base_url(base_url or OPENAI_API_BASE_URL)
+            self._model = model or LUNA_MODEL
         self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
 
     def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str:
@@ -1398,6 +1381,145 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         return scene
 
 
+_HAIKU_SCENE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "sentence": {"type": "string"},
+        "translation": {"type": "string"},
+        "words": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {field: {"type": "string"} for field in ("s", "l", "r", "p", "m", "j")},
+                "required": ["s", "l", "r", "p", "m", "j"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["sentence", "translation", "words"],
+    "additionalProperties": False,
+}
+
+
+def request_haiku(
+    api_key: str,
+    prompt: str,
+    *,
+    image: tuple[bytes, str] | None = None,
+    system: str = "",
+    scene: bool = False,
+    on_text=None,
+    is_cancelled=None,
+) -> str:
+    """Claude Messages API로 텍스트 또는 이미지 요청을 전송한다."""
+    if is_cancelled is not None and is_cancelled():
+        return ""
+    content = [{"type": "text", "text": prompt}]
+    if image is not None:
+        image_bytes, mime_type = image
+        content.insert(0, {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": mime_type,
+                "data": base64.b64encode(image_bytes).decode("ascii"),
+            },
+        })
+    payload = {
+        "model": HAIKU_MODEL,
+        "max_tokens": 8192,
+        "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": content}],
+    }
+    if system:
+        payload["system"] = system
+    if scene:
+        payload["output_config"] = {"format": {"type": "json_schema", "schema": _HAIKU_SCENE_SCHEMA}}
+    if on_text is not None:
+        payload["stream"] = True
+    headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+    if is_cancelled is not None and is_cancelled():
+        return ""
+    with _open_json_request(
+        "https://api.anthropic.com/v1/messages", headers, payload, GEMINI_TIMEOUT_MS / 1000.0
+    ) as response:
+        if on_text is None:
+            result = json.load(response)
+            if result.get("stop_reason") != "end_turn" or (is_cancelled is not None and is_cancelled()):
+                return ""
+            return "".join(block["text"] for block in result["content"] if block["type"] == "text").strip()
+
+        raw = ""
+        stop_reason = None
+        for raw_line in response:
+            if is_cancelled is not None and is_cancelled():
+                return ""
+            if not raw_line.startswith(b"data:"):
+                continue
+            event = json.loads(raw_line[5:])
+            if event["type"] == "content_block_delta" and event["delta"]["type"] == "text_delta":
+                raw += event["delta"]["text"]
+                on_text(raw)
+            elif event["type"] == "message_delta":
+                stop_reason = event["delta"].get("stop_reason") or stop_reason
+            elif event["type"] == "message_stop":
+                return raw.strip() if stop_reason == "end_turn" else ""
+            elif event["type"] == "error":
+                raise RuntimeError("Claude 응답 스트림 오류")
+    return ""
+
+
+class HaikuExplainer(_CachedTextExplainer):
+    def __init__(self, api_key: str):
+        super().__init__()
+        self._api_key = api_key
+
+    def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str:
+        if json_mode:
+            prompt += "\n코드 블록과 부연 설명 없이 JSON 객체만 출력해."
+        return request_haiku(self._api_key, prompt, system=SYSTEM_INSTRUCTION, is_cancelled=is_cancelled)
+
+    def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
+        return self.analyze_image_stream(image, is_cancelled=is_cancelled)
+
+    def analyze_image_stream(self, image, on_partial=None, *, is_cancelled=None) -> SceneAnalysis:
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
+        img_bytes, mime_type = encode_image_for_vision(image)
+        if not img_bytes or (is_cancelled is not None and is_cancelled()):
+            return SceneAnalysis()
+        img_hash = hashlib.md5(img_bytes).hexdigest()
+        cached = self._lookup_cached_scene(img_hash)
+        if cached is not None:
+            return cached
+
+        last = ("", "")
+
+        def emit_partial(raw: str) -> None:
+            nonlocal last
+            sentence, translation = extract_partial_scene(raw)
+            partial = (sentence, strip_english_glosses(translation))
+            if any(partial) and partial != last:
+                last = partial
+                on_partial(*partial)
+
+        raw = request_haiku(
+            self._api_key,
+            ONE_SHOT_VISION_PROMPT,
+            image=(img_bytes, mime_type),
+            system=SYSTEM_INSTRUCTION,
+            scene=True,
+            on_text=emit_partial if on_partial is not None else None,
+            is_cancelled=is_cancelled,
+        )
+        if not raw or (is_cancelled is not None and is_cancelled()):
+            return SceneAnalysis()
+        scene = parse_scene_json(raw, require_sentence=True)
+        self._store_cached_scene(image, img_hash, scene)
+        self._warm_cache(scene)
+        return scene
+
+
 class _SharedKeyState:
     """여러 GeminiKeyFallback 인스턴스(Explainer / Vision OCR) 간 쿨다운·인증실패 상태 공유."""
 
@@ -1420,14 +1542,14 @@ class GeminiKeyFallback:
         cooldown_sec: float = FREE_KEY_COOLDOWN_SEC,
         shared_state: _SharedKeyState | None = None,
         *,
-        luna_fallback: bool = False,
+        paid_model: str | None = None,
     ):
         self._state = shared_state if shared_state is not None else _SharedKeyState()
         self._lock = self._state.lock
         self._free = free
         self._paid = paid
         self._cooldown_sec = max(0.0, float(cooldown_sec))
-        self._luna_fallback = luna_fallback
+        self._paid_model = paid_model
 
     @property
     def _free_blocked_until(self) -> float:
@@ -1478,8 +1600,8 @@ class GeminiKeyFallback:
                 or (can_fallback is not None and not can_fallback(e))
             ):
                 raise
-            if self._luna_fallback:
-                reason = _gemini_luna_fallback_reason(e)
+            if self._paid_model:
+                reason = _gemini_paid_fallback_reason(e)
                 if reason is None:
                     raise
                 auth_failure = reason == "auth"
@@ -1492,11 +1614,11 @@ class GeminiKeyFallback:
                     self._state.free_permanently_dead = True
                 else:
                     self._state.free_blocked_until = time.monotonic() + self._cooldown_sec
-                if self._luna_fallback:
+                if self._paid_model:
                     status = getattr(e, "code", None)
                     duration = "앱 재시작까지" if auth_failure else f"{self._cooldown_sec:g}초간"
                     print(
-                        f"Gemini → {LUNA_FALLBACK_MODEL} {duration} "
+                        f"Gemini → {self._paid_model} {duration} "
                         f"(reason={reason}, status={status if isinstance(status, int) else '-'})",
                         file=sys.stderr,
                     )
@@ -1523,14 +1645,14 @@ class GeminiFallbackExplainer(Explainer):
         cooldown_sec: float = FREE_KEY_COOLDOWN_SEC,
         shared_state: _SharedKeyState | None = None,
         *,
-        luna_fallback: bool = False,
+        paid_model: str | None = None,
     ):
         self._fb = GeminiKeyFallback(
             free,
             paid,
             cooldown_sec=cooldown_sec,
             shared_state=shared_state,
-            luna_fallback=luna_fallback,
+            paid_model=paid_model,
         )
         self._owned_persistent_cache: PersistentLLMCache | None = None
 
@@ -1611,7 +1733,7 @@ class GeminiFallbackExplainer(Explainer):
                 on_partial(sentence, translation)
 
             callback = (
-                _emit_partial if self._fb._luna_fallback and on_partial is not None else on_partial
+                _emit_partial if self._fb._paid_model and on_partial is not None else on_partial
             )
             if isinstance(b, Explainer):
                 return b.analyze_image_stream(
@@ -1649,8 +1771,8 @@ class GeminiFallbackExplainer(Explainer):
         return self._fb.run(
             lambda b: b.refine_words_batch(items),
             can_fallback=lambda e: (
-                _gemini_luna_fallback_reason(e) != "transient"
-                if self._fb._luna_fallback
+                _gemini_paid_fallback_reason(e) != "transient"
+                if self._fb._paid_model
                 else not _is_timeout_or_network_error(e)
             ),
         )
@@ -1687,7 +1809,7 @@ def _is_auth_error(e: Exception) -> bool:
 _TRANSIENT_HTTP_CODES = (408, 500, 502, 503, 504)
 
 
-def _gemini_luna_fallback_reason(error: Exception) -> str | None:
+def _gemini_paid_fallback_reason(error: Exception) -> str | None:
     code = getattr(error, "code", None)
     status = getattr(error, "status", None)
     if code in (401, 403) or status in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
@@ -1722,7 +1844,7 @@ def _gemini_luna_fallback_reason(error: Exception) -> str | None:
 
 def _is_timeout_or_network_error(e: Exception) -> bool:
     if isinstance(e, urllib.error.HTTPError):
-        return e.code in _TRANSIENT_HTTP_CODES
+        return e.code in _TRANSIENT_HTTP_CODES or e.code == 529  # Claude overloaded_error
     if isinstance(e, (TimeoutError, ConnectionError, urllib.error.URLError)):
         return True
     # Gemini SDK releases use either httpx or httpx2. Inspect the loaded transports
@@ -1741,51 +1863,62 @@ def _is_timeout_or_network_error(e: Exception) -> bool:
     )
 
 
+def build_gemini_route(make_gemini, make_haiku, make_openai, wrap):
+    """기존 백엔드 선택과 유료 모델 설정을 OCR 및 설명기에 같은 방식으로 적용한다."""
+    legacy = not os.environ.get("PAID_LLM_MODEL", "").strip()
+    preference = os.environ.get("LLM_BACKEND", "").strip().lower()
+
+    def compatible_openai():
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
+        base_url = os.environ.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL).strip()
+        model = os.environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
+        if key and base_url:
+            try:
+                return make_openai(key, base_url=base_url, model=model)
+            except ValueError as e:
+                print(f"OpenAI 호환 백엔드 초기화 실패 ({type(e).__name__})", file=sys.stderr)
+
+        return None
+
+    if legacy and preference == "openai":
+        client = compatible_openai()
+        if client is not None:
+            return client
+
+    def gemini(key: str, selected: str = ""):
+        if not key:
+            return None
+        try:
+            return make_gemini(key, model=selected) if selected else make_gemini(key)
+        except Exception as e:  # noqa: BLE001 — other configured providers can still work
+            print(f"Gemini 초기화 실패 ({type(e).__name__})", file=sys.stderr)
+            return None
+
+    free_model = os.environ.get("FREE_GEMINI_MODEL", "").strip().lower()
+    if free_model and free_model not in (DEFAULT_GEMINI_MODEL, HELIUM_MODEL):
+        print("FREE_GEMINI_MODEL 설정을 무시합니다. 지원하지 않는 모델입니다.", file=sys.stderr)
+        free_model = ""
+    free = gemini(os.environ.get("GEMINI_API_KEY", "").strip(), free_model)
+    model, key = get_paid_llm(has_free_gemini=free is not None)
+    factories = {
+        DEFAULT_GEMINI_MODEL: gemini,
+        HELIUM_MODEL: lambda key: gemini(key, HELIUM_MODEL),
+        HAIKU_MODEL: make_haiku,
+        LUNA_MODEL: lambda key: make_openai(key, luna_fallback=True),
+    }
+    paid = factories[model](key) if key else None
+    if free is not None and paid is not None:
+        return wrap(free, paid, shared_state=SHARED_GEMINI_KEY_STATE, paid_model=model)
+    if free is None and paid is None and legacy and preference not in ("gemini", "openai"):
+        return compatible_openai()
+    return free if free is not None else paid
+
+
 def build_explainer() -> Explainer | None:
-    """환경변수의 키로 Explainer 구성 (Gemini 우선 또는 LLM_BACKEND 설정에 따름)."""
-
-    def _make_gemini(key: str | None) -> GeminiExplainer | None:
-        if not key or not key.strip():
-            return None
-        try:
-            return GeminiExplainer(key.strip())
-        except Exception as e:  # noqa: BLE001 — missing or unusable SDKs allow backend fallback
-            print(f"Gemini 초기화 실패: {e}", file=sys.stderr)
-            return None
-
-    def _make_openai(key: str | None) -> OpenAICompatExplainer | None:
-        if not key or not key.strip():
-            return None
-        try:
-            return OpenAICompatExplainer(key.strip())
-        except ValueError as e:
-            print(f"OpenAI 호환 백엔드 초기화 실패: {e}", file=sys.stderr)
-            return None
-
-    backend_pref = get_llm_backend()
-    gemini_free = _make_gemini(os.environ.get("GEMINI_API_KEY"))
-    if gemini_free is not None and (luna_key := get_luna_fallback_key(backend_pref)):
-        return GeminiFallbackExplainer(
-            gemini_free,
-            OpenAICompatExplainer(luna_key, luna_fallback=True),
-            shared_state=SHARED_GEMINI_KEY_STATE,
-            luna_fallback=True,
-        )
-    gemini_paid = _make_gemini(os.environ.get("GEMINI_API_KEY_PAID"))
-    gemini_exp: Explainer | None = (
-        GeminiFallbackExplainer(
-            gemini_free, gemini_paid, shared_state=SHARED_GEMINI_KEY_STATE
-        )
-        if (gemini_free and gemini_paid)
-        else (gemini_free or gemini_paid)
+    """환경변수로 설명기를 구성한다."""
+    return build_gemini_route(
+        GeminiExplainer,
+        HaikuExplainer,
+        OpenAICompatExplainer,
+        GeminiFallbackExplainer,
     )
-    openai_exp = _make_openai(os.environ.get("OPENAI_API_KEY"))
-
-    if backend_pref == "openai":
-        return openai_exp or gemini_exp
-    if backend_pref == "gemini":
-        return gemini_exp or openai_exp
-
-    if gemini_exp and openai_exp:
-        return GeminiFallbackExplainer(gemini_exp, openai_exp)
-    return gemini_exp or openai_exp

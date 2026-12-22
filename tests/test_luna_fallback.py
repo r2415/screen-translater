@@ -15,6 +15,74 @@ from llm import backend
 from ocr import vision
 
 
+class TestGeminiModelSelection(unittest.TestCase):
+    def test_helium_free_and_paid_routes(self):
+        lite = "gemini-3.5-flash-lite"
+        helium = "gemini-helium"
+        for free, paid in (("", helium), (helium, lite), (helium, helium)):
+            env = {
+                "GEMINI_API_KEY": "free-key",
+                "GEMINI_API_KEY_PAID": "paid-key",
+                "FREE_GEMINI_MODEL": free,
+                "PAID_LLM_MODEL": paid,
+            }
+            with self.subTest(free=free, paid=paid), patch.dict(os.environ, env, clear=True):
+                with patch("google.genai.Client") as client:
+                    explainer = backend.build_explainer()._fb
+                    ocr = vision.build_vision_ocr()._fb
+                self.assertEqual([c.kwargs["api_key"] for c in client.call_args_list],
+                                 ["free-key", "paid-key"] * 2)
+                for text, image, expected in (
+                    (explainer._free, ocr._free, free or lite),
+                    (explainer._paid, ocr._paid, paid),
+                ):
+                    self.assertEqual((text._model, text._vision_model, image._model), (expected,) * 3)
+
+    def test_helium_requests(self):
+        env = {"GEMINI_API_KEY_PAID": "paid-key", "PAID_LLM_MODEL": "gemini-helium"}
+        with patch.dict(os.environ, env, clear=True), patch("google.genai.Client") as client:
+            explainer = backend.build_explainer()
+            ocr = vision.build_vision_ocr()
+        models = client.return_value.models
+        models.generate_content.side_effect = [Mock(text="번역"), Mock(text="[]"), Mock(text="猫")]
+        models.generate_content_stream.return_value = [Mock(text=SCENE)]
+        image = Image.new("RGB", (64, 64), "white")
+        self.assertEqual(explainer._gen("猫"), "번역")
+        explainer.refine_words_batch([("猫", "猫がいる")])
+        self.assertEqual(ocr.ocr(image), "猫")
+        with patch.object(explainer, "_lookup_cached_scene", return_value=None), patch.object(
+            explainer, "_store_cached_scene"
+        ):
+            self.assertEqual(explainer.analyze_image_stream(image).sentence, "猫がいる")
+        self.assertEqual(len(models.method_calls), 4)
+        for call in models.method_calls:
+            self.assertEqual(call.kwargs["model"], "gemini-helium")
+            if "config" in call.kwargs:
+                self.assertIsNone(call.kwargs["config"].temperature)
+
+    def test_legacy_gemini_models(self):
+        default = "gemini-3.5-flash-lite"
+        text = "gemini-3.8-flash"
+        vision_name = "gemini-3.7-flash"
+        for paid, override, expected in (
+            ("", vision_name, (text, vision_name, vision_name)),
+            ("", "", (text, text, text)),
+            (default, vision_name, (default, default, default)),
+        ):
+            env = {
+                "LLM_BACKEND": "gemini",
+                "PAID_LLM_MODEL": paid,
+                "GEMINI_API_KEY_PAID": "fake-key",
+                "GEMINI_MODEL": text,
+                "GEMINI_VISION_MODEL": override,
+            }
+            with self.subTest(paid=paid, override=override), patch.dict(os.environ, env, clear=True):
+                with patch("google.genai.Client"):
+                    explainer = backend.build_explainer()
+                    ocr = vision.build_vision_ocr()
+                self.assertEqual((explainer._model, explainer._vision_model, ocr._model), expected)
+
+
 class GeminiError(Exception):
     def __init__(self, code, *, details=None):
         super().__init__("synthetic Gemini failure")
@@ -37,15 +105,35 @@ def stream(*chunks, finish_reason="stop"):
     return io.BytesIO("".join(lines).encode("utf-8"))
 
 
+def haiku_message(text):
+    envelope = {"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}
+    return io.BytesIO(json.dumps(envelope).encode("utf-8"))
+
+
+def haiku_stream(*chunks, complete=True):
+    events = [
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": chunk}}
+        for chunk in chunks
+    ]
+    if complete:
+        events.extend([
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"},
+        ])
+    return io.BytesIO("".join(f"data: {json.dumps(event)}\n\n" for event in events).encode("utf-8"))
+
+
 SCENE = '{"sentence":"猫がいる","translation":"고양이가 있다","words":[]}'
 
 
 class TestLunaFallback(unittest.TestCase):
     def setUp(self):
         self.env = {
+            "PAID_LLM_MODEL": "",
             "LLM_BACKEND": "auto",
             "GEMINI_API_KEY": "free-key",
             "GEMINI_API_KEY_PAID": "gemini-paid-key",
+            "ANTHROPIC_API_KEY": " haiku-key ",
             "OPENAI_FALLBACK_API_KEY": " luna-key ",
             "OPENAI_API_KEY": "compat-key",
             "OPENAI_BASE_URL": "https://compat.example/v1",
@@ -54,7 +142,6 @@ class TestLunaFallback(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, self.env))
         self.state = backend._SharedKeyState()
         self.enterContext(patch.object(backend, "SHARED_GEMINI_KEY_STATE", self.state))
-        self.enterContext(patch.object(vision, "SHARED_GEMINI_KEY_STATE", self.state))
         self.free = Mock(spec=backend.Explainer)
         self.free_ocr = Mock(spec=vision.OcrEngine)
         self.make_explainer = self.enterContext(
@@ -76,41 +163,77 @@ class TestLunaFallback(unittest.TestCase):
         self.assertNotIn("temperature", payload)
         return payload
 
+    def test_auto_prefers_dedicated_luna_key(self):
+        with patch.dict(os.environ, {"OPENAI_BASE_URL": "https://api.openai.com/v1"}):
+            self.free.analyze_image_stream.side_effect = GeminiError(429)
+            self.opener.open.side_effect = [stream(SCENE), completion("cat")]
+            backend.build_explainer().analyze_image_stream(self.image, on_partial=Mock())
+            self.assertEqual(vision.build_vision_ocr().ocr(self.image), "cat")
+            self.payload(0)
+            self.payload(1)
+
+    def test_auto_preserves_paid_gemini(self):
+        for key in ("", "official-key"):
+            with self.subTest(key=key), patch.dict(os.environ, {
+                "GEMINI_API_KEY": "", "OPENAI_API_KEY": key,
+                "OPENAI_BASE_URL": "https://api.openai.com/v1", "OPENAI_FALLBACK_API_KEY": "",
+            }):
+                self.make_explainer.reset_mock()
+                self.make_ocr.reset_mock()
+                self.assertIs(backend.build_explainer(), self.free)
+                self.assertIs(vision.build_vision_ocr(), self.free_ocr)
+                self.make_explainer.assert_called_once_with("gemini-paid-key")
+                self.make_ocr.assert_called_once_with("gemini-paid-key")
+
     def test_factory_selection(self):
-        for build, make_gemini, matcher, compat_cls in (
+        for build, make_gemini, matcher, luna_cls, haiku_cls in (
             (
                 backend.build_explainer, self.make_explainer,
-                backend.GeminiFallbackExplainer, backend.OpenAICompatExplainer,
+                backend.GeminiFallbackExplainer, backend.OpenAICompatExplainer, backend.HaikuExplainer,
             ),
-            (vision.build_vision_ocr, self.make_ocr, vision.GeminiVisionFallbackOcr, vision.OpenAIVisionOcr),
+            (
+                vision.build_vision_ocr, self.make_ocr,
+                vision.GeminiVisionFallbackOcr, vision.OpenAIVisionOcr, vision.HaikuVisionOcr,
+            ),
         ):
             with self.subTest(factory=build.__name__):
                 make_gemini.reset_mock()
                 luna = build()
                 self.assertIsInstance(luna, matcher)
-                self.assertIsInstance(luna._fb._paid, compat_cls)
+                self.assertIsInstance(luna._fb._paid, luna_cls)
                 self.assertIs(luna._fb._state, self.state)
                 make_gemini.assert_called_once_with("free-key")
 
-                with patch.dict(os.environ, {"LLM_BACKEND": "openai"}):
-                    compat = build()
-                    self.assertIsInstance(compat, compat_cls)
-                    self.assertEqual(compat._api_key, "compat-key")
-                    self.assertEqual(compat._model, "compat-model")
-                    self.assertEqual(compat._base_url, "https://compat.example/v1")
+                with patch.dict(os.environ, {"PAID_LLM_MODEL": "gemini-3.5-flash-lite"}):
+                    make_gemini.reset_mock()
+                    self.assertIsInstance(build(), matcher)
+                    self.assertEqual([call.args for call in make_gemini.call_args_list], [
+                        ("free-key",), ("gemini-paid-key",),
+                    ])
 
-                with patch.dict(os.environ, {"LLM_BACKEND": "gemini"}):
-                    legacy = build()
-                    self.assertIsInstance(legacy, matcher)
-                    self.assertNotIsInstance(legacy._fb._paid, compat_cls)
+                with patch.dict(os.environ, {"PAID_LLM_MODEL": "claude-haiku-5-5",
+                                             "LLM_BACKEND": "openai"}):
+                    haiku = build()
+                    self.assertIsInstance(haiku._fb._paid, haiku_cls)
+                    self.assertEqual(haiku._fb._paid._api_key, "haiku-key")
+                    with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+                        self.assertIsInstance(build(), haiku_cls)
 
                 with patch.dict(os.environ, {"OPENAI_FALLBACK_API_KEY": "  "}):
-                    legacy = build()
-                    self.assertIsInstance(legacy._fb._free, matcher)
-                    self.assertEqual(legacy._fb._paid._api_key, "compat-key")
+                    make_gemini.reset_mock()
+                    self.assertIsInstance(build(), matcher)
+                    self.assertEqual([call.args for call in make_gemini.call_args_list], [
+                        ("free-key",), ("gemini-paid-key",),
+                    ])
 
-                with patch.dict(os.environ, {"GEMINI_API_KEY": "", "GEMINI_API_KEY_PAID": ""}):
-                    self.assertEqual(build()._api_key, "compat-key")
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "", "OPENAI_BASE_URL": "",
+                                             "GEMINI_API_KEY_PAID": "",
+                                             "OPENAI_API_KEY": " official-key "}):
+                    direct = build()
+                    self.assertIsInstance(direct, luna_cls)
+                    self.assertEqual(direct._api_key, "official-key")
+                    self.assertEqual(direct._model, "gpt-6-luna")
+                    self.assertEqual(direct._base_url, "https://api.openai.com/v1")
 
                 def make_without_free(key):
                     if key == "free-key":
@@ -118,16 +241,180 @@ class TestLunaFallback(unittest.TestCase):
                     return self.free
 
                 with patch.object(make_gemini, "side_effect", make_without_free):
-                    old_path = build()
-                    self.assertIsInstance(old_path, matcher)
-                    self.assertEqual(old_path._fb._paid._api_key, "compat-key")
+                    self.assertIs(build(), self.free)
+                    make_gemini.assert_called_with("gemini-paid-key")
         self.opener.open.assert_not_called()
 
-    def test_blank_backend_uses_luna_in_both_factories(self):
+    def test_blank_model_uses_luna_in_both_factories(self):
         for value in ("", "  "):
-            with self.subTest(value=value), patch.dict(os.environ, {"LLM_BACKEND": value}):
-                self.assertTrue(backend.build_explainer()._fb._luna_fallback)
-                self.assertTrue(vision.build_vision_ocr()._fb._luna_fallback)
+            with self.subTest(value=value), patch.dict(os.environ, {"PAID_LLM_MODEL": value}):
+                self.assertEqual(backend.build_explainer()._fb._paid_model, "gpt-6-luna")
+                self.assertEqual(vision.build_vision_ocr()._fb._paid_model, "gpt-6-luna")
+
+    def test_auto_uses_loopback_without_gemini(self):
+        with patch.dict(os.environ, {
+            "GEMINI_API_KEY": "", "GEMINI_API_KEY_PAID": "", "OPENAI_FALLBACK_API_KEY": "",
+            "OPENAI_BASE_URL": "http://localhost:11434/v1/", "OPENAI_MODEL": "local-model",
+        }):
+            self.opener.open.side_effect = [stream(SCENE), completion("cat")]
+            backend.build_explainer().analyze_image_stream(self.image, on_partial=Mock())
+            self.assertEqual(vision.build_vision_ocr().ocr(self.image), "cat")
+            self.assertEqual(self.opener.open.call_count, 2)
+            for call in self.opener.open.call_args_list:
+                request = call.args[0]
+                self.assertEqual(request.full_url, "http://localhost:11434/v1/chat/completions")
+                self.assertEqual(request.get_header("Authorization"), "Bearer compat-key")
+                self.assertEqual(json.loads(request.data)["model"], "local-model")
+
+    def test_legacy_openai_selection_keeps_both_capture_requests_on_loopback(self):
+        env = {"LLM_BACKEND": " OpenAI ", "PAID_LLM_MODEL": " ",
+               "OPENAI_BASE_URL": "http://127.0.0.1:11434/v1/"}
+        self.free.analyze_image_stream.return_value = backend.parse_scene_json(SCENE)
+        self.free_ocr.ocr.return_value = "猫がいる"
+        self.opener.open.side_effect = [stream(SCENE), completion("猫がいる")]
+
+        with patch.dict(os.environ, env):
+            explainer = backend.build_explainer()
+            ocr = vision.build_vision_ocr()
+            scene = explainer.analyze_image_stream(self.image, on_partial=Mock())
+            self.assertEqual(scene.sentence, "猫がいる")
+            self.assertEqual(ocr.ocr(self.image), "猫がいる")
+
+        self.assertEqual(self.opener.open.call_count, 2)
+        for call in self.opener.open.call_args_list:
+            request = call.args[0]
+            self.assertEqual(request.full_url, "http://127.0.0.1:11434/v1/chat/completions")
+            self.assertEqual(request.get_header("Authorization"), "Bearer compat-key")
+            payload = json.loads(request.data)
+            self.assertEqual(payload["model"], "compat-model")
+            self.assertEqual(payload["messages"][-1]["content"][-1]["type"], "image_url")
+        self.free.analyze_image_stream.assert_not_called()
+        self.free_ocr.ocr.assert_not_called()
+
+    def test_legacy_fallback_key_alone_requires_explicit_luna_for_capture(self):
+        env = {
+            "PAID_LLM_MODEL": "",
+            "GEMINI_API_KEY": "",
+            "GEMINI_API_KEY_PAID": "",
+            "ANTHROPIC_API_KEY": "",
+            "OPENAI_API_KEY": "",
+            "OPENAI_BASE_URL": "",
+        }
+        self.opener.open.side_effect = [stream(SCENE), completion("猫がいる")]
+
+        with patch.dict(os.environ, env):
+            explainer = backend.build_explainer()
+            ocr = vision.build_vision_ocr()
+            if explainer is not None:
+                explainer.analyze_image_stream(self.image, on_partial=Mock())
+            if ocr is not None:
+                ocr.ocr(self.image)
+
+            self.opener.open.assert_not_called()
+            self.assertIsNone(explainer)
+            self.assertIsNone(ocr)
+
+            with patch.dict(os.environ, {"PAID_LLM_MODEL": "gpt-6-luna"}):
+                explainer = backend.build_explainer()
+                ocr = vision.build_vision_ocr()
+                scene = explainer.analyze_image_stream(self.image, on_partial=Mock())
+                self.assertEqual(scene.sentence, "猫がいる")
+                self.assertEqual(ocr.ocr(self.image), "猫がいる")
+
+        self.assertEqual(self.opener.open.call_count, 2)
+        self.payload(0)
+        self.payload(1)
+
+    def test_legacy_gemini_selection_blocks_implicit_luna_after_quota_failure(self):
+        env = {"LLM_BACKEND": " Gemini ", "PAID_LLM_MODEL": " ", "GEMINI_API_KEY_PAID": ""}
+        self.free.analyze_image_stream.side_effect = GeminiError(429)
+        self.free_ocr.ocr.side_effect = GeminiError(429)
+        self.opener.open.side_effect = [stream(SCENE), completion("cat")]
+
+        with patch.dict(os.environ, env):
+            explainer = backend.build_explainer()
+            ocr = vision.build_vision_ocr()
+
+        with self.subTest(operation="one-shot"), self.assertRaises(GeminiError):
+            explainer.analyze_image_stream(self.image, on_partial=Mock())
+        with self.subTest(operation="OCR"), self.assertRaises(GeminiError):
+            ocr.ocr(self.image)
+        self.opener.open.assert_not_called()
+
+    def test_explicit_paid_model_takes_precedence_over_legacy_gemini_selection(self):
+        with patch.dict(os.environ, {"LLM_BACKEND": "gemini", "PAID_LLM_MODEL": "gpt-6-luna"}):
+            explainer = backend.build_explainer()
+            ocr = vision.build_vision_ocr()
+
+        self.free.analyze_image_stream.side_effect = GeminiError(429)
+        self.opener.open.side_effect = [stream(SCENE), completion("cat")]
+        self.assertTrue(explainer.analyze_image_stream(self.image, on_partial=Mock()).sentence)
+        self.assertEqual(ocr.ocr(self.image), "cat")
+        self.assertEqual(self.opener.open.call_count, 2)
+        self.payload(0)
+        self.payload(1)
+
+    def test_haiku_fallback_uses_messages_for_stream_ocr_and_refinement(self):
+        with patch.dict(os.environ, {"PAID_LLM_MODEL": "claude-haiku-5-5"}):
+            explainer = backend.build_explainer()
+            ocr = vision.build_vision_ocr()
+        self.free.analyze_image_stream.side_effect = GeminiError(429)
+        self.opener.open.side_effect = [
+            haiku_stream('{"sentence":"猫がいる",', '"translation":"고양이가 있다","words":[]}'),
+            haiku_message("猫がいる"),
+            haiku_message('{"猫":{"jlpt":"N5","meaning":"고양이"}}'),
+        ]
+        partial = Mock()
+        scene = explainer.analyze_image_stream(self.image, on_partial=partial)
+        self.assertEqual(scene.translation, "고양이가 있다")
+        partial.assert_any_call("猫がいる", "")
+        partial.assert_called_with("猫がいる", "고양이가 있다")
+        self.assertEqual(explainer.analyze_image(self.image), scene)
+        self.assertEqual(ocr.ocr(self.image), "猫がいる")
+        self.free_ocr.ocr.assert_not_called()
+        self.assertEqual(explainer.refine_words_batch([("猫", "猫がいる")])["猫"].jlpt, "N5")
+
+        payloads = []
+        for call in self.opener.open.call_args_list:
+            request = call.args[0]
+            self.assertEqual(request.full_url, "https://api.anthropic.com/v1/messages")
+            self.assertEqual(request.get_header("X-api-key"), "haiku-key")
+            self.assertEqual(request.get_header("Anthropic-version"), "2023-06-01")
+            self.assertIsNone(request.get_header("Authorization"))
+            payloads.append(json.loads(request.data))
+        self.assertEqual([payload["model"] for payload in payloads], ["claude-haiku-5-5"] * 3)
+        self.assertTrue(payloads[0]["stream"])
+        self.assertEqual(payloads[0]["output_config"]["format"]["type"], "json_schema")
+        for payload in payloads[:2]:
+            image = payload["messages"][0]["content"][0]
+            self.assertEqual(image["type"], "image")
+            self.assertEqual(image["source"]["media_type"], "image/webp")
+        self.assertNotIn("output_config", payloads[2])
+
+    def test_haiku_overload_stops_batch_refinement(self):
+        explainer = backend.HaikuExplainer("haiku-key")
+        for code in (503, 529):
+            with self.subTest(code=code):
+                error = urllib.error.HTTPError("mock", code, "busy", {}, None)
+                self.opener.open.side_effect = error
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    explainer.refine_words_batch([("猫", "猫がいる")])
+                self.assertEqual(raised.exception.code, code)
+
+    def test_haiku_cancelled_and_truncated_streams_are_not_cached(self):
+        explainer = backend.HaikuExplainer("haiku-key")
+        truncated = haiku_stream(SCENE, complete=False)
+        cancelled = haiku_stream(SCENE)
+        self.opener.open.side_effect = [truncated, cancelled, haiku_stream(SCENE)]
+        self.assertEqual(explainer.analyze_image_stream(self.image, on_partial=Mock()).sentence, "")
+        partial = Mock()
+        self.assertEqual(explainer.analyze_image_stream(
+            self.image, on_partial=partial, is_cancelled=lambda: partial.called
+        ).sentence, "")
+        self.assertTrue(truncated.closed)
+        self.assertTrue(cancelled.closed)
+        self.assertEqual(explainer.analyze_image_stream(self.image, on_partial=Mock()).sentence, "猫がいる")
+        self.assertEqual(self.opener.open.call_count, 3)
 
     def test_free_quota_shares_cooldown_with_ocr_and_expires(self):
         explainer = backend.build_explainer()

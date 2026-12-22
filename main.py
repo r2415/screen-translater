@@ -2,7 +2,7 @@
 
 동작 흐름:
     핫키(Alt+C) → 화면 영역 드래그 캡처
-    → [원샷 모드] 비전 LLM(gemini-3.5-flash-lite 등) 단 1회 호출로
+    → [원샷 모드] 설정된 비전 LLM을 한 번 호출해
        (원문 전사 + 한국어 번역 + 단어별 읽기·기본형·품사·문맥뜻) 동시 추출
     → [폴백 모드] 실패/오프라인 시 manga-ocr + fugashi 활용형 병합 토크나이저 + 오프라인 사전
     → 반투명 FlowLayout 오버레이에 즉시 표시 (단어장 추가 및 SRS 복습 연동)
@@ -736,7 +736,7 @@ def main() -> int:
         app.setQuitOnLastWindowClosed(False)  # 오버레이 닫아도 앱 유지
         app.setFont(QFont("Yu Gothic UI", 10))
 
-        # 비전 키 있으면 Gemini 비전 주력(+manga-ocr 지연 폴백), 없으면 manga-ocr 단독
+        # 비전 키가 있으면 설정된 LLM을 사용하고, OCR 실패 시 manga-ocr을 지연 로드
         ocr = build_ocr()
 
         # 오프라인 사전 (JMdict + KANJIDIC2 + 내장 한국어 한자 훈음 테이블)
@@ -753,7 +753,7 @@ def main() -> int:
                 "(한자 음독/훈독 생략, 내장 한국어 훈음만 사용)"
             )
 
-        # LLM 백엔드 (Gemini 3.5 Flash-Lite / OpenAI 호환) + SQLite 영속 캐시 연결
+        # LLM 설명기 및 SQLite 영속 캐시 연결
         explainer = build_explainer()
         if explainer is not None and hasattr(explainer, "enable_persistent_cache"):
             try:

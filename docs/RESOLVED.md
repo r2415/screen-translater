@@ -1,5 +1,20 @@
 # 해결 기록
 
+- [x] **ST-060 · P3 · 기존 Gemini 텍스트·비전 모델 지정이 조용히 무시됨** (`8325c67..working tree`, [llm/backend.py:1021](../llm/backend.py#L1021), [ocr/vision.py:55](../ocr/vision.py#L55)). 유료 모델이 비어 있고 LLM_BACKEND=gemini일 때 두 생성자가 기존 환경 변수를 무시했다. [config.py](../config.py)의 get_gemini_models로 텍스트와 비전 선택을 통일했다. test_legacy_gemini_models에서 수정 전 두 경우의 실패를 재현하고 수정 후 텍스트 3.8 Flash와 원샷·단독 OCR 3.7 Flash 선택, 비전 미지정 시 텍스트 모델 사용, 명시적 유료 모델 우선 적용을 확인했다. 관련 테스트 39개와 Ruff 통과.
+
+- [x] **ST-056 · P2 · Claude 과부하 응답을 단어장 정제 결과 없음으로 처리함** (`8325c67..working tree`, [llm/backend.py:1839](../llm/backend.py#L1839), [review/view.py:828](../review/view.py#L828)). Claude 일괄 정제에서 HTTP 529가 빈 결과로 처리돼 남은 묶음에도 요청을 보내고 실패한 단어를 자동 정제에서 제외했다. 529를 일시적 HTTP 오류로 분류해 기존 중단 경로로 전달한다. test_haiku_overload_stops_batch_refinement에서 수정 전 529 실패와 수정 후 503·529 예외 전파를 확인했다. 관련 테스트 32개와 Ruff 통과.
+
+- [x] **ST-059 · P2 · 기존 자동 모드에서 Ollama 등 OpenAI 호환 서버를 사용하지 않음** (`8325c67..working tree`, [llm/backend.py:1862](../llm/backend.py#L1862), [config.py:127](../config.py#L127)). 자동 모드에서 Gemini 키 없이 로컬 호환 주소와 키를 지정하면 두 팩토리가 None을 반환했다. 기존 자동 모드에서 사용할 클라이언트가 없으면 검증된 호환 서버 설정을 적용한다. test_auto_uses_loopback_without_gemini에서 원샷과 단독 OCR의 루프백 요청 두 건과 키·모델을 확인했다. 관련 테스트 19개와 Ruff 통과.
+
+- [x] **ST-055 · P2 · 기존 Luna 폴백이 전용 키 대신 일반 OpenAI 키를 사용함** (`8325c67..working tree`, [config.py:114](../config.py#L114)). 무료 Gemini와 공식 OpenAI 키 두 개를 함께 설정하면 일반 키가 전용 키보다 먼저 선택됐다. 기존 자동 모드에서 전용 키를 우선 반환한다. test_auto_prefers_dedicated_luna_key에서 모의 429 이후 원샷과 단독 OCR의 인증 헤더를 검증했다. 관련 테스트 18개와 Ruff 통과.
+
+- [x] **ST-054 · P2 · 기존 유료 Gemini 전용 설정에서 OCR·번역·AI 정제가 비활성화됨** (`8325c67..working tree`, [config.py:111](../config.py#L111), [llm/backend.py:1892](../llm/backend.py#L1892)). 자동 모드가 유료 Gemini 키를 건너뛰어 단독 설정에서는 두 팩토리가 None을 반환하고 일반 OpenAI 키가 있으면 Luna가 선택됐다. 무료 Gemini와 전용 Luna 키 조합이 아닌 경우 기존 유료 Gemini를 우선한다. test_auto_preserves_paid_gemini에서 두 조건의 실패와 수정 후 통과를 확인했다. 관련 테스트 17개와 Ruff 통과.
+
+- [x] **ST-057 · P1 · 로컬 OpenAI 호환 설정에서 캡처가 무료 Gemini로 전송됨** (`8325c67..working tree`, [공통 라우팅](../llm/backend.py#L1860), [비전 OCR](../ocr/vision.py#L169)). `PAID_LLM_MODEL`을 비우고 `LLM_BACKEND=openai`, 로컬 `OPENAI_BASE_URL`, 무료 Gemini 키를 설정하면 원샷과 단독 OCR 요청이 Google로 향했습니다. 유료 모델 도입 후 공통 팩토리가 무료 Gemini를 먼저 선택하면서 기존 OpenAI 호환 설정을 건너뛴 것이 원인이었습니다. 새 모델을 지정할 때까지 기존 호환 서버 주소, 키, 모델을 우선 적용합니다. 가짜 키와 모의 응답을 사용한 `test_legacy_openai_selection_keeps_both_capture_requests_on_loopback`에서 수정 전 두 경로가 Gemini를 사용했고, 수정 후 두 이미지 요청이 모두 루프백으로 향했습니다. 관련 테스트 15개와 서브테스트 18개, 변경 Python 파일의 Ruff 검사가 통과했습니다.
+
+- [x] **ST-058 · P1 · 기존 Luna 폴백 전용 키만 남아 있어도 캡처를 OpenAI에 전송함** (`8325c67..working tree`, [키 선택](../config.py#L105), [공통 라우팅](../llm/backend.py#L1860)). `PAID_LLM_MODEL`과 무료 Gemini 키를 비우고 `OPENAI_FALLBACK_API_KEY`만 설정한 환경에서, 공통 팩토리가 기존 폴백 전용 키를 Luna 기본 경로의 키로 사용했습니다. 이제 Luna를 명시적으로 선택했거나 무료 Gemini 클라이언트가 구성된 경우에만 이 키를 사용합니다. 가짜 키와 모의 응답을 사용한 `test_legacy_fallback_key_alone_requires_explicit_luna_for_capture`에서 수정 전 공식 OpenAI 엔드포인트로 향하는 이미지 요청 2건, 수정 후 0건을 확인했습니다. Luna를 명시적으로 선택하면 원샷과 단독 OCR 모두 OpenAI를 사용하는 것도 확인했습니다. 관련 테스트 34개와 서브테스트 18개, 변경 Python 파일의 Ruff 검사가 통과했습니다.
+  - ST-057과 ST-058 수정 후 전체 pytest 261개와 서브테스트 92개가 통과했습니다.
+
 - [x] **ST-041 · P2 · 다중 기기 동기화에서 AI 정제 허용과 정제 결과가 예전 설명으로 되돌아감** (`390c394..0f18fe0`, [단어장 병합](../review/store.py#L493), [편집 창](../review/view.py#L180), [Supabase 스키마](../supabase/schema.sql))
   - 두 기기에서 공유하던 수동 설명을 A에서 AI 정제 허용으로 전환한 뒤, B에서 별표나 복습만 바꿔도 병합 시 B의 오래된 수동 설명이 우선해 서버까지 덮어썼습니다.
   - 수동 설명 저장과 AI 정제 허용 시각을 `refine_policy_updated_at`으로 기록합니다. 설명, 보호 상태, 선택 시각은 최신 사용자 선택에서 가져옵니다. 시각이 같거나 양쪽 모두 시각을 기록하지 않은 경우에는 기존 보호 규칙을 적용합니다. 읽기·예문만 편집할 때는 설명을 다시 저장하지 않습니다.
@@ -217,3 +232,5 @@
 - Windows에서 임시 단어 3개로 Computer Use를 통해 수정 전과 두 차례 수정 후의 화면을 비교했다. N1 결과 없음, N4 카드 복귀, 수정 취소, 빈칸 문제와 정답 전환을 확인했다. pytest 238건과 하위 테스트 62건, 변경 파일 Ruff 검사 통과.
 
 - [x] **ST-052 · P3 · 빈 LLM_BACKEND에서 Luna 폴백 누락** (기준 `1cd39e6`, 대상 Luna 폴백 기능 커밋, [config.py](../config.py), [llm/backend.py](../llm/backend.py), [ocr/vision.py](../ocr/vision.py)). 무료 Gemini와 Luna 전용 키가 구성된 상태에서 빈 값이나 공백이 자동 모드로 처리됐지만 Luna 선택 조건은 이를 인식하지 못했다. 두 팩토리가 공통으로 백엔드 값을 정규화하도록 수정했다. 빈 값과 공백에서 양쪽 팩토리가 Luna를 선택하는 회귀 테스트를 추가했고 전체 테스트 255개와 서브테스트 90개가 통과했다.
+
+- [x] **ST-053 · P1 · 기존 Gemini 고정 설정을 무시해 캡처를 OpenAI로 전송함** (`8325c67..working tree`, [config.py:104](../config.py#L104), [공통 라우팅](../llm/backend.py#L1859), [회귀 테스트](../tests/test_luna_fallback.py#L160)). `PAID_LLM_MODEL` 없이 `LLM_BACKEND=gemini`, `GEMINI_API_KEY`, `OPENAI_FALLBACK_API_KEY`를 구성하면, 기본 모델 Luna가 기존 설정을 덮어써 무료 Gemini 429 이후 원샷과 단독 OCR이 캡처를 OpenAI로 보냈습니다. 새 모델이 비어 있으면 기존 Gemini 선택을 유지하고, 새 모델을 지정하면 해당 선택을 적용합니다. 가짜 키와 모의 429를 사용한 회귀 테스트에서 수정 전 OpenAI 요청 두 건과 수정 후 요청이 없는 것을 확인했습니다. Luna를 명시적으로 선택하면 두 경로 모두 OpenAI를 사용하는 것도 확인했습니다. 전체 pytest 259개, 서브테스트 92개, 변경한 Python 파일의 Ruff 검사를 통과했습니다.
