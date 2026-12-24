@@ -407,6 +407,7 @@ def post_openai_chat(
 
 LUNA_SCENE_MAX_COMPLETION_TOKENS = 4096
 LUNA_TEXT_MAX_COMPLETION_TOKENS = 2048
+LUNA_REFINE_MAX_COMPLETION_TOKENS = 8192
 
 LUNA_SCENE_RESPONSE_FORMAT: dict[str, object] = {
     "type": "json_schema",
@@ -902,6 +903,7 @@ class _CachedTextExplainer(Explainer):
         json_mode: bool = False,
         *,
         is_cancelled=None,
+        max_completion_tokens: int | None = None,
         response_format: dict | None = None,
     ) -> str: ...
 
@@ -1031,7 +1033,14 @@ class _CachedTextExplainer(Explainer):
             return {}
         prompt = VOCAB_REFINE_PROMPT.format(items="\n".join(lines))
         try:
-            raw = self._call_text_llm(prompt, json_mode=True)
+            if "_call_text_llm" in self.__dict__:
+                raw = self._call_text_llm(prompt, json_mode=True)
+            else:
+                raw = self._call_text_llm(
+                    prompt,
+                    json_mode=True,
+                    max_completion_tokens=LUNA_REFINE_MAX_COMPLETION_TOKENS,
+                )
             return parse_refine_json(raw)
         except Exception as e:
             if _is_quota_error(e) or _is_auth_error(e) or _is_timeout_or_network_error(e):
@@ -1110,6 +1119,7 @@ class GeminiExplainer(_CachedTextExplainer):
         json_mode: bool = False,
         *,
         is_cancelled=None,
+        max_completion_tokens: int | None = None,
         response_format: dict | None = None,
     ) -> str:
         if "_gen" in self.__dict__:
@@ -1296,6 +1306,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         json_mode: bool = False,
         *,
         is_cancelled=None,
+        max_completion_tokens: int | None = None,
         response_format: dict | None = None,
     ) -> str:
         messages = [
@@ -1308,6 +1319,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             messages,
             json_mode=json_mode,
             is_cancelled=is_cancelled,
+            max_completion_tokens=max_completion_tokens,
             response_format=response_format,
         )
 

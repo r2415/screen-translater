@@ -266,13 +266,38 @@ class TestLunaFallback(unittest.TestCase):
         self.opener.open.return_value = completion('{"猫":{"jlpt":"N5","meaning":"고양이"}}')
         refined = explainer.refine_words_batch(items)
         self.assertEqual(refined["猫"].jlpt, "N5")
+        self.assertEqual(backend.LUNA_REFINE_MAX_COMPLETION_TOKENS, 8192)
         self.assertEqual(
             self.payload(
                 expected_temperature=0.2,
-                expected_max_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
+                expected_max_tokens=backend.LUNA_REFINE_MAX_COMPLETION_TOKENS,
             )["response_format"],
             {"type": "json_object"},
         )
+
+    def test_compat_provider_refinement_omits_luna_max_completion_tokens(self):
+        compat = backend.OpenAICompatExplainer(
+            api_key="compat-key",
+            base_url="https://compat.example/v1",
+            model="compat-model",
+            luna_fallback=False,
+        )
+        self.opener.open.return_value = completion('{"猫":{"jlpt":"N5","meaning":"고양이"}}')
+        refined = compat.refine_words_batch([("猫", "猫がいる")])
+        self.assertEqual(refined["猫"].jlpt, "N5")
+        payload = json.loads(self.opener.open.call_args.args[0].data)
+        self.assertEqual(payload["model"], "compat-model")
+        self.assertNotIn("reasoning_effort", payload)
+        self.assertNotIn("max_completion_tokens", payload)
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+
+    def test_refinement_preserves_two_arg_call_text_llm_mock(self):
+        explainer = backend.OpenAICompatExplainer(api_key="luna-key", luna_fallback=True)
+        explainer._call_text_llm = (
+            lambda prompt, json_mode=False: '{"猫":{"jlpt":"N5","meaning":"고양이"}}'
+        )
+        refined = explainer.refine_words_batch([("猫", "猫がいる")])
+        self.assertEqual(refined["猫"].jlpt, "N5")
 
     def test_cancelled_capture_never_starts_luna(self):
         explainer = backend.build_explainer()
