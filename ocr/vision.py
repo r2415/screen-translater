@@ -23,6 +23,7 @@ from config import (
     get_luna_fallback_key,
 )
 from llm.backend import (
+    LUNA_TEXT_MAX_COMPLETION_TOKENS,
     SHARED_GEMINI_KEY_STATE,
     GeminiKeyFallback,
     encode_image_for_vision,
@@ -128,6 +129,7 @@ class OpenAIVisionOcr(OcrEngine):
             ],
             temperature=0.0,
             luna_fallback=self._luna_fallback,
+            max_completion_tokens=LUNA_TEXT_MAX_COMPLETION_TOKENS,
         )
         if self._luna_fallback:
             if is_cancelled is not None and is_cancelled():

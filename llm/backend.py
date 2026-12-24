@@ -405,12 +405,27 @@ def post_openai_chat(
     return (msg.get("content") or "").strip()
 
 
+LUNA_SCENE_MAX_COMPLETION_TOKENS = 4096
+LUNA_TEXT_MAX_COMPLETION_TOKENS = 2048
+
+
 def openai_chat_payload(
-    model: str, messages: list[dict], *, temperature: float, luna_fallback: bool
+    model: str,
+    messages: list[dict],
+    *,
+    temperature: float,
+    luna_fallback: bool,
+    max_completion_tokens: int | None = None,
 ) -> dict:
-    payload = {"model": model, "messages": messages,"temperature":temperature}
+    payload: dict[str, object] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+    }
     if luna_fallback:
         payload["reasoning_effort"] = "none"
+        if max_completion_tokens is not None:
+            payload["max_completion_tokens"] = max_completion_tokens
     return payload
 
 
@@ -1232,11 +1247,21 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         json_mode: bool = False,
         *,
         is_cancelled=None,
+        max_completion_tokens: int | None = None,
     ) -> str:
         if is_cancelled is not None and is_cancelled():
             return ""
+        limit = (
+            max_completion_tokens
+            if max_completion_tokens is not None
+            else (LUNA_SCENE_MAX_COMPLETION_TOKENS if json_mode else LUNA_TEXT_MAX_COMPLETION_TOKENS)
+        )
         payload = openai_chat_payload(
-            self._model, messages, temperature=0.2, luna_fallback=self._luna_fallback
+            self._model,
+            messages,
+            temperature=0.2,
+            luna_fallback=self._luna_fallback,
+            max_completion_tokens=limit,
         )
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
@@ -1324,6 +1349,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             ],
             temperature=0.2,
             luna_fallback=self._luna_fallback,
+            max_completion_tokens=LUNA_SCENE_MAX_COMPLETION_TOKENS,
         )
         payload.update(stream=True, response_format={"type": "json_object"})
         chunks: list[str] = []

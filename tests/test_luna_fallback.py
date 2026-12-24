@@ -66,15 +66,43 @@ class TestLunaFallback(unittest.TestCase):
         self.opener = self.enterContext(patch.object(backend, "_OPENAI_URL_OPENER"))
         self.image = Image.new("RGB", (32, 32), "white")
 
-    def payload(self, call=-1):
+    def payload(self, call=-1, *, expected_temperature=None, expected_max_tokens=None):
         request = self.opener.open.call_args_list[call].args[0]
         self.assertEqual(request.full_url, "https://api.openai.com/v1/chat/completions")
         self.assertEqual(request.get_header("Authorization"), "Bearer luna-key")
         payload = json.loads(request.data)
         self.assertEqual(payload["model"], "gpt-6-luna")
         self.assertEqual(payload["reasoning_effort"], "none")
-        self.assertNotIn("temperature", payload)
+        self.assertIn("temperature", payload)
+        self.assertIn("max_completion_tokens", payload)
+        if expected_temperature is not None:
+            self.assertEqual(payload["temperature"], expected_temperature)
+        if expected_max_tokens is not None:
+            self.assertEqual(payload["max_completion_tokens"], expected_max_tokens)
         return payload
+
+    def test_openai_chat_payload_sets_luna_limits_and_preserves_compat(self):
+        luna = backend.openai_chat_payload(
+            "gpt-6-luna",
+            [],
+            temperature=0.2,
+            luna_fallback=True,
+            max_completion_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
+        )
+        self.assertEqual(luna["temperature"], 0.2)
+        self.assertEqual(luna["reasoning_effort"], "none")
+        self.assertEqual(luna["max_completion_tokens"], backend.LUNA_SCENE_MAX_COMPLETION_TOKENS)
+
+        compat = backend.openai_chat_payload(
+            "compat-model",
+            [],
+            temperature=0.2,
+            luna_fallback=False,
+            max_completion_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
+        )
+        self.assertEqual(compat["temperature"], 0.2)
+        self.assertNotIn("reasoning_effort", compat)
+        self.assertNotIn("max_completion_tokens", compat)
 
     def test_factory_selection(self):
         for build, make_gemini, matcher, compat_cls in (
@@ -146,8 +174,20 @@ class TestLunaFallback(unittest.TestCase):
             self.assertEqual(explainer.translate("復帰"), "무료 복귀")
             self.assertEqual(ocr.ocr(self.image), "無料の結果")
         self.assertEqual(self.opener.open.call_count, 2)
-        self.assertNotIn("response_format", self.payload(0))
-        image_content = self.payload(1)["messages"][-1]["content"][-1]
+        self.assertNotIn(
+            "response_format",
+            self.payload(
+                0,
+                expected_temperature=0.2,
+                expected_max_tokens=backend.LUNA_TEXT_MAX_COMPLETION_TOKENS,
+            ),
+        )
+        ocr_payload = self.payload(
+            1,
+            expected_temperature=0.0,
+            expected_max_tokens=backend.LUNA_TEXT_MAX_COMPLETION_TOKENS,
+        )
+        image_content = ocr_payload["messages"][-1]["content"][-1]
         self.assertTrue(image_content["image_url"]["url"].startswith("data:image/webp;base64,"))
 
     def test_ocr_auth_failure_switches_explainer_for_process_lifetime(self):
@@ -163,7 +203,13 @@ class TestLunaFallback(unittest.TestCase):
         scene = explainer.analyze_text("猫がいる")
         self.assertEqual(scene.translation, "고양이가 있다")
         self.free.analyze_text.assert_not_called()
-        self.assertEqual(self.payload()["response_format"], {"type": "json_object"})
+        self.assertEqual(
+            self.payload(
+                expected_temperature=0.2,
+                expected_max_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
+            )["response_format"],
+            {"type": "json_object"},
+        )
 
     def test_unrelated_errors_and_empty_response_do_not_switch(self):
         explainer = backend.build_explainer()
@@ -188,7 +234,13 @@ class TestLunaFallback(unittest.TestCase):
         self.opener.open.return_value = completion('{"猫":{"jlpt":"N5","meaning":"고양이"}}')
         refined = explainer.refine_words_batch(items)
         self.assertEqual(refined["猫"].jlpt, "N5")
-        self.assertEqual(self.payload()["response_format"], {"type": "json_object"})
+        self.assertEqual(
+            self.payload(
+                expected_temperature=0.2,
+                expected_max_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
+            )["response_format"],
+            {"type": "json_object"},
+        )
 
     def test_cancelled_capture_never_starts_luna(self):
         explainer = backend.build_explainer()
@@ -226,7 +278,13 @@ class TestLunaFallback(unittest.TestCase):
             ("犬がいる", "개가 있다"), ("猫がいる", "고양이가 있다")
         ])
         self.assertTrue(self.payload()["stream"])
-        self.assertEqual(self.payload()["response_format"], {"type": "json_object"})
+        self.assertEqual(
+            self.payload(
+                expected_temperature=0.2,
+                expected_max_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
+            )["response_format"],
+            {"type": "json_object"},
+        )
         self.opener.open.assert_called_once()
 
     def test_luna_error_surfaces_once_and_vision_cache_blocks_duplicate_charge(self):
@@ -251,7 +309,13 @@ class TestLunaFallback(unittest.TestCase):
         self.assertEqual(explainer.analyze_image(self.image).translation, "고양이가 있다")
         self.assertEqual(explainer.analyze_image(self.image).translation, "고양이가 있다")
         self.opener.open.assert_called_once()
-        self.assertEqual(self.payload()["response_format"], {"type": "json_object"})
+        self.assertEqual(
+            self.payload(
+                expected_temperature=0.2,
+                expected_max_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
+            )["response_format"],
+            {"type": "json_object"},
+        )
 
     def test_empty_incomplete_and_cancelled_streams_are_not_retried_or_cached(self):
         self.state.free_permanently_dead = True
