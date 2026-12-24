@@ -408,11 +408,9 @@ def post_openai_chat(
 def openai_chat_payload(
     model: str, messages: list[dict], *, temperature: float, luna_fallback: bool
 ) -> dict:
-    payload = {"model": model, "messages": messages}
+    payload = {"model": model, "messages": messages,"temperature":temperature}
     if luna_fallback:
         payload["reasoning_effort"] = "none"
-    else:
-        payload["temperature"] = temperature
     return payload
 
 
