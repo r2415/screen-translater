@@ -1,5 +1,10 @@
 # 해결 기록
 
+- [x] **ST-053 · P2 · GPT-6 Luna 폴백 요청의 샘플링·출력 상한·스키마 제약 미지정으로 토큰 붕괴(`가 → 家`) 및 장시간 스트리밍 지연 발생** (`b9a9a4b..working tree`, [llm/backend.py](../llm/backend.py#L411), [tests/test_luna_fallback.py](../tests/test_luna_fallback.py#L84))
+  - 원인: `openai_chat_payload()`가 `luna_fallback=True`일 때 `reasoning_effort="none"`만 설정하고 `temperature`·`max_completion_tokens`를 생략해 기본 샘플링(`1.0`)·무제한 출력으로 실행됐고, `response_format`도 느슨한 `{"type": "json_object"}`만 사용해 `{}` 빈 출력 및 비정형 JSON을 허용했습니다.
+  - 해결: `8be1bb9`에서 `temperature`(`0.2` / OCR `0.0`)를, `f8ffe8b`에서 `LUNA_SCENE_MAX_COMPLETION_TOKENS`(4096) / `LUNA_TEXT_MAX_COMPLETION_TOKENS`(2048) 상한을 추가했고, 이번 변경에서 `LUNA_SCENE_RESPONSE_FORMAT`(`type: "json_schema"`, `strict: True`, `additionalProperties: False`, `j` enum `["N1".."N5", "기타"]`)을 정의해 Luna 폴백(`luna_fallback=True`)의 핵심 3개 장면 분석 경로(`analyze_image`, `analyze_image_stream`, `analyze_text`)에 적용했습니다. 일반 OpenAI 호환 백엔드(`luna_fallback=False`)와 동적 키 엔드포인트(`refine_words_batch`, `prefetch_explanations`)는 기존 `{"type": "json_object"}`를 유지하며, 테스트의 `_call_text_llm`·`_chat` 인스턴스 목킹 하위 호환 가드를 유지했습니다.
+  - 검증: 이 환경에 `.venv`·`Pillow`·`ruff`가 없어 시스템 Python 3.13.0으로 검증했습니다. `py_compile`(`llm/backend.py`, `tests/test_luna_fallback.py`) 통과, `tests.test_llm_refine` 7/7 통과, 인메모리 `PIL` 스텁으로 `tests.test_luna_fallback` 12/12 통과(호환 백엔드 `json_object` 유지 회귀 테스트 포함). `tests.test_korean_only_output`는 인메모리 `PIL`+저장소 Qt 스텁에서 비-UI 6/6 통과(나머지 4건은 스텁에 없는 `_SignalInstance.disconnect`·`ReviewSession.windowTitle` 때문으로 실제 PySide6 `.venv`에서 재검증 필요). `ruff` 및 실제 `.venv` 재검증은 미실행.
+
 - [x] **ST-041 · P2 · 다중 기기 동기화에서 AI 정제 허용과 정제 결과가 예전 설명으로 되돌아감** (`390c394..0f18fe0`, [단어장 병합](../review/store.py#L493), [편집 창](../review/view.py#L180), [Supabase 스키마](../supabase/schema.sql))
   - 두 기기에서 공유하던 수동 설명을 A에서 AI 정제 허용으로 전환한 뒤, B에서 별표나 복습만 바꿔도 병합 시 B의 오래된 수동 설명이 우선해 서버까지 덮어썼습니다.
   - 수동 설명 저장과 AI 정제 허용 시각을 `refine_policy_updated_at`으로 기록합니다. 설명, 보호 상태, 선택 시각은 최신 사용자 선택에서 가져옵니다. 시각이 같거나 양쪽 모두 시각을 기록하지 않은 경우에는 기존 보호 규칙을 적용합니다. 읽기·예문만 편집할 때는 설명을 다시 저장하지 않습니다.

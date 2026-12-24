@@ -88,10 +88,12 @@ class TestLunaFallback(unittest.TestCase):
             temperature=0.2,
             luna_fallback=True,
             max_completion_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
+            response_format=backend.LUNA_SCENE_RESPONSE_FORMAT,
         )
         self.assertEqual(luna["temperature"], 0.2)
         self.assertEqual(luna["reasoning_effort"], "none")
         self.assertEqual(luna["max_completion_tokens"], backend.LUNA_SCENE_MAX_COMPLETION_TOKENS)
+        self.assertEqual(luna["response_format"], backend.LUNA_SCENE_RESPONSE_FORMAT)
 
         compat = backend.openai_chat_payload(
             "compat-model",
@@ -99,10 +101,40 @@ class TestLunaFallback(unittest.TestCase):
             temperature=0.2,
             luna_fallback=False,
             max_completion_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
+            response_format=backend.LUNA_SCENE_RESPONSE_FORMAT,
         )
         self.assertEqual(compat["temperature"], 0.2)
         self.assertNotIn("reasoning_effort", compat)
         self.assertNotIn("max_completion_tokens", compat)
+        self.assertNotIn("response_format", compat)
+
+    def test_compat_provider_keeps_json_object_for_scene_requests(self):
+        compat = backend.OpenAICompatExplainer(
+            api_key="compat-key",
+            base_url="https://compat.example/v1",
+            model="compat-model",
+            luna_fallback=False,
+        )
+        self.opener.open.side_effect = [
+            completion(SCENE),
+            completion(SCENE),
+            stream(SCENE),
+        ]
+
+        stream_image = Image.new("RGB", (64, 64), "white")
+        self.assertEqual(compat.analyze_text("猫がいる").translation, "고양이가 있다")
+        self.assertEqual(compat.analyze_image(self.image).translation, "고양이가 있다")
+        self.assertEqual(
+            compat.analyze_image_stream(stream_image, on_partial=Mock()).translation,
+            "고양이가 있다",
+        )
+        self.assertEqual(self.opener.open.call_count, 3)
+        for call in self.opener.open.call_args_list:
+            payload = json.loads(call.args[0].data)
+            self.assertEqual(payload["model"], "compat-model")
+            self.assertNotIn("reasoning_effort", payload)
+            self.assertNotIn("max_completion_tokens", payload)
+            self.assertEqual(payload["response_format"], {"type": "json_object"})
 
     def test_factory_selection(self):
         for build, make_gemini, matcher, compat_cls in (
@@ -208,7 +240,7 @@ class TestLunaFallback(unittest.TestCase):
                 expected_temperature=0.2,
                 expected_max_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
             )["response_format"],
-            {"type": "json_object"},
+            backend.LUNA_SCENE_RESPONSE_FORMAT,
         )
 
     def test_unrelated_errors_and_empty_response_do_not_switch(self):
@@ -283,7 +315,7 @@ class TestLunaFallback(unittest.TestCase):
                 expected_temperature=0.2,
                 expected_max_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
             )["response_format"],
-            {"type": "json_object"},
+            backend.LUNA_SCENE_RESPONSE_FORMAT,
         )
         self.opener.open.assert_called_once()
 
@@ -314,7 +346,7 @@ class TestLunaFallback(unittest.TestCase):
                 expected_temperature=0.2,
                 expected_max_tokens=backend.LUNA_SCENE_MAX_COMPLETION_TOKENS,
             )["response_format"],
-            {"type": "json_object"},
+            backend.LUNA_SCENE_RESPONSE_FORMAT,
         )
 
     def test_empty_incomplete_and_cancelled_streams_are_not_retried_or_cached(self):
