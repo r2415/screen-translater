@@ -7,12 +7,15 @@ import json
 import os
 import unittest
 import urllib.error
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from PIL import Image
 
 from llm import backend
 from ocr import vision
+
+_REAL_GEMINI_EXPLAINER = backend.GeminiExplainer
 
 
 class GeminiError(Exception):
@@ -405,3 +408,85 @@ class TestLunaFallback(unittest.TestCase):
         result = explainer.analyze_image_stream(self.image, on_partial=Mock())
         self.assertEqual(result.sentence, "猫がいる")
         self.opener.open.assert_called_once()
+
+    def test_refinement_raises_response_truncated_error_on_length_and_distinguishes_refusal(self):
+        items = [("猫", "猫がいる")]
+        luna = backend.OpenAICompatExplainer(api_key="luna-key", luna_fallback=True)
+        self.opener.open.return_value = completion('{"猫":{"jlpt":"N5","meaning":"고', finish_reason="length")
+        with self.assertRaises(backend.ResponseTruncatedError):
+            luna.refine_words_batch(items)
+
+        refusal_envelope = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"猫":{"jlpt":"N5","meaning":"고양이"}}',
+                        "refusal": "policy",
+                    },
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+        self.opener.open.return_value = io.BytesIO(
+            json.dumps(refusal_envelope, ensure_ascii=False).encode("utf-8")
+        )
+        self.assertEqual(luna.refine_words_batch(items), {})
+
+        self.opener.open.return_value = completion(
+            '{"猫":{"jlpt":"N5","meaning":"고양이"}}', finish_reason="content_filter"
+        )
+        self.assertEqual(luna.refine_words_batch(items), {})
+
+        compat = backend.OpenAICompatExplainer(
+            api_key="compat-key",
+            base_url="https://compat.example/v1",
+            model="compat-model",
+            luna_fallback=False,
+        )
+        self.opener.open.return_value = completion('{"猫":{"jlpt":"N5","meaning":"고', finish_reason="length")
+        with self.assertRaises(backend.ResponseTruncatedError):
+            compat.refine_words_batch(items)
+
+    def test_non_refine_luna_calls_still_return_empty_on_length_truncation(self):
+        explainer = backend.OpenAICompatExplainer(api_key="luna-key", luna_fallback=True)
+        ocr = vision.OpenAIVisionOcr(api_key="luna-key", luna_fallback=True)
+        for label, call, expected in (
+            ("translate", lambda: explainer.translate("猫"), ""),
+            (
+                "analyze_text",
+                lambda: explainer.analyze_text("猫がいる"),
+                backend.SceneAnalysis(sentence="猫がいる"),
+            ),
+            ("analyze_image", lambda: explainer.analyze_image(self.image), backend.SceneAnalysis()),
+            ("ocr", lambda: ocr.ocr(self.image), ""),
+        ):
+            with self.subTest(call=label):
+                self.opener.open.return_value = completion(SCENE, finish_reason="length")
+                self.assertEqual(call(), expected)
+
+    def test_gemini_refinement_truncation_raises_without_fallback_or_non_json_retry(self):
+        mock_google = Mock()
+        mock_genai = Mock()
+        mock_google.genai = mock_genai
+        with patch.dict("sys.modules", {"google": mock_google, "google.genai": mock_genai}):
+            gemini = _REAL_GEMINI_EXPLAINER(api_key="free-key")
+            gemini._client.models.generate_content.return_value = SimpleNamespace(
+                text='{"猫":{"jlpt":"N5"',
+                candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")],
+            )
+            with self.assertRaises(backend.ResponseTruncatedError):
+                gemini.refine_words_batch([("猫", "猫がいる")])
+            self.assertEqual(gemini._client.models.generate_content.call_count, 1)
+
+            for luna_fallback in (True, False):
+                with self.subTest(luna_fallback=luna_fallback):
+                    paid = Mock(spec=backend.Explainer)
+                    state = backend._SharedKeyState()
+                    fb = backend.GeminiFallbackExplainer(
+                        gemini, paid, shared_state=state, luna_fallback=luna_fallback
+                    )
+                    with self.assertRaises(backend.ResponseTruncatedError):
+                        fb.refine_words_batch([("猫", "猫がいる")])
+                    paid.refine_words_batch.assert_not_called()
+                    self.assertEqual(state.free_blocked_until, 0.0)
+                    self.assertFalse(state.free_permanently_dead)

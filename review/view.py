@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from collections import deque
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
@@ -28,7 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from llm.backend import _is_auth_error
+from llm.backend import ResponseTruncatedError, _is_auth_error
 from review.card import WordCardWidget
 from review.study import ReviewSession
 from review.supabase_sync import SupabaseSyncManager, SyncResult
@@ -814,18 +815,40 @@ class ReviewWindow(QWidget):
                 all_unrefined = targets
                 tot = len(all_unrefined)
                 chunk_size = 10
+                pending_chunks: deque[list] = deque(
+                    all_unrefined[i : i + chunk_size] for i in range(0, tot, chunk_size)
+                )
                 processed = 0
 
-                for i in range(0, tot, chunk_size):
+                while pending_chunks:
                     if self._cancel_refine:
                         break
-                    chunk = all_unrefined[i : i + chunk_size]
+                    chunk = pending_chunks.popleft()
                     batch_items = [
                         (_get_row_val(r, "lemma"), _get_row_val(r, "context"))
                         for r in chunk
                     ]
                     try:
                         res_dict = self._explainer.refine_words_batch(batch_items)
+                    except ResponseTruncatedError as ex:
+                        self._auto_refine_blocked_by_auth = False
+                        if self._cancel_refine:
+                            break
+                        if len(chunk) > 1:
+                            mid = len(chunk) // 2
+                            left, right = chunk[:mid], chunk[mid:]
+                            print(
+                                f"AI 일괄 정제 응답 잘림({len(chunk)}개) "
+                                f"→ {len(left)}개/{len(right)}개로 분할 재시도"
+                            )
+                            pending_chunks.appendleft(right)
+                            pending_chunks.appendleft(left)
+                            continue
+                        reason = str(ex).strip() or "출력 토큰 상한에 도달해 응답이 잘렸습니다."
+                        print(f"AI 일괄 정제 실패: {reason}")
+                        self._last_refine_error = f"AI 정제 중단: {reason}"
+                        self._failed_refine_rows.update(_refine_row_key(row) for row in chunk)
+                        break
                     except Exception as ex:  # noqa: BLE001
                         reason = str(ex).strip() or type(ex).__name__
                         print(f"AI 일괄 정제 실패: {reason}")

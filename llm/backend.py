@@ -384,6 +384,24 @@ def _open_openai_request(
     return _OPENAI_URL_OPENER.open(req, timeout=timeout)
 
 
+class ResponseTruncatedError(RuntimeError):
+    """응답이 출력 토큰 상한에 도달해 잘렸을 때 발생하는 예외."""
+
+    def __init__(self, message: str = "출력 토큰 상한에 도달해 응답이 잘렸습니다."):
+        super().__init__(message)
+
+
+def _is_gemini_truncated(resp) -> bool:
+    candidates = getattr(resp, "candidates", None)
+    if not isinstance(candidates, (list, tuple)) or not candidates:
+        return False
+    finish_reason = getattr(candidates[0], "finish_reason", None)
+    name = getattr(finish_reason, "name", None)
+    if isinstance(name, str) and name.upper() == "MAX_TOKENS":
+        return True
+    return isinstance(finish_reason, str) and finish_reason.strip().upper().endswith("MAX_TOKENS")
+
+
 def post_openai_chat(
     base_url: str,
     api_key: str,
@@ -391,6 +409,7 @@ def post_openai_chat(
     timeout: float,
     *,
     require_complete: bool = False,
+    raise_on_truncated: bool = False,
 ) -> str:
     """OpenAI 호환 /chat/completions HTTP POST 공통 헬퍼."""
     with _open_openai_request(base_url, api_key, payload, timeout) as resp:
@@ -400,7 +419,15 @@ def post_openai_chat(
         return ""
     choice = choices[0]
     msg = choice.get("message") or {}
-    if require_complete and (choice.get("finish_reason") != "stop" or msg.get("refusal")):
+    finish_reason = choice.get("finish_reason")
+    if msg.get("refusal"):
+        return "" if require_complete else (msg.get("content") or "").strip()
+    if isinstance(finish_reason, str) and finish_reason.strip().lower() == "length":
+        if raise_on_truncated:
+            raise ResponseTruncatedError()
+        if require_complete:
+            return ""
+    if require_complete and finish_reason != "stop":
         return ""
     return (msg.get("content") or "").strip()
 
@@ -905,6 +932,7 @@ class _CachedTextExplainer(Explainer):
         is_cancelled=None,
         max_completion_tokens: int | None = None,
         response_format: dict | None = None,
+        raise_on_truncated: bool = False,
     ) -> str: ...
 
     def _get_cached_text(self, key: str) -> str | None:
@@ -1040,10 +1068,16 @@ class _CachedTextExplainer(Explainer):
                     prompt,
                     json_mode=True,
                     max_completion_tokens=LUNA_REFINE_MAX_COMPLETION_TOKENS,
+                    raise_on_truncated=True,
                 )
             return parse_refine_json(raw)
         except Exception as e:
-            if _is_quota_error(e) or _is_auth_error(e) or _is_timeout_or_network_error(e):
+            if (
+                isinstance(e, ResponseTruncatedError)
+                or _is_quota_error(e)
+                or _is_auth_error(e)
+                or _is_timeout_or_network_error(e)
+            ):
                 raise
             return {}
 
@@ -1121,10 +1155,16 @@ class GeminiExplainer(_CachedTextExplainer):
         is_cancelled=None,
         max_completion_tokens: int | None = None,
         response_format: dict | None = None,
+        raise_on_truncated: bool = False,
     ) -> str:
         if "_gen" in self.__dict__:
             return self._gen(prompt, json_mode=json_mode)
-        return self._gen(prompt, json_mode=json_mode, is_cancelled=is_cancelled)
+        return self._gen(
+            prompt,
+            json_mode=json_mode,
+            is_cancelled=is_cancelled,
+            raise_on_truncated=raise_on_truncated,
+        )
 
     def _gen(
         self,
@@ -1133,6 +1173,7 @@ class GeminiExplainer(_CachedTextExplainer):
         json_mode: bool = False,
         *,
         is_cancelled=None,
+        raise_on_truncated: bool = False,
     ) -> str:
         from google.genai import types
 
@@ -1149,10 +1190,13 @@ class GeminiExplainer(_CachedTextExplainer):
                 r = self._client.models.generate_content(
                     model=target_model, contents=contents, config=cfg
                 )
+                if raise_on_truncated and _is_gemini_truncated(r):
+                    raise ResponseTruncatedError()
                 return (r.text or "").strip()
             except Exception as e:
                 if (
-                    _is_quota_error(e)
+                    isinstance(e, ResponseTruncatedError)
+                    or _is_quota_error(e)
                     or _is_auth_error(e)
                     or _is_timeout_or_network_error(e)
                     or (is_cancelled is not None and is_cancelled())
@@ -1167,6 +1211,8 @@ class GeminiExplainer(_CachedTextExplainer):
         r = self._client.models.generate_content(
             model=target_model, contents=contents, config=cfg
         )
+        if raise_on_truncated and _is_gemini_truncated(r):
+            raise ResponseTruncatedError()
         return (r.text or "").strip()
 
     def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
@@ -1308,6 +1354,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         is_cancelled=None,
         max_completion_tokens: int | None = None,
         response_format: dict | None = None,
+        raise_on_truncated: bool = False,
     ) -> str:
         messages = [
             {"role": "system", "content": SYSTEM_INSTRUCTION},
@@ -1321,6 +1368,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             is_cancelled=is_cancelled,
             max_completion_tokens=max_completion_tokens,
             response_format=response_format,
+            raise_on_truncated=raise_on_truncated,
         )
 
     def _chat(
@@ -1331,6 +1379,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         is_cancelled=None,
         max_completion_tokens: int | None = None,
         response_format: dict | None = None,
+        raise_on_truncated: bool = False,
     ) -> str:
         if is_cancelled is not None and is_cancelled():
             return ""
@@ -1354,21 +1403,31 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         )
         if not self._luna_fallback and json_mode:
             payload["response_format"] = {"type": "json_object"}
+        post_kwargs = {"raise_on_truncated": True} if raise_on_truncated else {}
         if self._luna_fallback:
             if is_cancelled is not None and is_cancelled():
                 return ""
             return post_openai_chat(
-                self._base_url, self._api_key, payload, self._timeout, require_complete=True
+                self._base_url,
+                self._api_key,
+                payload,
+                self._timeout,
+                require_complete=True,
+                **post_kwargs,
             )
 
         try:
-            return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
+            return post_openai_chat(
+                self._base_url, self._api_key, payload, self._timeout, **post_kwargs
+            )
         except urllib.error.HTTPError as e:
             if is_cancelled is not None and is_cancelled():
                 return ""
             if json_mode and e.code == 400:
                 payload.pop("response_format", None)
-                return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
+                return post_openai_chat(
+                    self._base_url, self._api_key, payload, self._timeout, **post_kwargs
+                )
             raise
 
     def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
@@ -1770,9 +1829,12 @@ class GeminiFallbackExplainer(Explainer):
         return self._fb.run(
             lambda b: b.refine_words_batch(items),
             can_fallback=lambda e: (
-                _gemini_luna_fallback_reason(e) != "transient"
-                if self._fb._luna_fallback
-                else not _is_timeout_or_network_error(e)
+                not isinstance(e, ResponseTruncatedError)
+                and (
+                    _gemini_luna_fallback_reason(e) != "transient"
+                    if self._fb._luna_fallback
+                    else not _is_timeout_or_network_error(e)
+                )
             ),
         )
 
