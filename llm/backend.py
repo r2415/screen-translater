@@ -408,6 +408,42 @@ def post_openai_chat(
 LUNA_SCENE_MAX_COMPLETION_TOKENS = 4096
 LUNA_TEXT_MAX_COMPLETION_TOKENS = 2048
 
+LUNA_SCENE_RESPONSE_FORMAT: dict[str, object] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "scene_analysis",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "sentence": {"type": "string"},
+                "translation": {"type": "string"},
+                "words": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "s": {"type": "string"},
+                            "l": {"type": "string"},
+                            "r": {"type": "string"},
+                            "p": {"type": "string"},
+                            "m": {"type": "string"},
+                            "j": {
+                                "type": "string",
+                                "enum": ["N1", "N2", "N3", "N4", "N5", "기타"],
+                            },
+                        },
+                        "required": ["s", "l", "r", "p", "m", "j"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["sentence", "translation", "words"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 
 def openai_chat_payload(
     model: str,
@@ -416,6 +452,7 @@ def openai_chat_payload(
     temperature: float,
     luna_fallback: bool,
     max_completion_tokens: int | None = None,
+    response_format: dict | None = None,
 ) -> dict:
     payload: dict[str, object] = {
         "model": model,
@@ -426,6 +463,8 @@ def openai_chat_payload(
         payload["reasoning_effort"] = "none"
         if max_completion_tokens is not None:
             payload["max_completion_tokens"] = max_completion_tokens
+        if response_format is not None:
+            payload["response_format"] = response_format
     return payload
 
 
@@ -857,7 +896,14 @@ class _CachedTextExplainer(Explainer):
                 print(f"영속 이미지 캐시 저장 실패(무시): {e}", file=sys.stderr)
 
     @abstractmethod
-    def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str: ...
+    def _call_text_llm(
+        self,
+        prompt: str,
+        json_mode: bool = False,
+        *,
+        is_cancelled=None,
+        response_format: dict | None = None,
+    ) -> str: ...
 
     def _get_cached_text(self, key: str) -> str | None:
         cached = self._text_cache.get(key)
@@ -1006,7 +1052,12 @@ class _CachedTextExplainer(Explainer):
         if "_call_text_llm" in self.__dict__:
             raw = self._call_text_llm(prompt, json_mode=True)
         else:
-            raw = self._call_text_llm(prompt, json_mode=True, is_cancelled=is_cancelled)
+            raw = self._call_text_llm(
+                prompt,
+                json_mode=True,
+                is_cancelled=is_cancelled,
+                response_format=LUNA_SCENE_RESPONSE_FORMAT,
+            )
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
         scene = parse_scene_json(raw, fallback_sentence=sentence)
@@ -1053,7 +1104,14 @@ class GeminiExplainer(_CachedTextExplainer):
             or self._model
         )
 
-    def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str:
+    def _call_text_llm(
+        self,
+        prompt: str,
+        json_mode: bool = False,
+        *,
+        is_cancelled=None,
+        response_format: dict | None = None,
+    ) -> str:
         if "_gen" in self.__dict__:
             return self._gen(prompt, json_mode=json_mode)
         return self._gen(prompt, json_mode=json_mode, is_cancelled=is_cancelled)
@@ -1232,14 +1290,26 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             )
         self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
 
-    def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str:
+    def _call_text_llm(
+        self,
+        prompt: str,
+        json_mode: bool = False,
+        *,
+        is_cancelled=None,
+        response_format: dict | None = None,
+    ) -> str:
         messages = [
             {"role": "system", "content": SYSTEM_INSTRUCTION},
             {"role": "user", "content": prompt},
         ]
         if "_chat" in self.__dict__:
             return self._chat(messages, json_mode=json_mode)
-        return self._chat(messages, json_mode=json_mode, is_cancelled=is_cancelled)
+        return self._chat(
+            messages,
+            json_mode=json_mode,
+            is_cancelled=is_cancelled,
+            response_format=response_format,
+        )
 
     def _chat(
         self,
@@ -1248,6 +1318,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         *,
         is_cancelled=None,
         max_completion_tokens: int | None = None,
+        response_format: dict | None = None,
     ) -> str:
         if is_cancelled is not None and is_cancelled():
             return ""
@@ -1256,14 +1327,20 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             if max_completion_tokens is not None
             else (LUNA_SCENE_MAX_COMPLETION_TOKENS if json_mode else LUNA_TEXT_MAX_COMPLETION_TOKENS)
         )
+        effective_response_format = (
+            response_format
+            if response_format is not None
+            else ({"type": "json_object"} if json_mode else None)
+        )
         payload = openai_chat_payload(
             self._model,
             messages,
             temperature=0.2,
             luna_fallback=self._luna_fallback,
             max_completion_tokens=limit,
+            response_format=effective_response_format,
         )
-        if json_mode:
+        if not self._luna_fallback and json_mode:
             payload["response_format"] = {"type": "json_object"}
         if self._luna_fallback:
             if is_cancelled is not None and is_cancelled():
@@ -1310,7 +1387,12 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         if "_chat" in self.__dict__:
             raw = self._chat(messages, json_mode=True)
         else:
-            raw = self._chat(messages, json_mode=True, is_cancelled=is_cancelled)
+            raw = self._chat(
+                messages,
+                json_mode=True,
+                is_cancelled=is_cancelled,
+                response_format=LUNA_SCENE_RESPONSE_FORMAT,
+            )
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
         scene = parse_scene_json(raw, require_sentence=True)
@@ -1350,8 +1432,11 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             temperature=0.2,
             luna_fallback=self._luna_fallback,
             max_completion_tokens=LUNA_SCENE_MAX_COMPLETION_TOKENS,
+            response_format=LUNA_SCENE_RESPONSE_FORMAT,
         )
-        payload.update(stream=True, response_format={"type": "json_object"})
+        payload["stream"] = True
+        if not self._luna_fallback:
+            payload["response_format"] = {"type": "json_object"}
         chunks: list[str] = []
         last_sent, last_trans = "", ""
         finish_reason = None
