@@ -460,11 +460,7 @@ class CaptureCoordinator:
                     try:
                         if rid != self.req_id:
                             return
-                        prefetch = self.explainer.prefetch_explanations
-                        if _accepts_is_cancelled(prefetch):
-                            res = prefetch(sent, m_list, is_cancelled=lambda: rid != self.req_id)
-                        else:
-                            res = prefetch(sent, m_list)
+                        res = self.explainer.prefetch_explanations(sent, m_list)
                         if res and rid == self.req_id:
                             self.bridge.prefetch_done.emit(rid, sent, res)
                     except Exception as ex:  # noqa: BLE001

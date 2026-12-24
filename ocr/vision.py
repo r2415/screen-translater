@@ -16,18 +16,13 @@ from config import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_OPENAI_MODEL,
     GEMINI_TIMEOUT_MS,
-    LUNA_FALLBACK_MODEL,
-    OPENAI_API_BASE_URL,
+    LLM_BACKEND,
     _env_int,
-    get_llm_backend,
-    get_luna_fallback_key,
 )
 from llm.backend import (
-    LUNA_TEXT_MAX_COMPLETION_TOKENS,
     SHARED_GEMINI_KEY_STATE,
     GeminiKeyFallback,
     encode_image_for_vision,
-    openai_chat_payload,
     post_openai_chat,
     validate_openai_base_url,
 )
@@ -89,21 +84,18 @@ class OpenAIVisionOcr(OcrEngine):
         base_url: str | None = None,
         model: str | None = None,
         timeout_sec: float | None = None,
-        *,
-        luna_fallback: bool = False,
     ):
         self._api_key = api_key.strip()
-        self._luna_fallback = luna_fallback
-        if luna_fallback:
-            self._base_url = OPENAI_API_BASE_URL
-            self._model = LUNA_FALLBACK_MODEL
-        else:
-            self._base_url = validate_openai_base_url(
-                base_url or os.environ.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL)
-            )
-            self._model = (
-                model or os.environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
-            )
+        raw_base_url = (
+            base_url
+            or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        )
+        self._base_url = validate_openai_base_url(raw_base_url)
+        self._model = (
+            model
+            or os.environ.get("OPENAI_MODEL", "").strip()
+            or DEFAULT_OPENAI_MODEL
+        )
         self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
 
     def ocr(self, image, *, is_cancelled=None) -> str:
@@ -113,9 +105,10 @@ class OpenAIVisionOcr(OcrEngine):
         if not img_bytes or (is_cancelled is not None and is_cancelled()):
             return ""
         b64 = base64.b64encode(img_bytes).decode("ascii")
-        payload = openai_chat_payload(
-            self._model,
-            [
+        payload = {
+            "model": self._model,
+            "temperature": 0.0,
+            "messages": [
                 {
                     "role": "user",
                     "content": [
@@ -127,20 +120,8 @@ class OpenAIVisionOcr(OcrEngine):
                     ],
                 }
             ],
-            temperature=0.0,
-            luna_fallback=self._luna_fallback,
-            max_completion_tokens=LUNA_TEXT_MAX_COMPLETION_TOKENS,
-        )
-        if self._luna_fallback:
-            if is_cancelled is not None and is_cancelled():
-                return ""
-            raw = post_openai_chat(
-                self._base_url, self._api_key, payload, self._timeout, require_complete=True
-            )
-        else:
-            raw = post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
-        if is_cancelled is not None and is_cancelled():
-            return ""
+        }
+        raw = post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         return "\n".join(lines)
 
@@ -148,12 +129,8 @@ class OpenAIVisionOcr(OcrEngine):
 class GeminiVisionFallbackOcr(OcrEngine):
     """무료키로 시도, 실패 시 쿨다운 동안 유료/보조 키로 전환 (GeminiKeyFallback 공유)."""
 
-    def __init__(
-        self, free: OcrEngine, paid: OcrEngine, shared_state=None, *, luna_fallback: bool = False
-    ):
-        self._fb = GeminiKeyFallback(
-            free, paid, shared_state=shared_state, luna_fallback=luna_fallback
-        )
+    def __init__(self, free: OcrEngine, paid: OcrEngine, shared_state=None):
+        self._fb = GeminiKeyFallback(free, paid, shared_state=shared_state)
 
     def ocr(self, image, *, is_cancelled=None) -> str:
         if is_cancelled is not None and is_cancelled():
@@ -186,15 +163,8 @@ def build_vision_ocr() -> OcrEngine | None:
             print(f"OpenAI 호환 비전 OCR 초기화 실패: {e}", file=sys.stderr)
             return None
 
-    backend_pref = get_llm_backend()
+    backend_pref = os.environ.get("LLM_BACKEND", LLM_BACKEND).strip().lower()
     free = _make_gemini(os.environ.get("GEMINI_API_KEY"))
-    if free is not None and (luna_key := get_luna_fallback_key(backend_pref)):
-        return GeminiVisionFallbackOcr(
-            free,
-            OpenAIVisionOcr(luna_key, luna_fallback=True),
-            shared_state=SHARED_GEMINI_KEY_STATE,
-            luna_fallback=True,
-        )
     paid = _make_gemini(os.environ.get("GEMINI_API_KEY_PAID"))
     gemini_ocr: OcrEngine | None = (
         GeminiVisionFallbackOcr(free, paid, shared_state=SHARED_GEMINI_KEY_STATE)
