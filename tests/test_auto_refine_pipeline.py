@@ -1,3 +1,6 @@
+import io
+import json
+import re
 import tempfile
 import time
 import unittest
@@ -10,6 +13,7 @@ _install_qt_stubs_if_needed()
 
 from PySide6.QtWidgets import QApplication
 
+from llm import backend
 from morph.tokenizer import Morpheme
 from review.store import Saved, VocabStore
 from review.study import ReviewSession
@@ -347,6 +351,162 @@ class TestAutoRefinePipeline(unittest.TestCase):
                 self.assertEqual(len(store.search("猫", jlpt_filter="n1")), 1)
             finally:
                 store.close()
+
+    def test_luna_truncation_splits_batch_and_refines_all_ten_words(self):
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        store = VocabStore(":memory:")
+        win = None
+        try:
+            for i in range(10):
+                store.save(
+                    Saved(
+                        lemma=f"単語{i}",
+                        surface=f"単語{i}",
+                        reading=f"たんご{i}",
+                        explanation=f"원래설명{i}",
+                    )
+                )
+            call_sizes: list[int] = []
+
+            def _fake_open(req, timeout=None):
+                payload = json.loads(req.data)
+                prompt_text = payload["messages"][-1]["content"]
+                words = re.findall(r"^- (単語\d+)", prompt_text, flags=re.MULTILINE)
+                call_sizes.append(len(words))
+                if len(words) > 5:
+                    envelope = {
+                        "choices": [
+                            {
+                                "message": {"content": '{"単語0":{"jlpt":"N3","meaning":"잘린'},
+                                "finish_reason": "length",
+                            }
+                        ]
+                    }
+                else:
+                    body = {
+                        w: {"jlpt": "N3", "meaning": f"{w} 정제뜻"}
+                        for w in words
+                    }
+                    envelope = {
+                        "choices": [
+                            {
+                                "message": {"content": json.dumps(body, ensure_ascii=False)},
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    }
+                return io.BytesIO(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
+
+            explainer = backend.OpenAICompatExplainer(api_key="luna-key", luna_fallback=True)
+            with patch.object(backend, "_OPENAI_URL_OPENER") as opener:
+                opener.open.side_effect = _fake_open
+                win = ReviewWindow(store, explainer=explainer)
+                win.start_auto_refine()
+                if win._refine_thread:
+                    win._refine_thread.join(timeout=2.0)
+                app.processEvents()
+
+            self.assertEqual(call_sizes, [10, 5, 5])
+            rows = store.all()
+            self.assertEqual(len(rows), 10)
+            for row in rows:
+                self.assertEqual(row["jlpt"], "N3")
+                self.assertIn("[핵심]", row["explanation"])
+            self.assertFalse(win.has_unrefined_words())
+            self.assertEqual(win._failed_refine_rows, set())
+            self.assertEqual(win._last_refine_error, "")
+            self.assertTrue(win._refine_status.isHidden())
+        finally:
+            if win is not None:
+                win.close()
+            store.close()
+
+    def test_truncation_on_single_word_stops_and_shows_ui_error_without_advancing_progress(self):
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        store = VocabStore(":memory:")
+        win = None
+        try:
+            with patch(
+                "review.store._now",
+                side_effect=["2026-12-20T10:00:00.000001", "2026-12-20T10:00:00.000002"],
+            ):
+                store.save(
+                    Saved(lemma="単語1", surface="単語1", reading="たんご1", explanation="원래설명1")
+                )
+                store.save(
+                    Saved(lemma="単語0", surface="単語0", reading="たんご0", explanation="원래설명0")
+                )
+
+            def _fake_refine(batch):
+                if len(batch) > 1:
+                    raise backend.ResponseTruncatedError()
+                lemma = batch[0][0]
+                if lemma == "単語0":
+                    return {"単語0": backend.RefinedEntry(jlpt="N4", meaning="단어0 뜻")}
+                raise backend.ResponseTruncatedError()
+
+            explainer = MagicMock()
+            explainer.refine_words_batch.side_effect = _fake_refine
+            win = ReviewWindow(store, explainer=explainer)
+            progress_events: list[tuple[int, int]] = []
+            win._refine_signals.progress.connect(lambda cur, tot: progress_events.append((cur, tot)))
+
+            win.start_auto_refine()
+            if win._refine_thread:
+                win._refine_thread.join(timeout=2.0)
+            app.processEvents()
+
+            row0 = store.get_by_lemma("単語0")
+            row1 = store.get_by_lemma("単語1")
+            self.assertEqual(row0["jlpt"], "N4")
+            self.assertIn("[핵심] 단어0 뜻", row0["explanation"])
+            self.assertEqual(row1["jlpt"], "")
+            self.assertEqual(row1["explanation"], "원래설명1")
+            self.assertIn(row1["id"], {int(k[0]) for k in win._failed_refine_rows})
+            self.assertEqual(progress_events, [(1, 2)])
+            self.assertIn("중단", win._last_refine_error)
+            self.assertIn("출력 토큰 상한", win._last_refine_error)
+            self.assertEqual(win._refine_status.text(), win._last_refine_error)
+            self.assertFalse(win._refine_status.isHidden())
+        finally:
+            if win is not None:
+                win.close()
+            store.close()
+
+    def test_cancellation_during_truncation_prevents_split_retry(self):
+        app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+        store = VocabStore(":memory:")
+        win = None
+        try:
+            for i in range(4):
+                store.save(
+                    Saved(
+                        lemma=f"単語{i}",
+                        surface=f"単語{i}",
+                        reading=f"たんご{i}",
+                        explanation=f"원래설명{i}",
+                    )
+                )
+            explainer = MagicMock()
+            win = ReviewWindow(store, explainer=explainer)
+
+            def _cancel_and_truncate(_batch):
+                win.stop_refine()
+                raise backend.ResponseTruncatedError()
+
+            explainer.refine_words_batch.side_effect = _cancel_and_truncate
+            win.start_auto_refine()
+            if win._refine_thread:
+                win._refine_thread.join(timeout=2.0)
+            app.processEvents()
+
+            self.assertEqual(explainer.refine_words_batch.call_count, 1)
+            self.assertEqual(win._last_refine_error, "")
+            self.assertEqual(win._failed_refine_rows, set())
+        finally:
+            if win is not None:
+                win.close()
+            store.close()
 
 
 if __name__ == "__main__":

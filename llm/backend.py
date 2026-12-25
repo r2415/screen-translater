@@ -39,9 +39,12 @@ from config import (
     DEFAULT_OPENAI_MODEL,
     FREE_KEY_COOLDOWN_SEC,
     GEMINI_TIMEOUT_MS,
-    LLM_BACKEND,
+    LUNA_FALLBACK_MODEL,
+    OPENAI_API_BASE_URL,
     VISION_MAX_DIM,
     VISION_WEBP_QUALITY,
+    get_llm_backend,
+    get_luna_fallback_key,
 )
 from morph.tokenizer import (
     Morpheme,
@@ -381,11 +384,32 @@ def _open_openai_request(
     return _OPENAI_URL_OPENER.open(req, timeout=timeout)
 
 
+class ResponseTruncatedError(RuntimeError):
+    """응답이 출력 토큰 상한에 도달해 잘렸을 때 발생하는 예외."""
+
+    def __init__(self, message: str = "출력 토큰 상한에 도달해 응답이 잘렸습니다."):
+        super().__init__(message)
+
+
+def _is_gemini_truncated(resp) -> bool:
+    candidates = getattr(resp, "candidates", None)
+    if not isinstance(candidates, (list, tuple)) or not candidates:
+        return False
+    finish_reason = getattr(candidates[0], "finish_reason", None)
+    name = getattr(finish_reason, "name", None)
+    if isinstance(name, str) and name.upper() == "MAX_TOKENS":
+        return True
+    return isinstance(finish_reason, str) and finish_reason.strip().upper().endswith("MAX_TOKENS")
+
+
 def post_openai_chat(
     base_url: str,
     api_key: str,
     payload: dict,
     timeout: float,
+    *,
+    require_complete: bool = False,
+    raise_on_truncated: bool = False,
 ) -> str:
     """OpenAI 호환 /chat/completions HTTP POST 공통 헬퍼."""
     with _open_openai_request(base_url, api_key, payload, timeout) as resp:
@@ -393,8 +417,83 @@ def post_openai_chat(
     choices = resp_obj.get("choices") or []
     if not choices:
         return ""
-    msg = choices[0].get("message") or {}
+    choice = choices[0]
+    msg = choice.get("message") or {}
+    finish_reason = choice.get("finish_reason")
+    if msg.get("refusal"):
+        return "" if require_complete else (msg.get("content") or "").strip()
+    if isinstance(finish_reason, str) and finish_reason.strip().lower() == "length":
+        if raise_on_truncated:
+            raise ResponseTruncatedError()
+        if require_complete:
+            return ""
+    if require_complete and finish_reason != "stop":
+        return ""
     return (msg.get("content") or "").strip()
+
+
+LUNA_SCENE_MAX_COMPLETION_TOKENS = 4096
+LUNA_TEXT_MAX_COMPLETION_TOKENS = 2048
+LUNA_REFINE_MAX_COMPLETION_TOKENS = 8192
+
+LUNA_SCENE_RESPONSE_FORMAT: dict[str, object] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "scene_analysis",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "sentence": {"type": "string"},
+                "translation": {"type": "string"},
+                "words": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "s": {"type": "string"},
+                            "l": {"type": "string"},
+                            "r": {"type": "string"},
+                            "p": {"type": "string"},
+                            "m": {"type": "string"},
+                            "j": {
+                                "type": "string",
+                                "enum": ["N1", "N2", "N3", "N4", "N5", "기타"],
+                            },
+                        },
+                        "required": ["s", "l", "r", "p", "m", "j"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["sentence", "translation", "words"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def openai_chat_payload(
+    model: str,
+    messages: list[dict],
+    *,
+    temperature: float,
+    luna_fallback: bool,
+    max_completion_tokens: int | None = None,
+    response_format: dict | None = None,
+) -> dict:
+    payload: dict[str, object] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+    }
+    if luna_fallback:
+        payload["reasoning_effort"] = "none"
+        if max_completion_tokens is not None:
+            payload["max_completion_tokens"] = max_completion_tokens
+        if response_format is not None:
+            payload["response_format"] = response_format
+    return payload
 
 
 def _extract_json_string_field(raw: str, field: str, allow_partial: bool = False) -> str:
@@ -636,7 +735,9 @@ class Explainer(ABC):
         """일본어 문장 텍스트 → 한국어 번역 + 단어 분석 (원샷)."""
         raise NotImplementedError
 
-    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
+    def prefetch_explanations(
+        self, sentence: str, words: list[Morpheme], *, is_cancelled=None
+    ) -> dict[str, str]:
         """문장 내 핵심 단어들의 문맥 설명을 백그라운드 1회 배치 호출로 미리 캐시에 적재."""
         return {}
 
@@ -823,7 +924,16 @@ class _CachedTextExplainer(Explainer):
                 print(f"영속 이미지 캐시 저장 실패(무시): {e}", file=sys.stderr)
 
     @abstractmethod
-    def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str: ...
+    def _call_text_llm(
+        self,
+        prompt: str,
+        json_mode: bool = False,
+        *,
+        is_cancelled=None,
+        max_completion_tokens: int | None = None,
+        response_format: dict | None = None,
+        raise_on_truncated: bool = False,
+    ) -> str: ...
 
     def _get_cached_text(self, key: str) -> str | None:
         cached = self._text_cache.get(key)
@@ -891,7 +1001,11 @@ class _CachedTextExplainer(Explainer):
     def get_cached_detail_explanation(self, word: str, sentence: str) -> str | None:
         return self._get_cached_text(f"detail:{word}|{sentence}")
 
-    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
+    def prefetch_explanations(
+        self, sentence: str, words: list[Morpheme], *, is_cancelled=None
+    ) -> dict[str, str]:
+        if is_cancelled is not None and is_cancelled():
+            return {}
         sentence = (sentence or "").strip()
         if not sentence or not words:
             return {}
@@ -916,7 +1030,12 @@ class _CachedTextExplainer(Explainer):
             sentence=sentence, words=", ".join(unique_targets)
         )
         try:
-            raw = self._call_text_llm(prompt, json_mode=True)
+            if is_cancelled is None or "_call_text_llm" in self.__dict__:
+                raw = self._call_text_llm(prompt, json_mode=True)
+            else:
+                raw = self._call_text_llm(prompt, json_mode=True, is_cancelled=is_cancelled)
+            if is_cancelled is not None and is_cancelled():
+                return {}
             data = _extract_json_dict(raw) or {}
         except Exception:  # noqa: BLE001 — prefetch failures do not interrupt the active result
             return {}
@@ -942,10 +1061,23 @@ class _CachedTextExplainer(Explainer):
             return {}
         prompt = VOCAB_REFINE_PROMPT.format(items="\n".join(lines))
         try:
-            raw = self._call_text_llm(prompt, json_mode=True)
+            if "_call_text_llm" in self.__dict__:
+                raw = self._call_text_llm(prompt, json_mode=True)
+            else:
+                raw = self._call_text_llm(
+                    prompt,
+                    json_mode=True,
+                    max_completion_tokens=LUNA_REFINE_MAX_COMPLETION_TOKENS,
+                    raise_on_truncated=True,
+                )
             return parse_refine_json(raw)
         except Exception as e:
-            if _is_quota_error(e) or _is_auth_error(e) or _is_timeout_or_network_error(e):
+            if (
+                isinstance(e, ResponseTruncatedError)
+                or _is_quota_error(e)
+                or _is_auth_error(e)
+                or _is_timeout_or_network_error(e)
+            ):
                 raise
             return {}
 
@@ -963,7 +1095,12 @@ class _CachedTextExplainer(Explainer):
         if "_call_text_llm" in self.__dict__:
             raw = self._call_text_llm(prompt, json_mode=True)
         else:
-            raw = self._call_text_llm(prompt, json_mode=True, is_cancelled=is_cancelled)
+            raw = self._call_text_llm(
+                prompt,
+                json_mode=True,
+                is_cancelled=is_cancelled,
+                response_format=LUNA_SCENE_RESPONSE_FORMAT,
+            )
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
         scene = parse_scene_json(raw, fallback_sentence=sentence)
@@ -1010,10 +1147,24 @@ class GeminiExplainer(_CachedTextExplainer):
             or self._model
         )
 
-    def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str:
+    def _call_text_llm(
+        self,
+        prompt: str,
+        json_mode: bool = False,
+        *,
+        is_cancelled=None,
+        max_completion_tokens: int | None = None,
+        response_format: dict | None = None,
+        raise_on_truncated: bool = False,
+    ) -> str:
         if "_gen" in self.__dict__:
             return self._gen(prompt, json_mode=json_mode)
-        return self._gen(prompt, json_mode=json_mode, is_cancelled=is_cancelled)
+        return self._gen(
+            prompt,
+            json_mode=json_mode,
+            is_cancelled=is_cancelled,
+            raise_on_truncated=raise_on_truncated,
+        )
 
     def _gen(
         self,
@@ -1022,6 +1173,7 @@ class GeminiExplainer(_CachedTextExplainer):
         json_mode: bool = False,
         *,
         is_cancelled=None,
+        raise_on_truncated: bool = False,
     ) -> str:
         from google.genai import types
 
@@ -1038,10 +1190,13 @@ class GeminiExplainer(_CachedTextExplainer):
                 r = self._client.models.generate_content(
                     model=target_model, contents=contents, config=cfg
                 )
+                if raise_on_truncated and _is_gemini_truncated(r):
+                    raise ResponseTruncatedError()
                 return (r.text or "").strip()
             except Exception as e:
                 if (
-                    _is_quota_error(e)
+                    isinstance(e, ResponseTruncatedError)
+                    or _is_quota_error(e)
                     or _is_auth_error(e)
                     or _is_timeout_or_network_error(e)
                     or (is_cancelled is not None and is_cancelled())
@@ -1056,6 +1211,8 @@ class GeminiExplainer(_CachedTextExplainer):
         r = self._client.models.generate_content(
             model=target_model, contents=contents, config=cfg
         )
+        if raise_on_truncated and _is_gemini_truncated(r):
+            raise ResponseTruncatedError()
         return (r.text or "").strip()
 
     def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
@@ -1171,29 +1328,48 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         base_url: str | None = None,
         model: str | None = None,
         timeout_sec: float | None = None,
+        *,
+        luna_fallback: bool = False,
     ):
         super().__init__()
         self._api_key = api_key.strip()
-        raw_base_url = (
-            base_url
-            or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
-        )
-        self._base_url = validate_openai_base_url(raw_base_url)
-        self._model = (
-            model
-            or os.environ.get("OPENAI_MODEL", "").strip()
-            or DEFAULT_OPENAI_MODEL
-        )
+        self._luna_fallback = luna_fallback
+        if luna_fallback:
+            self._base_url = OPENAI_API_BASE_URL
+            self._model = LUNA_FALLBACK_MODEL
+        else:
+            self._base_url = validate_openai_base_url(
+                base_url or os.environ.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL)
+            )
+            self._model = (
+                model or os.environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
+            )
         self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
 
-    def _call_text_llm(self, prompt: str, json_mode: bool = False, *, is_cancelled=None) -> str:
+    def _call_text_llm(
+        self,
+        prompt: str,
+        json_mode: bool = False,
+        *,
+        is_cancelled=None,
+        max_completion_tokens: int | None = None,
+        response_format: dict | None = None,
+        raise_on_truncated: bool = False,
+    ) -> str:
         messages = [
             {"role": "system", "content": SYSTEM_INSTRUCTION},
             {"role": "user", "content": prompt},
         ]
         if "_chat" in self.__dict__:
             return self._chat(messages, json_mode=json_mode)
-        return self._chat(messages, json_mode=json_mode, is_cancelled=is_cancelled)
+        return self._chat(
+            messages,
+            json_mode=json_mode,
+            is_cancelled=is_cancelled,
+            max_completion_tokens=max_completion_tokens,
+            response_format=response_format,
+            raise_on_truncated=raise_on_truncated,
+        )
 
     def _chat(
         self,
@@ -1201,25 +1377,57 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         json_mode: bool = False,
         *,
         is_cancelled=None,
+        max_completion_tokens: int | None = None,
+        response_format: dict | None = None,
+        raise_on_truncated: bool = False,
     ) -> str:
         if is_cancelled is not None and is_cancelled():
             return ""
-        payload: dict = {
-            "model": self._model,
-            "messages": messages,
-            "temperature": 0.2,
-        }
-        if json_mode:
+        limit = (
+            max_completion_tokens
+            if max_completion_tokens is not None
+            else (LUNA_SCENE_MAX_COMPLETION_TOKENS if json_mode else LUNA_TEXT_MAX_COMPLETION_TOKENS)
+        )
+        effective_response_format = (
+            response_format
+            if response_format is not None
+            else ({"type": "json_object"} if json_mode else None)
+        )
+        payload = openai_chat_payload(
+            self._model,
+            messages,
+            temperature=0.2,
+            luna_fallback=self._luna_fallback,
+            max_completion_tokens=limit,
+            response_format=effective_response_format,
+        )
+        if not self._luna_fallback and json_mode:
             payload["response_format"] = {"type": "json_object"}
+        post_kwargs = {"raise_on_truncated": True} if raise_on_truncated else {}
+        if self._luna_fallback:
+            if is_cancelled is not None and is_cancelled():
+                return ""
+            return post_openai_chat(
+                self._base_url,
+                self._api_key,
+                payload,
+                self._timeout,
+                require_complete=True,
+                **post_kwargs,
+            )
 
         try:
-            return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
+            return post_openai_chat(
+                self._base_url, self._api_key, payload, self._timeout, **post_kwargs
+            )
         except urllib.error.HTTPError as e:
             if is_cancelled is not None and is_cancelled():
                 return ""
             if json_mode and e.code == 400:
                 payload.pop("response_format", None)
-                return post_openai_chat(self._base_url, self._api_key, payload, self._timeout)
+                return post_openai_chat(
+                    self._base_url, self._api_key, payload, self._timeout, **post_kwargs
+                )
             raise
 
     def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
@@ -1250,7 +1458,12 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         if "_chat" in self.__dict__:
             raw = self._chat(messages, json_mode=True)
         else:
-            raw = self._chat(messages, json_mode=True, is_cancelled=is_cancelled)
+            raw = self._chat(
+                messages,
+                json_mode=True,
+                is_cancelled=is_cancelled,
+                response_format=LUNA_SCENE_RESPONSE_FORMAT,
+            )
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
         scene = parse_scene_json(raw, require_sentence=True)
@@ -1272,12 +1485,9 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             return self.analyze_image(image, is_cancelled=is_cancelled)
 
         b64 = base64.b64encode(img_bytes).decode("ascii")
-        payload = {
-            "model": self._model,
-            "temperature": 0.2,
-            "stream": True,
-            "response_format": {"type": "json_object"},
-            "messages": [
+        payload = openai_chat_payload(
+            self._model,
+            [
                 {"role": "system", "content": SYSTEM_INSTRUCTION},
                 {
                     "role": "user",
@@ -1290,9 +1500,20 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                     ],
                 },
             ],
-        }
+            temperature=0.2,
+            luna_fallback=self._luna_fallback,
+            max_completion_tokens=LUNA_SCENE_MAX_COMPLETION_TOKENS,
+            response_format=LUNA_SCENE_RESPONSE_FORMAT,
+        )
+        payload["stream"] = True
+        if not self._luna_fallback:
+            payload["response_format"] = {"type": "json_object"}
         chunks: list[str] = []
         last_sent, last_trans = "", ""
+        finish_reason = None
+        done = False
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
         try:
             with _open_openai_request(
                 self._base_url, self._api_key, payload, self._timeout
@@ -1305,10 +1526,16 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                         continue
                     data_str = line[5:].strip()
                     if data_str == "[DONE]":
+                        done = True
                         break
                     try:
                         obj = json.loads(data_str)
-                        delta = (obj.get("choices") or [{}])[0].get("delta", {}).get("content") or ""
+                        choice = (obj.get("choices") or [{}])[0]
+                        finish_reason = choice.get("finish_reason") or finish_reason
+                        delta_obj = choice.get("delta") or {}
+                        if self._luna_fallback and delta_obj.get("refusal"):
+                            return SceneAnalysis()
+                        delta = delta_obj.get("content") or ""
                     except (ValueError, AttributeError, IndexError, TypeError, RecursionError):
                         delta = ""
                     if delta:
@@ -1321,6 +1548,8 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         except Exception as e:
             if is_cancelled is not None and is_cancelled():
                 return SceneAnalysis()
+            if self._luna_fallback:
+                raise
             if isinstance(e, urllib.error.HTTPError):
                 if e.code == 400 and not (_is_auth_error(e) or _is_quota_error(e)):
                     return self.analyze_image(image, is_cancelled=is_cancelled)
@@ -1336,8 +1565,12 @@ class OpenAICompatExplainer(_CachedTextExplainer):
 
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
+        if self._luna_fallback and (not done or finish_reason != "stop"):
+            return SceneAnalysis()
         raw = "".join(chunks).strip()
         if not raw:
+            if self._luna_fallback:
+                return SceneAnalysis()
             return self.analyze_image(image, is_cancelled=is_cancelled)
         scene = parse_scene_json(raw, require_sentence=True)
         self._store_cached_scene(image, img_hash, scene)
@@ -1366,12 +1599,15 @@ class GeminiKeyFallback:
         paid,
         cooldown_sec: float = FREE_KEY_COOLDOWN_SEC,
         shared_state: _SharedKeyState | None = None,
+        *,
+        luna_fallback: bool = False,
     ):
         self._state = shared_state if shared_state is not None else _SharedKeyState()
         self._lock = self._state.lock
         self._free = free
         self._paid = paid
         self._cooldown_sec = max(0.0, float(cooldown_sec))
+        self._luna_fallback = luna_fallback
 
     @property
     def _free_blocked_until(self) -> float:
@@ -1409,6 +1645,8 @@ class GeminiKeyFallback:
                 or (time.monotonic() < self._state.free_blocked_until)
             )
         if use_paid:
+            if is_cancelled is not None and is_cancelled():
+                return None
             return fn(self._paid)
 
         try:
@@ -1420,13 +1658,32 @@ class GeminiKeyFallback:
                 or (can_fallback is not None and not can_fallback(e))
             ):
                 raise
+            if self._luna_fallback:
+                reason = _gemini_luna_fallback_reason(e)
+                if reason is None:
+                    raise
+                auth_failure = reason == "auth"
+            else:
+                auth_failure = _is_auth_error(e)
             with self._lock:
-                if _is_auth_error(e):
+                if is_cancelled is not None and is_cancelled():
+                    raise
+                if auth_failure:
                     self._state.free_permanently_dead = True
+                else:
+                    self._state.free_blocked_until = time.monotonic() + self._cooldown_sec
+                if self._luna_fallback:
+                    status = getattr(e, "code", None)
+                    duration = "앱 재시작까지" if auth_failure else f"{self._cooldown_sec:g}초간"
+                    print(
+                        f"Gemini → {LUNA_FALLBACK_MODEL} {duration} "
+                        f"(reason={reason}, status={status if isinstance(status, int) else '-'})",
+                        file=sys.stderr,
+                    )
+                elif auth_failure:
                     print(f"무료키 인증 오류({e}) → 유료키로 영구 전환", file=sys.stderr)
                 else:
                     reason = "할당량 제한(429)" if _is_quota_error(e) else f"에러: {e}"
-                    self._state.free_blocked_until = time.monotonic() + self._cooldown_sec
                     print(
                         f"무료키 실패({reason}) → {int(self._cooldown_sec)}초간 유료키로 전환",
                         file=sys.stderr,
@@ -1445,9 +1702,15 @@ class GeminiFallbackExplainer(Explainer):
         paid: Explainer,
         cooldown_sec: float = FREE_KEY_COOLDOWN_SEC,
         shared_state: _SharedKeyState | None = None,
+        *,
+        luna_fallback: bool = False,
     ):
         self._fb = GeminiKeyFallback(
-            free, paid, cooldown_sec=cooldown_sec, shared_state=shared_state
+            free,
+            paid,
+            cooldown_sec=cooldown_sec,
+            shared_state=shared_state,
+            luna_fallback=luna_fallback,
         )
         self._owned_persistent_cache: PersistentLLMCache | None = None
 
@@ -1514,12 +1777,27 @@ class GeminiFallbackExplainer(Explainer):
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
 
+        free_partial_shown = False
+
         def _call(b):
+            def _emit_partial(sentence, translation):
+                nonlocal free_partial_shown
+                if is_cancelled is not None and is_cancelled():
+                    return
+                if b is self._fb._free:
+                    free_partial_shown = True
+                elif free_partial_shown and not (sentence and translation):
+                    return
+                on_partial(sentence, translation)
+
+            callback = (
+                _emit_partial if self._fb._luna_fallback and on_partial is not None else on_partial
+            )
             if isinstance(b, Explainer):
                 return b.analyze_image_stream(
-                    image, on_partial=on_partial, is_cancelled=is_cancelled
+                    image, on_partial=callback, is_cancelled=is_cancelled
                 )
-            return b.analyze_image_stream(image, on_partial=on_partial)
+            return b.analyze_image_stream(image, on_partial=callback)
 
         res = self._fb.run(_call, is_cancelled=is_cancelled)
         return res if res is not None else SceneAnalysis()
@@ -1536,13 +1814,28 @@ class GeminiFallbackExplainer(Explainer):
         res = self._fb.run(_call, is_cancelled=is_cancelled)
         return res if res is not None else SceneAnalysis()
 
-    def prefetch_explanations(self, sentence: str, words: list[Morpheme]) -> dict[str, str]:
-        return self._fb.run(lambda b: b.prefetch_explanations(sentence, words))
+    def prefetch_explanations(
+        self, sentence: str, words: list[Morpheme], *, is_cancelled=None
+    ) -> dict[str, str]:
+        def _call(b):
+            prefetch = b.prefetch_explanations
+            if is_cancelled is not None and _accepts_is_cancelled(prefetch):
+                return prefetch(sentence, words, is_cancelled=is_cancelled)
+            return prefetch(sentence, words)
+
+        return self._fb.run(_call, is_cancelled=is_cancelled) or {}
 
     def refine_words_batch(self, items: list[tuple[str, str]]) -> dict[str, RefinedEntry]:
         return self._fb.run(
             lambda b: b.refine_words_batch(items),
-            can_fallback=lambda e: not _is_timeout_or_network_error(e),
+            can_fallback=lambda e: (
+                not isinstance(e, ResponseTruncatedError)
+                and (
+                    _gemini_luna_fallback_reason(e) != "transient"
+                    if self._fb._luna_fallback
+                    else not _is_timeout_or_network_error(e)
+                )
+            ),
         )
 
     def get_cached_explanation(self, word: str, sentence: str) -> str | None:
@@ -1574,9 +1867,45 @@ def _is_auth_error(e: Exception) -> bool:
     return code in (401, 403) or "API_KEY_INVALID" in msg or "PERMISSION_DENIED" in msg
 
 
+_TRANSIENT_HTTP_CODES = (408, 500, 502, 503, 504)
+
+
+def _gemini_luna_fallback_reason(error: Exception) -> str | None:
+    code = getattr(error, "code", None)
+    status = getattr(error, "status", None)
+    if code in (401, 403) or status in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+        return "auth"
+    if code == 429 or status == "RESOURCE_EXHAUSTED":
+        return "quota"
+    if code == 400:
+        # google.genai stores the response JSON in APIError.details.
+        details = getattr(error, "details", None)
+        if isinstance(details, dict):
+            body = details.get("error", details)
+            error_info = body.get("details") if isinstance(body, dict) else None
+            if isinstance(error_info, list) and any(
+                isinstance(info, dict) and info.get("reason") == "API_KEY_INVALID"
+                for info in error_info
+            ):
+                return "auth"
+    if code in _TRANSIENT_HTTP_CODES:
+        return "transient"
+    if code is not None:
+        return None
+    if isinstance(error, (TimeoutError, ConnectionError, urllib.error.URLError)):
+        return "transient"
+    for module_name in ("httpx", "httpx2"):
+        transport = sys.modules.get(module_name)
+        for name in ("TimeoutException", "NetworkError", "RemoteProtocolError", "ProxyError"):
+            error_type = getattr(transport, name, None)
+            if error_type is not None and isinstance(error, error_type):
+                return "transient"
+    return None
+
+
 def _is_timeout_or_network_error(e: Exception) -> bool:
     if isinstance(e, urllib.error.HTTPError):
-        return e.code in (408, 500, 502, 503, 504)
+        return e.code in _TRANSIENT_HTTP_CODES
     if isinstance(e, (TimeoutError, ConnectionError, urllib.error.URLError)):
         return True
     # Gemini SDK releases use either httpx or httpx2. Inspect the loaded transports
@@ -1586,7 +1915,7 @@ def _is_timeout_or_network_error(e: Exception) -> bool:
         if transport_error is not None and isinstance(e, transport_error):
             return True
     code = getattr(e, "code", None)
-    if code in (500, 502, 503, 504):
+    if code in _TRANSIENT_HTTP_CODES:
         return True
     msg = str(e).upper()
     return any(
@@ -1616,8 +1945,15 @@ def build_explainer() -> Explainer | None:
             print(f"OpenAI 호환 백엔드 초기화 실패: {e}", file=sys.stderr)
             return None
 
-    backend_pref = os.environ.get("LLM_BACKEND", LLM_BACKEND).strip().lower()
+    backend_pref = get_llm_backend()
     gemini_free = _make_gemini(os.environ.get("GEMINI_API_KEY"))
+    if gemini_free is not None and (luna_key := get_luna_fallback_key(backend_pref)):
+        return GeminiFallbackExplainer(
+            gemini_free,
+            OpenAICompatExplainer(luna_key, luna_fallback=True),
+            shared_state=SHARED_GEMINI_KEY_STATE,
+            luna_fallback=True,
+        )
     gemini_paid = _make_gemini(os.environ.get("GEMINI_API_KEY_PAID"))
     gemini_exp: Explainer | None = (
         GeminiFallbackExplainer(
