@@ -117,15 +117,44 @@ GEMINI_TIMEOUT_MS = _env_int("GEMINI_VISION_TIMEOUT_MS", 30000)
 # 무료키 실패(429 등) 시 유료키로 전환 후 다시 무료키를 시도하기까지의 쿨다운(초)
 FREE_KEY_COOLDOWN_SEC = _env_float("FREE_KEY_COOLDOWN_SEC", 60.0)
 
-# OpenAI 호환 API (OpenAI gpt-5.4-nano, Groq qwen/qwen3.8-27b, DeepSeek, Ollama 등)
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+# OpenAI API (기본 모델: gpt-6-luna; OPENAI_BASE_URL은 세션 2까지 임시 유지)
 OPENAI_API_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_OPENAI_MODEL = "gpt-6-luna"
+DEFAULT_OPENAI_TIMEOUT_MS = 30000
+
+
+def get_openai_api_key(env: Mapping[str, str] | None = None) -> str:
+    """환경변수에서 OPENAI_API_KEY를 동적으로 조회한다."""
+    source = os.environ if env is None else env
+    return str(source.get("OPENAI_API_KEY") or "").strip()
+
+
+def get_openai_model(env: Mapping[str, str] | None = None) -> str:
+    """환경변수에서 OPENAI_MODEL을 동적으로 조회한다 (미설정·공백 시 기본값)."""
+    source = os.environ if env is None else env
+    return str(source.get("OPENAI_MODEL") or "").strip() or DEFAULT_OPENAI_MODEL
+
+
+def get_openai_timeout_ms(env: Mapping[str, str] | None = None) -> int:
+    """환경변수에서 OPENAI_TIMEOUT_MS를 양의 정수로 조회한다 (비정수·<=0 시 기본값)."""
+    source = os.environ if env is None else env
+    val = str(source.get("OPENAI_TIMEOUT_MS") or "").strip()
+    if not val:
+        return DEFAULT_OPENAI_TIMEOUT_MS
+    try:
+        parsed = int(val)
+    except ValueError:
+        return DEFAULT_OPENAI_TIMEOUT_MS
+    return parsed if parsed > 0 else DEFAULT_OPENAI_TIMEOUT_MS
+
+
+OPENAI_API_KEY = get_openai_api_key()
 OPENAI_BASE_URL = (
     os.environ.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL).strip().rstrip("/")
 )
-DEFAULT_OPENAI_MODEL = "gpt-5.4-nano"
-OPENAI_MODEL = os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip() or DEFAULT_OPENAI_MODEL
-LUNA_FALLBACK_MODEL = "gpt-6-luna"
+OPENAI_MODEL = get_openai_model()
+OPENAI_TIMEOUT_MS = get_openai_timeout_ms()
+LUNA_FALLBACK_MODEL = DEFAULT_OPENAI_MODEL
 
 # 원샷(One-Shot) 모드: 캡처 1회 호출로 [원문 OCR + 한국어 번역 + 핵심 단어 풀이] 동시 추출
 ONE_SHOT_MODE = _env_bool("ONE_SHOT_MODE", True)
