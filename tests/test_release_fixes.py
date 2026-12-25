@@ -680,61 +680,6 @@ class P1ReleaseFixesTests(unittest.TestCase):
             sel = RegionSelector()
             self.assertIsNone(sel.get_selection())
 
-    def test_p1_8_ocr_fallback_retries_after_transient_init_failure_but_stops_on_import_error(self) -> None:
-        from ocr.fallback import OcrWithFallback
-
-        now = [100.0]
-        primary = MagicMock()
-        primary.ocr.side_effect = RuntimeError("vision offline")
-
-        # 1) 네트워크 등 일시적 초기화 실패 → 쿨다운 동안 스킵 후 복구 시 재시도 성공
-        attempts = {"n": 0}
-        fb_engine = MagicMock()
-        fb_engine.ocr.return_value = "복구성공"
-
-        def _transient_factory():
-            attempts["n"] += 1
-            if attempts["n"] == 1:
-                raise ConnectionError("download interrupted")
-            return fb_engine
-
-        wrapper = OcrWithFallback(
-            primary,
-            _transient_factory,
-            retry_sec=60.0,
-            fallback_retry_sec=30.0,
-            clock=lambda: now[0],
-        )
-        self.assertEqual(wrapper.ocr("img"), "")
-        self.assertEqual(attempts["n"], 1)
-        # 쿨다운 중 재호출 안 함
-        now[0] += 10.0
-        self.assertEqual(wrapper.ocr("img"), "")
-        self.assertEqual(attempts["n"], 1)
-        # 쿨다운 만료 후 재시도 성공
-        now[0] += 25.0
-        self.assertEqual(wrapper.ocr("img"), "복구성공")
-        self.assertEqual(attempts["n"], 2)
-
-        # 2) ImportError 등 영구 실패는 세션 내 재시도하지 않음
-        perm_attempts = {"n": 0}
-
-        def _missing_pkg_factory():
-            perm_attempts["n"] += 1
-            raise ModuleNotFoundError("manga_ocr")
-
-        wrapper2 = OcrWithFallback(
-            primary,
-            _missing_pkg_factory,
-            retry_sec=60.0,
-            fallback_retry_sec=10.0,
-            clock=lambda: now[0],
-        )
-        self.assertEqual(wrapper2.ocr("img"), "")
-        now[0] += 100.0
-        self.assertEqual(wrapper2.ocr("img"), "")
-        self.assertEqual(perm_attempts["n"], 1)
-
     def test_p1_9_setup_jamdict_db_verifies_integrity_sha256_timeout_and_atomic_replace(self) -> None:
         import hashlib
         import io
@@ -1101,14 +1046,13 @@ class P1ReleaseFixesTests(unittest.TestCase):
             finally:
                 store_b2.close()
 
-    def test_p1_review_6_cancelled_vision_ocr_does_not_call_local_fallback(
+    def test_p1_review_6_cancelled_vision_ocr_returns_empty_and_skips_network(
         self,
     ) -> None:
         from unittest.mock import patch
         from urllib.error import HTTPError
 
         from main import _analyze_capture
-        from ocr.fallback import OcrWithFallback
         from ocr.vision import OpenAIVisionOcr
 
         img = Image.new("RGB", (32, 32), "white")
@@ -1130,28 +1074,7 @@ class P1ReleaseFixesTests(unittest.TestCase):
             )
         self.assertEqual((text, morphs, trans), ("", [], ""))
 
-        # 2) OcrWithFallback 래핑에서도 로컬 폴백·쿨다운 오염 모두 차단
-        cancelled2 = {"v": False}
-        local_factory = MagicMock()
-
-        def _fail_cancel2(*_args, **_kwargs):
-            cancelled2["v"] = True
-            raise HTTPError("https://api.openai.com/v1/chat/completions", 429, "Rate", None, None)
-
-        wrapped = OcrWithFallback(OpenAIVisionOcr("test-key"), local_factory)
-        with patch("ocr.vision.post_openai_chat", side_effect=_fail_cancel2):
-            text2, morphs2, trans2 = _analyze_capture(
-                img,
-                wrapped,
-                explainer=None,
-                one_shot=False,
-                is_cancelled=lambda: cancelled2["v"],
-            )
-        self.assertEqual((text2, morphs2, trans2), ("", [], ""))
-        local_factory.assert_not_called()
-        self.assertEqual(wrapped._primary_blocked_until, 0.0)
-
-        # 3) 사전 취소 상태에서는 네트워크 요청을 호출하지 않음
+        # 2) 사전 취소 상태에서는 네트워크 요청을 호출하지 않음
         with patch("ocr.vision.post_openai_chat") as post:
             self.assertEqual(OpenAIVisionOcr("test-key").ocr(img, is_cancelled=lambda: True), "")
             post.assert_not_called()
@@ -1408,30 +1331,6 @@ class P2ReleaseFixesTests(unittest.TestCase):
             self.assertTrue(dictionary.available())
             self.assertEqual(dictionary.kanji_info("裏")["on"], ["リ"])
             self.assertEqual(dictionary.lookup_word("裏切り"), "배신")
-
-    def test_cancelled_local_ocr_initialization_skips_inference(self) -> None:
-        from ocr.fallback import OcrWithFallback
-
-        primary = MagicMock()
-        primary.ocr.return_value = ""
-        fallback = MagicMock()
-        fallback.ocr.return_value = "猫"
-        cancelled = False
-
-        def load_fallback():
-            nonlocal cancelled
-            cancelled = True
-            return fallback
-
-        factory = MagicMock(side_effect=load_fallback)
-        ocr = OcrWithFallback(primary, factory)
-        old_image = object()
-        new_image = object()
-        self.assertEqual(ocr.ocr(old_image, is_cancelled=lambda: cancelled), "")
-        fallback.ocr.assert_not_called()
-        self.assertEqual(ocr.ocr(new_image), "猫")
-        self.assertIs(fallback.ocr.call_args.args[0], new_image)
-        factory.assert_called_once()
 
     def test_installer_rejects_kanji_only_database(self) -> None:
         import sqlite3

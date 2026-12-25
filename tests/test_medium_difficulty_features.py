@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from tests.test_ui_fixes import _install_qt_stubs_if_needed
 
@@ -27,7 +27,6 @@ from morph.tokenizer import (
     format_inline_furigana,
     merge_morphemes,
 )
-from ocr.segment import segment_lines
 from review.store import Saved, VocabStore
 from review.study import ReviewSession, mask_cloze_context, speak_japanese
 from review.view import ReviewWindow
@@ -309,27 +308,7 @@ class StreamingTranslationTests(unittest.TestCase):
         overlay.show_partial_translation.assert_called_once()
 
 
-class SegmentationAndSmallImageTests(unittest.TestCase):
-    def test_segment_lines_splits_vertical_columns_right_to_left(self) -> None:
-        img = Image.new("L", (100, 300), 255)
-        draw = ImageDraw.Draw(img)
-        draw.rectangle([10, 20, 35, 260], fill=0)
-        draw.rectangle([65, 20, 90, 260], fill=0)
-
-        parts = segment_lines(img.convert("RGB"))
-        self.assertEqual(len(parts), 2)
-        self.assertLess(parts[0].width, 80)
-        self.assertLess(parts[1].width, 80)
-
-    def test_segment_lines_splits_multiline_horizontal_top_to_bottom(self) -> None:
-        img = Image.new("L", (240, 120), 255)
-        draw = ImageDraw.Draw(img)
-        draw.rectangle([15, 10, 220, 42], fill=0)
-        draw.rectangle([15, 78, 220, 110], fill=0)
-
-        parts = segment_lines(img.convert("RGB"))
-        self.assertEqual(len(parts), 2)
-
+class SmallImageEncodingTests(unittest.TestCase):
     def test_encode_image_for_vision_uses_high_quality_for_small_capture(self) -> None:
         small = Image.new("RGB", (120, 40), "white")
         qualities: list[int] = []

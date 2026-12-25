@@ -1,7 +1,8 @@
-"""Session 3 regression tests: GPT-only capture pipeline, logs, UI hints, and refinement."""
+"""Session 3 & 4 regression tests: GPT-only capture pipeline, local OCR removal, logs, UI hints, and refinement."""
 
 from __future__ import annotations
 
+import ast
 import http.client
 import io
 import json
@@ -10,6 +11,7 @@ import re
 import sys
 import unittest
 import urllib.error
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from PIL import Image
@@ -32,7 +34,6 @@ import ocr as ocr_pkg
 from llm import backend
 from llm.backend import OpenAIExplainer, SceneAnalysis
 from morph.tokenizer import Morpheme
-from ocr.fallback import OcrWithFallback
 from ocr.vision import OpenAIVisionOcr
 from review.store import Saved, VocabStore
 from review.view import ReviewWindow
@@ -92,40 +93,32 @@ class TestAnalyzeCaptureShortCircuit(unittest.TestCase):
             http.client.IncompleteRead(b"partial"),
         )
         for streaming in (True, False):
-            for wrapped in (False, True):
-                for err in errors:
-                    with self.subTest(streaming=streaming, wrapped=wrapped, err=repr(err)):
-                        explainer = OpenAIExplainer(api_key="sk-test", model="gpt-6-luna")
-                        vision_ocr = OpenAIVisionOcr(api_key="sk-test", model="gpt-6-luna")
-                        local_factory = MagicMock()
-                        ocr = (
-                            OcrWithFallback(vision_ocr, local_factory)
-                            if wrapped
-                            else vision_ocr
+            for err in errors:
+                with self.subTest(streaming=streaming, err=repr(err)):
+                    explainer = OpenAIExplainer(api_key="sk-test", model="gpt-6-luna")
+                    vision_ocr = OpenAIVisionOcr(api_key="sk-test", model="gpt-6-luna")
+                    on_partial = MagicMock() if streaming else None
+                    with (
+                        patch.object(backend, "_OPENAI_URL_OPENER") as opener,
+                        patch.object(
+                            vision_ocr, "ocr", wraps=vision_ocr.ocr
+                        ) as ocr_spy,
+                        patch.object(
+                            explainer, "analyze_text", wraps=explainer.analyze_text
+                        ) as text_spy,
+                    ):
+                        opener.open.side_effect = err
+                        res = main._analyze_capture(
+                            self.image,
+                            vision_ocr,
+                            explainer,
+                            one_shot=True,
+                            on_partial=on_partial,
                         )
-                        on_partial = MagicMock() if streaming else None
-                        with (
-                            patch.object(backend, "_OPENAI_URL_OPENER") as opener,
-                            patch.object(
-                                vision_ocr, "ocr", wraps=vision_ocr.ocr
-                            ) as ocr_spy,
-                            patch.object(
-                                explainer, "analyze_text", wraps=explainer.analyze_text
-                            ) as text_spy,
-                        ):
-                            opener.open.side_effect = err
-                            res = main._analyze_capture(
-                                self.image,
-                                ocr,
-                                explainer,
-                                one_shot=True,
-                                on_partial=on_partial,
-                            )
-                            self.assertEqual(res, ("", [], ""))
-                            self.assertEqual(opener.open.call_count, 1)
-                            self.assertEqual(ocr_spy.call_count, 0)
-                            self.assertEqual(text_spy.call_count, 0)
-                            local_factory.assert_not_called()
+                        self.assertEqual(res, ("", [], ""))
+                        self.assertEqual(opener.open.call_count, 1)
+                        self.assertEqual(ocr_spy.call_count, 0)
+                        self.assertEqual(text_spy.call_count, 0)
 
     def test_cancelled_oneshot_error_returns_empty_silently_without_ocr(self) -> None:
         for err in (TimeoutError("timed out"), ValueError("bad schema")):
@@ -324,18 +317,22 @@ class TestStartupLogsAndOcrFactory(unittest.TestCase):
                 "legacy_missing_openai",
                 {"GEMINI_API_KEY": "AIza-old"},
                 None,
+                None,
                 True,
                 "LLM:X(.env OPENAI_API_KEY 설정)",
+                "모드:단어장/사전 전용",
             ),
             (
                 "openai_configured",
                 {"OPENAI_API_KEY": "sk-live"},
+                MagicMock(),
                 OpenAIExplainer("sk-live", model="gpt-6-luna"),
                 False,
                 "LLM:O(gpt-6-luna)",
+                "모드:원샷(1회호출)",
             ),
         )
-        for label, env, explainer, expect_warning, expected_llm in cases:
+        for label, env, ocr_engine, explainer, expect_warning, expected_llm, expected_mode in cases:
             with self.subTest(case=label):
                 stdout_buf = io.StringIO()
                 stderr_buf = io.StringIO()
@@ -353,7 +350,7 @@ class TestStartupLogsAndOcrFactory(unittest.TestCase):
                     patch("main.SingleInstanceGuard", mock_guard),
                     patch("main.QApplication", return_value=mock_app),
                     patch("main.QFont"),
-                    patch("main.build_ocr", return_value=MagicMock()),
+                    patch("main.build_ocr", return_value=ocr_engine),
                     patch("main.Dictionary", mock_dict),
                     patch("main.build_explainer", return_value=explainer),
                     patch("main.VocabStore", mock_vocab),
@@ -369,6 +366,7 @@ class TestStartupLogsAndOcrFactory(unittest.TestCase):
                 out = stdout_buf.getvalue()
                 err = stderr_buf.getvalue()
                 self.assertIn(expected_llm, out)
+                self.assertIn(expected_mode, out)
                 self.assertNotIn("gemini", out.lower())
                 if expect_warning:
                     self.assertIn("GEMINI_API_KEY", err)
@@ -388,20 +386,47 @@ class TestStartupLogsAndOcrFactory(unittest.TestCase):
             patch("sys.stdout", out_with_key),
         ):
             engine = ocr_pkg.build_ocr(verbose=True)
-        self.assertIsInstance(engine, OcrWithFallback)
-        self.assertIn("OpenAI GPT 비전(gpt-6-luna)", out_with_key.getvalue())
+        self.assertIsInstance(engine, OpenAIVisionOcr)
+        self.assertEqual(out_with_key.getvalue().strip(), "OCR: OpenAI GPT 비전(gpt-6-luna)")
         self.assertNotIn("gemini", out_with_key.getvalue().lower())
+        self.assertNotIn("폴백", out_with_key.getvalue())
+
+        out_custom_model = io.StringIO()
+        with (
+            patch.dict(
+                os.environ,
+                {"OPENAI_API_KEY": "sk-live", "OPENAI_MODEL": "gpt-6-mini"},
+                clear=True,
+            ),
+            patch("sys.stdout", out_custom_model),
+        ):
+            custom_engine = ocr_pkg.build_ocr(verbose=True)
+        self.assertIsInstance(custom_engine, OpenAIVisionOcr)
+        self.assertEqual(out_custom_model.getvalue().strip(), "OCR: OpenAI GPT 비전(gpt-6-mini)")
 
         out_no_key = io.StringIO()
         with (
             patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=True),
-            patch("ocr.manga.MangaOcrEngine", return_value=MagicMock()) as manga_cls,
             patch("sys.stdout", out_no_key),
         ):
-            ocr_pkg.build_ocr(verbose=True)
-        manga_cls.assert_called_once()
-        self.assertIn("OPENAI_API_KEY", out_no_key.getvalue())
+            no_key_engine = ocr_pkg.build_ocr(verbose=True)
+        self.assertIsNone(no_key_engine)
+        self.assertEqual(
+            out_no_key.getvalue().strip(),
+            "OCR: OPENAI_API_KEY 미설정 (화면 캡처 번역 비활성 — 단어장/사전만 사용 가능)",
+        )
         self.assertNotIn("gemini", out_no_key.getvalue().lower())
+
+        for env, expected_cls in (
+            ({"OPENAI_API_KEY": "sk-live"}, OpenAIVisionOcr),
+            ({"OPENAI_API_KEY": ""}, type(None)),
+        ):
+            with self.subTest(verbose=False, env=env):
+                quiet = io.StringIO()
+                with patch.dict(os.environ, env, clear=True), patch("sys.stdout", quiet):
+                    result = ocr_pkg.build_ocr(verbose=False)
+                self.assertIsInstance(result, expected_cls)
+                self.assertEqual(quiet.getvalue(), "")
 
 
 class TestOverlayAndReviewGptOnly(unittest.TestCase):
@@ -589,6 +614,182 @@ class TestOverlayAndReviewGptOnly(unittest.TestCase):
             win.close()
             self._finish_refine(win)
             store.close()
+
+
+class TestLocalOcrRemovalAndSelftest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
+
+    def test_analyze_capture_guards_ocr_none_without_calling_call_ocr(self) -> None:
+        image = Image.new("RGB", (32, 32), "white")
+
+        # 1) explainer=None, one_shot=True
+        stderr_1 = io.StringIO()
+        with patch("main.call_ocr") as call_ocr_mock, patch("sys.stderr", stderr_1):
+            res = main._analyze_capture(image, ocr=None, explainer=None, one_shot=True)
+        self.assertEqual(res, ("", [], ""))
+        call_ocr_mock.assert_not_called()
+        self.assertIn("OPENAI_API_KEY", stderr_1.getvalue())
+
+        # 2) explainer present, one_shot=False
+        expl_2 = MagicMock(spec=OpenAIExplainer)
+        stderr_2 = io.StringIO()
+        with patch("main.call_ocr") as call_ocr_mock, patch("sys.stderr", stderr_2):
+            res = main._analyze_capture(image, ocr=None, explainer=expl_2, one_shot=False)
+        self.assertEqual(res, ("", [], ""))
+        call_ocr_mock.assert_not_called()
+        expl_2.analyze_image_stream.assert_not_called()
+        self.assertIn("OPENAI_API_KEY", stderr_2.getvalue())
+
+        # 3) one_shot=True, empty SceneAnalysis
+        expl_3 = MagicMock(spec=OpenAIExplainer)
+        expl_3.analyze_image_stream.return_value = SceneAnalysis()
+        stderr_3 = io.StringIO()
+        with patch("main.call_ocr") as call_ocr_mock, patch("sys.stderr", stderr_3):
+            res = main._analyze_capture(
+                image, ocr=None, explainer=expl_3, one_shot=True, on_partial=MagicMock()
+            )
+        self.assertEqual(res, ("", [], ""))
+        call_ocr_mock.assert_not_called()
+        self.assertIn("OPENAI_API_KEY", stderr_3.getvalue())
+
+        # 4) one_shot=True, non-infra ValueError
+        expl_4 = MagicMock(spec=OpenAIExplainer)
+        expl_4.analyze_image_stream.side_effect = ValueError("bad schema")
+        stderr_4 = io.StringIO()
+        with patch("main.call_ocr") as call_ocr_mock, patch("sys.stderr", stderr_4):
+            res = main._analyze_capture(
+                image, ocr=None, explainer=expl_4, one_shot=True, on_partial=MagicMock()
+            )
+        self.assertEqual(res, ("", [], ""))
+        call_ocr_mock.assert_not_called()
+        err_4 = stderr_4.getvalue()
+        self.assertIn("OCR 엔진 없음", err_4)
+        self.assertIn("bad schema", err_4)
+        self.assertEqual(len(err_4.strip().splitlines()), 1)
+
+        # 5) one_shot=True succeeds without OCR
+        morph = Morpheme(surface="猫", lemma="猫", reading="ねこ", pos="名詞")
+        expl_5 = MagicMock(spec=OpenAIExplainer)
+        expl_5.analyze_image_stream.return_value = SceneAnalysis(
+            sentence="猫", translation="고양이", morphs=[morph]
+        )
+        with patch("main.call_ocr") as call_ocr_mock:
+            res = main._analyze_capture(
+                image, ocr=None, explainer=expl_5, one_shot=True, on_partial=MagicMock()
+            )
+        self.assertEqual(res, ("猫", [morph], "고양이"))
+        call_ocr_mock.assert_not_called()
+
+        # 6) already cancelled
+        stderr_6 = io.StringIO()
+        with patch("main.call_ocr") as call_ocr_mock, patch("sys.stderr", stderr_6):
+            res = main._analyze_capture(
+                image, ocr=None, explainer=None, one_shot=True, is_cancelled=lambda: True
+            )
+        self.assertEqual(res, ("", [], ""))
+        call_ocr_mock.assert_not_called()
+        self.assertEqual(stderr_6.getvalue(), "")
+
+    def test_call_ocr_returns_empty_when_engine_is_none(self) -> None:
+        self.assertEqual(main.call_ocr(None, Image.new("RGB", (8, 8), "white")), "")
+
+    def test_coordinator_ocr_worker_handles_ocr_none_without_traceback(self) -> None:
+        image = Image.new("RGB", (32, 32), "white")
+        overlay = MagicMock()
+        coord = main.CaptureCoordinator(
+            overlay=overlay,
+            ocr=None,
+            explainer=None,
+            bridge=main.Bridge(),
+            select_fn=lambda: None,
+            capture_rect_fn=lambda r: None,
+            one_shot=True,
+        )
+        coord.req_id = 1
+        coord.busy = True
+        stderr_buf = io.StringIO()
+        with patch("sys.stderr", stderr_buf):
+            coord._ocr_worker(1, image, QRect(0, 0, 100, 50))
+            self._app.processEvents()
+        self.assertFalse(coord.busy)
+        overlay.hide.assert_called_once()
+        overlay.show_result.assert_not_called()
+        self.assertNotIn("Traceback", stderr_buf.getvalue())
+        self.assertIn("OPENAI_API_KEY", stderr_buf.getvalue())
+
+    def test_selftest_reports_runtime_without_legacy_ml_imports(self) -> None:
+        tree = ast.parse(Path(main.__file__).read_text(encoding="utf-8"))
+        selftest_fn = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_selftest"
+        )
+        imported_modules: set[str] = set()
+        for node in ast.walk(selftest_fn):
+            if isinstance(node, ast.Import):
+                imported_modules.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module)
+        self.assertTrue(imported_modules.issubset({"os", "ocr.vision"}), imported_modules)
+
+        tok = Morpheme(surface="食べました", lemma="食べる", reading="たべました", pos="動詞")
+        cases = (
+            (
+                "configured",
+                object(),
+                object(),
+                False,
+                "SELFTEST OK | tokens ['食べました'] | dict True | vocab 3 | llm O | vision cfg | supabase X",
+            ),
+            (
+                "unconfigured_supabase_cfg",
+                None,
+                None,
+                True,
+                "SELFTEST OK | tokens ['食べました'] | dict True | vocab 3 | llm X | vision X | supabase cfg",
+            ),
+        )
+        for label, explainer_obj, vision_obj, supabase_cfg, expected_out in cases:
+            with self.subTest(case=label):
+                dict_mock = MagicMock()
+                dict_mock.return_value.available.return_value = True
+                vocab_mock = MagicMock()
+                vocab_mock.return_value.count.return_value = 3
+                overlay_mock = MagicMock()
+                stdout_buf = io.StringIO()
+                with (
+                    patch("main.tokenize", return_value=[tok]),
+                    patch("main.Dictionary", dict_mock),
+                    patch("main.VocabStore", vocab_mock),
+                    patch("main.Overlay", return_value=overlay_mock),
+                    patch("main.build_explainer", return_value=explainer_obj),
+                    patch("ocr.vision.build_vision_ocr", return_value=vision_obj),
+                    patch("main.is_supabase_configured", return_value=supabase_cfg),
+                    patch("sys.stdout", stdout_buf),
+                ):
+                    rc = main._selftest()
+                self.assertEqual(rc, 0)
+                self.assertEqual(stdout_buf.getvalue().strip(), expected_out)
+                vocab_mock.return_value.close.assert_called_once()
+                overlay_mock.close.assert_called_once()
+
+    def test_ocr_package_only_contains_vision_modules_and_phase0_files_removed(self) -> None:
+        ocr_dir = Path(ocr_pkg.__file__).parent
+        self.assertEqual(
+            sorted(p.name for p in ocr_dir.glob("*.py")),
+            ["__init__.py", "base.py", "vision.py"],
+        )
+        repo_root = Path(main.__file__).resolve().parent
+        self.assertEqual(
+            sorted(p.name for p in repo_root.glob("*.py")),
+            ["config.py", "main.py"],
+        )
+        self.assertEqual(
+            sorted(p.name for p in repo_root.glob("requirements*.txt")),
+            ["requirements-dev.txt", "requirements.txt"],
+        )
 
 
 if __name__ == "__main__":

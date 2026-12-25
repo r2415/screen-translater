@@ -84,24 +84,6 @@ def test_dictionary_recovers_after_startup_database_lock(tmp_path):
         lock.close()
 
 
-def test_ocr_cancelled_during_local_model_load_skips_inference():
-    from ocr.fallback import OcrWithFallback
-
-    primary = Mock()
-    primary.ocr.return_value = ""
-    fallback = Mock()
-    cancelled = False
-
-    def load():
-        nonlocal cancelled
-        cancelled = True
-        return fallback
-
-    engine = OcrWithFallback(primary, load)
-    engine.ocr(object(), is_cancelled=lambda: cancelled)
-    fallback.ocr.assert_not_called()
-
-
 def test_installer_rejects_character_only_database(tmp_path):
     from tools.setup_jamdict_db import verify_jamdict_db
 
