@@ -1,4 +1,4 @@
-"""Session 3 & 4 regression tests: GPT-only capture pipeline, local OCR removal, logs, UI hints, and refinement."""
+"""Session 3, 4 & 5 regression tests: GPT-only capture pipeline, local OCR removal, logs, UI hints, refinement, packaging, and docs."""
 
 from __future__ import annotations
 
@@ -789,6 +789,239 @@ class TestLocalOcrRemovalAndSelftest(unittest.TestCase):
         self.assertEqual(
             sorted(p.name for p in repo_root.glob("requirements*.txt")),
             ["requirements-dev.txt", "requirements.txt"],
+        )
+
+
+class TestSession5PackagingAndDocs(unittest.TestCase):
+    @staticmethod
+    def _repo_root() -> Path:
+        return Path(main.__file__).resolve().parent
+
+    def test_requirements_txt_contains_only_lightweight_runtime_deps(self) -> None:
+        raw = (self._repo_root() / "requirements.txt").read_text(encoding="utf-8")
+        pkgs = {
+            re.split(r"[<>=!~;]", line.strip(), maxsplit=1)[0].strip().lower()
+            for line in raw.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        self.assertEqual(
+            pkgs,
+            {
+                "fugashi[unidic-lite]",
+                "pyside6",
+                "pynput",
+                "pillow",
+                "python-dotenv",
+                "jamdict",
+            },
+        )
+        lowered = raw.lower()
+        for forbidden in (
+            "google-genai",
+            "manga-ocr",
+            "torch",
+            "numpy",
+            "transformers",
+            "tokenizers",
+        ):
+            self.assertNotIn(forbidden, lowered)
+
+    def test_build_spec_removes_legacy_ml_and_gemini_hooks_and_parses_cleanly(self) -> None:
+        raw = (self._repo_root() / "build.spec").read_text(encoding="utf-8")
+        tree = ast.parse(raw, filename="build.spec")
+        str_constants = {
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        lowered = raw.lower()
+        for forbidden in (
+            "google.genai",
+            "google-genai",
+            "torch",
+            "pytorch",
+            "manga_ocr",
+            "manga-ocr",
+            "transformers",
+            "tokenizers",
+            "huggingface",
+        ):
+            self.assertNotIn(forbidden, lowered)
+        for required in (
+            "dictionary/hanja_kr.json",
+            "fugashi",
+            "unidic_lite",
+            "jamdict",
+            "chirptext",
+            "puchikarui",
+            "jaconv",
+            "pynput.keyboard._win32",
+            "pynput.mouse._win32",
+        ):
+            self.assertIn(required, str_constants)
+
+    def test_env_example_is_gpt_only_with_gpt6_luna_default(self) -> None:
+        env_path = self._repo_root() / ".env.example"
+        raw = env_path.read_text(encoding="utf-8")
+        active_lines = [
+            line.strip()
+            for line in raw.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertEqual(active_lines, ["OPENAI_API_KEY="])
+        for entry in (
+            "OPENAI_API_KEY=",
+            "# OPENAI_MODEL=gpt-6-luna",
+            "# OPENAI_TIMEOUT_MS=30000",
+            "# ONE_SHOT_MODE=true",
+            "# CAPTURE_HOTKEY=<alt>+c",
+            "# RECAPTURE_HOTKEY=<alt>+r",
+            "# REVIEW_HOTKEY=<alt>+v",
+            "# QUIT_HOTKEY=<alt>+x",
+            "# SUPABASE_URL=",
+            "# SUPABASE_ANON_KEY=",
+            "# SUPABASE_EMAIL=",
+            "# SUPABASE_PASSWORD=",
+            "# SUPABASE_SYNC_ENABLED=true",
+        ):
+            self.assertIn(entry, raw)
+        forbidden_re = re.compile(
+            r"gemini|google[-.]genai|llm_backend|free_key_cooldown|"
+            r"openai_fallback_api_key|openai_base_url|groq|deepseek|ollama|"
+            r"openrouter|manga[-_]ocr|gpt-5\.4|qwen3|google ai studio",
+            re.IGNORECASE,
+        )
+        self.assertIsNone(forbidden_re.search(raw))
+
+        import config
+
+        fake_env: dict[str, str] = {}
+        with patch.dict(os.environ, fake_env, clear=True):
+            config._fallback_load_dotenv(env_path)
+            self.assertEqual(dict(os.environ), {"OPENAI_API_KEY": ""})
+
+    def test_readme_and_agents_have_no_non_gpt_or_local_ml_remnants(self) -> None:
+        forbidden_re = re.compile(
+            r"gemini|google[-.]genai|manga[-_]ocr|pytorch|\btorch\b|transformers|"
+            r"tokenizers|\bnumpy\b|llm_backend|openai_base_url|"
+            r"openai_fallback_api_key|free_key_cooldown|groq|deepseek|ollama|"
+            r"gpt-5\.4|qwen3|huggingface|유료\s*폴백",
+            re.IGNORECASE,
+        )
+        root = self._repo_root()
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        agents = (root / "AGENTS.md").read_text(encoding="utf-8")
+
+        for name, text in (("README.md", readme), ("AGENTS.md", agents)):
+            self.assertIn("gpt-6-luna", text, name)
+            self.assertIn("OPENAI_API_KEY", text, name)
+            match = forbidden_re.search(text)
+            self.assertIsNone(match, f"{name} matched {match.group(0) if match else ''}")
+
+        self.assertIn("OPENAI_TIMEOUT_MS", readme)
+        self.assertIn("OPENAI_MODEL", readme)
+        self.assertNotIn("### GPT-6 Luna 유료 폴백", readme)
+
+        self.assertIn("OpenAIExplainer", agents)
+        self.assertIn("OpenAIVisionOcr", agents)
+        self.assertIn("get_legacy_env_warning", agents)
+        self.assertNotIn("gemini-api", agents)
+
+    def test_production_code_has_no_legacy_ml_or_gemini_references(self) -> None:
+        root = self._repo_root()
+        files = [root / "config.py", root / "main.py"]
+        for dirname in ("capture", "dictionary", "llm", "morph", "ocr", "review", "ui"):
+            files.extend(sorted((root / dirname).rglob("*.py")))
+
+        forbidden_imports = {
+            "google",
+            "torch",
+            "manga_ocr",
+            "transformers",
+            "tokenizers",
+            "numpy",
+            "httpx",
+        }
+        forbidden_re = re.compile(
+            r"gemini|google[-.]genai|manga[-_]ocr|pytorch|\btorch\b|transformers|"
+            r"tokenizers|\bnumpy\b|llm_backend|openai_fallback_api_key|"
+            r"free_key_cooldown|luna_fallback|groq|deepseek|ollama|gpt-5\.4|"
+            r"qwen3|\bhttpx\b",
+            re.IGNORECASE,
+        )
+        allowed_config_lines = {
+            '"OPENAI_FALLBACK_API_KEY",',
+            '"GEMINI_API_KEY",',
+            '"GEMINI_API_KEY_PAID",',
+        }
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            tree = ast.parse(text, filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        self.assertNotIn(top, forbidden_imports, f"{path}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".")[0]
+                    self.assertNotIn(top, forbidden_imports, f"{path}: from {node.module}")
+            self.assertNotIn("OPENAI_BASE_URL", text, str(path))
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if path.name == "config.py" and line.strip() in allowed_config_lines:
+                    continue
+                match = forbidden_re.search(line)
+                self.assertIsNone(
+                    match,
+                    f"{path}:{lineno} matched {match.group(0) if match else ''}",
+                )
+
+    def test_todo_st054_line_references_point_to_actual_symbols(self) -> None:
+        root = self._repo_root()
+        todo_text = (root / "docs" / "TODO.md").read_text(encoding="utf-8")
+        st054_line = next(
+            line for line in todo_text.splitlines() if "**ST-054" in line
+        )
+        links = re.findall(
+            r"\[([^:\]]+):(\d+)\]\(\.\./([^#)]+)#L(\d+)\)",
+            st054_line,
+        )
+        self.assertEqual(len(links), 4, links)
+        resolved: list[tuple[str, int, str]] = []
+        for label_path, label_line, target_path, target_line in links:
+            self.assertEqual(label_path, target_path)
+            self.assertEqual(label_line, target_line)
+            lineno = int(target_line)
+            file_lines = (root / target_path).read_text(encoding="utf-8").splitlines()
+            self.assertTrue(1 <= lineno <= len(file_lines), f"{target_path}:{lineno}")
+            resolved.append((target_path, lineno, file_lines[lineno - 1]))
+
+        self.assertEqual(resolved[0][0], "llm/backend.py")
+        self.assertTrue(
+            resolved[0][2].lstrip().startswith("def _extract_json_string_field("),
+            resolved[0],
+        )
+        self.assertEqual(resolved[1][0], "llm/backend.py")
+        self.assertTrue(
+            resolved[1][2].lstrip().startswith("def parse_scene_json("),
+            resolved[1],
+        )
+        self.assertEqual(resolved[2][0], "llm/backend.py")
+        self.assertIn(
+            "parse_scene_json(raw, fallback_sentence=sentence)",
+            resolved[2][2],
+        )
+        self.assertEqual(resolved[3][0], "main.py")
+        self.assertIn("if one_shot and explainer is not None:", resolved[3][2])
+
+        main_tree = ast.parse((root / "main.py").read_text(encoding="utf-8"))
+        analyze_fn = next(
+            node
+            for node in main_tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_analyze_capture"
+        )
+        self.assertTrue(
+            analyze_fn.lineno <= resolved[3][1] <= (analyze_fn.end_lineno or 0),
+            (analyze_fn.lineno, resolved[3][1], analyze_fn.end_lineno),
         )
 
 
