@@ -895,7 +895,7 @@ class ReviewWindow(QWidget):
             self._btn_refine.setText("중지 중…")
         else:
             if self._explainer is None:
-                self._refine_status.setText("LLM API 키가 설정되지 않았습니다.")
+                self._refine_status.setText("OPENAI_API_KEY가 설정되지 않았습니다.")
                 self._refine_status.show()
                 return
             self._failed_refine_rows.clear()
