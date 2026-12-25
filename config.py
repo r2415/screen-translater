@@ -1,4 +1,4 @@
-"""런타임 설정 (환경변수 / .env). 코드 수정 없이 키·백엔드·모델 교체."""
+"""런타임 설정 (환경변수 / .env). 코드 수정 없이 키·모델 교체."""
 
 from __future__ import annotations
 
@@ -90,34 +90,7 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-# LLM 백엔드 선택: "auto" (기본: 설정된 키 자동 감지), "gemini", "openai"
-def get_llm_backend() -> str:
-    preference = os.environ.get("LLM_BACKEND", "auto").strip().lower()
-    return preference if preference in ("gemini", "openai") else "auto"
-
-
-LLM_BACKEND = get_llm_backend()
-
-
-def get_luna_fallback_key(backend_pref: str) -> str:
-    """Luna is an opt-in fallback for automatic backend selection."""
-    if backend_pref != "auto":
-        return ""
-    return os.environ.get("OPENAI_FALLBACK_API_KEY", "").strip()
-
-
-# Google Gemini (최신 3.5 세대 Stable 초경량·최저가 멀티모달 모델)
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
-GEMINI_VISION_MODEL = (
-    os.environ.get("GEMINI_VISION_MODEL", "").strip() or GEMINI_MODEL
-)
-GEMINI_TIMEOUT_MS = _env_int("GEMINI_VISION_TIMEOUT_MS", 30000)
-
-# 무료키 실패(429 등) 시 유료키로 전환 후 다시 무료키를 시도하기까지의 쿨다운(초)
-FREE_KEY_COOLDOWN_SEC = _env_float("FREE_KEY_COOLDOWN_SEC", 60.0)
-
-# OpenAI API (기본 모델: gpt-6-luna; OPENAI_BASE_URL은 세션 2까지 임시 유지)
+# OpenAI API (공식 엔드포인트 고정, 기본 모델: gpt-6-luna)
 OPENAI_API_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENAI_MODEL = "gpt-6-luna"
 DEFAULT_OPENAI_TIMEOUT_MS = 30000
@@ -148,13 +121,34 @@ def get_openai_timeout_ms(env: Mapping[str, str] | None = None) -> int:
     return parsed if parsed > 0 else DEFAULT_OPENAI_TIMEOUT_MS
 
 
-OPENAI_API_KEY = get_openai_api_key()
-OPENAI_BASE_URL = (
-    os.environ.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL).strip().rstrip("/")
+_LEGACY_API_KEY_ENV_VARS = (
+    "OPENAI_FALLBACK_API_KEY",
+    "GEMINI_API_KEY",
+    "GEMINI_API_KEY_PAID",
 )
+
+
+def get_legacy_env_warning(env: Mapping[str, str] | None = None) -> str:
+    """OPENAI_API_KEY 미설정 상태에서 레거시 API 키가 남아 있으면 1회 안내 문구를 반환한다."""
+    source = os.environ if env is None else env
+    if get_openai_api_key(source):
+        return ""
+    found = [
+        name for name in _LEGACY_API_KEY_ENV_VARS if str(source.get(name) or "").strip()
+    ]
+    if not found:
+        return ""
+    keys_text = ", ".join(found)
+    return (
+        f"레거시 환경변수({keys_text})가 감지되었지만 OPENAI_API_KEY가 비어 있습니다. "
+        "GPT 단일화(기본 모델: gpt-6-luna)에 따라 .env에 OPENAI_API_KEY를 설정하고 "
+        "기존 레거시 키는 제거해 주세요."
+    )
+
+
+OPENAI_API_KEY = get_openai_api_key()
 OPENAI_MODEL = get_openai_model()
 OPENAI_TIMEOUT_MS = get_openai_timeout_ms()
-LUNA_FALLBACK_MODEL = DEFAULT_OPENAI_MODEL
 
 # 원샷(One-Shot) 모드: 캡처 1회 호출로 [원문 OCR + 한국어 번역 + 핵심 단어 풀이] 동시 추출
 ONE_SHOT_MODE = _env_bool("ONE_SHOT_MODE", True)
