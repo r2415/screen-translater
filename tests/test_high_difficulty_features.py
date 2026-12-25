@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import json
-import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -15,7 +13,7 @@ from tests.test_ui_fixes import _install_qt_stubs_if_needed
 _install_qt_stubs_if_needed()
 
 from llm.backend import (
-    GeminiExplainer,
+    OpenAIExplainer,
     compute_dhash,
     hamming_distance,
 )
@@ -40,45 +38,6 @@ class _KeyEvent:
 
     def accept(self) -> None:
         self.accepted = True
-
-
-def _fake_google_modules():
-    google_mod = types.ModuleType("google")
-    genai_mod = types.ModuleType("google.genai")
-    types_mod = types.ModuleType("google.genai.types")
-
-    class _HttpOptions:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class _GenerateContentConfig:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class _Part:
-        @staticmethod
-        def from_bytes(data=b"", mime_type="image/webp"):
-            return (data, mime_type)
-
-    class _Models:
-        def generate_content(self, **_kwargs):
-            return types.SimpleNamespace(text="")
-
-    class _Client:
-        def __init__(self, **_kwargs):
-            self.models = _Models()
-
-    types_mod.HttpOptions = _HttpOptions
-    types_mod.GenerateContentConfig = _GenerateContentConfig
-    types_mod.Part = _Part
-    genai_mod.Client = _Client
-    genai_mod.types = types_mod
-    google_mod.genai = genai_mod
-    return {
-        "google": google_mod,
-        "google.genai": genai_mod,
-        "google.genai.types": types_mod,
-    }
 
 
 def _make_sample_text_box_image(cursor_color: int | None = None) -> Image.Image:
@@ -330,13 +289,12 @@ class PerceptualDHashAndPersistentCacheTests(unittest.TestCase):
             with (
                 self.subTest(persistent=persistent),
                 tempfile.TemporaryDirectory() as tmpdir,
-                patch.dict(sys.modules, _fake_google_modules()),
             ):
                 db_path = Path(tmpdir) / "llm_cache.db"
-                explainer = GeminiExplainer(api_key="k", model="m")
+                explainer = OpenAIExplainer(api_key="k", model="m")
                 if persistent:
                     cache = explainer.enable_persistent_cache(db_path)
-                explainer._gen = MagicMock(return_value=json.dumps({
+                explainer._chat = MagicMock(return_value=json.dumps({
                     "sentence": "大丈夫だ",
                     "translation": "괜찮아",
                     "words": [{"s": "大丈夫", "l": "大丈夫", "m": "괜찮음"}],
@@ -348,16 +306,16 @@ class PerceptualDHashAndPersistentCacheTests(unittest.TestCase):
                         cache.close()
 
                 if persistent:
-                    explainer = GeminiExplainer(api_key="k", model="m")
+                    explainer = OpenAIExplainer(api_key="k", model="m")
                     cache = explainer.enable_persistent_cache(db_path)
-                explainer._gen = MagicMock(return_value='{"sentence":"大変だ","translation":"큰일이야"}')
+                explainer._chat = MagicMock(return_value='{"sentence":"大変だ","translation":"큰일이야"}')
                 try:
                     self.assertEqual(explainer.analyze_image(img1.copy()).translation, "괜찮아")
                     if persistent:
                         self.assertEqual(explainer.explain("大丈夫", "大丈夫だ"), "괜찮음")
                     self.assertEqual(explainer.analyze_image(img2).translation, "큰일이야")
                     self.assertEqual(explainer.analyze_image(img2.copy()).translation, "큰일이야")
-                    self.assertEqual(explainer._gen.call_count, 1)
+                    self.assertEqual(explainer._chat.call_count, 1)
                 finally:
                     if persistent:
                         cache.close()
