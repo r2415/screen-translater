@@ -248,30 +248,16 @@ class TestOpenAIExplainerContract(unittest.TestCase):
             ]
             for idx, make_reply in enumerate(bad_streams):
                 with self.subTest(bad_stream=idx):
+                    attempt_expl = backend.OpenAIExplainer(api_key="sk-test", model="gpt-6-luna")
                     opener.open.reset_mock(side_effect=True)
                     opener.open.side_effect = [make_reply(), _stream(SCENE_JSON)]
-                    first = explainer.analyze_image_stream(self.image, on_partial=Mock())
+                    first = attempt_expl.analyze_image_stream(self.image, on_partial=Mock())
                     self.assertEqual(first, backend.SceneAnalysis())
                     self.assertEqual(opener.open.call_count, 1)
-                    # Verify bad stream was not cached: a new instance or fresh image re-requests.
-                    fresh_expl = backend.OpenAIExplainer(api_key="sk-test", model="gpt-6-luna")
-                    second = fresh_expl.analyze_image_stream(self.image, on_partial=Mock())
+                    # Verify bad stream was not cached on the same explainer instance.
+                    second = attempt_expl.analyze_image_stream(self.image, on_partial=Mock())
                     self.assertEqual(second.sentence, "猫がいる")
                     self.assertEqual(opener.open.call_count, 2)
-
-            # Confirm bad stream did not populate the same explainer's cache either.
-            opener.open.reset_mock(side_effect=True)
-            opener.open.side_effect = [_stream(), _stream(SCENE_JSON)]
-            same_expl = backend.OpenAIExplainer(api_key="sk-test", model="gpt-6-luna")
-            self.assertEqual(
-                same_expl.analyze_image_stream(self.image, on_partial=Mock()),
-                backend.SceneAnalysis(),
-            )
-            self.assertEqual(
-                same_expl.analyze_image_stream(self.image, on_partial=Mock()).sentence,
-                "猫がいる",
-            )
-            self.assertEqual(opener.open.call_count, 2)
 
             # Cancel inside on_partial returns empty and does not cache.
             cancel_expl = backend.OpenAIExplainer(api_key="sk-test", model="gpt-6-luna")
