@@ -14,16 +14,17 @@ import sys
 
 from config import (
     DEFAULT_GEMINI_MODEL,
-    DEFAULT_OPENAI_MODEL,
     GEMINI_TIMEOUT_MS,
     LUNA_FALLBACK_MODEL,
     OPENAI_API_BASE_URL,
     _env_int,
     get_llm_backend,
     get_luna_fallback_key,
+    get_openai_model,
+    get_openai_timeout_ms,
 )
 from llm.backend import (
-    LUNA_TEXT_MAX_COMPLETION_TOKENS,
+    OPENAI_TEXT_MAX_COMPLETION_TOKENS,
     SHARED_GEMINI_KEY_STATE,
     GeminiKeyFallback,
     encode_image_for_vision,
@@ -101,10 +102,12 @@ class OpenAIVisionOcr(OcrEngine):
             self._base_url = validate_openai_base_url(
                 base_url or os.environ.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL)
             )
-            self._model = (
-                model or os.environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
-            )
-        self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
+            self._model = (model or "").strip() or get_openai_model()
+        self._timeout = (
+            float(timeout_sec)
+            if (timeout_sec is not None and timeout_sec > 0)
+            else (get_openai_timeout_ms() / 1000.0)
+        )
 
     def ocr(self, image, *, is_cancelled=None) -> str:
         if is_cancelled is not None and is_cancelled():
@@ -129,7 +132,7 @@ class OpenAIVisionOcr(OcrEngine):
             ],
             temperature=0.0,
             luna_fallback=self._luna_fallback,
-            max_completion_tokens=LUNA_TEXT_MAX_COMPLETION_TOKENS,
+            max_completion_tokens=OPENAI_TEXT_MAX_COMPLETION_TOKENS,
         )
         if self._luna_fallback:
             if is_cancelled is not None and is_cancelled():

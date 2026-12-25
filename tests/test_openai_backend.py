@@ -14,6 +14,7 @@ from PIL import Image
 import config
 from llm import backend
 from morph.tokenizer import Morpheme
+from ocr import vision
 
 SCENE_JSON = '{"sentence":"猫がいる","translation":"고양이가 있다","words":[]}'
 
@@ -390,3 +391,38 @@ class TestOpenAIExplainerContract(unittest.TestCase):
                 self.assertEqual(opener.open.call_count, 1)
                 payload = json.loads(opener.open.call_args.args[0].data)
                 self.assertEqual(payload["response_format"], backend.SCENE_RESPONSE_FORMAT)
+
+
+class TestOpenAIVisionOcrPromotion(unittest.TestCase):
+    def test_openai_vision_ocr_uses_promoted_model_timeout_and_tokens(self):
+        with patch.dict(
+            os.environ,
+            {
+                "GEMINI_VISION_TIMEOUT_MS": "5000",
+                "OPENAI_TIMEOUT_MS": "14000",
+                "OPENAI_MODEL": "  ",
+            },
+        ):
+            ocr = vision.OpenAIVisionOcr("k")
+            self.assertEqual(ocr._model, "gpt-6-luna")
+            self.assertEqual(ocr._timeout, 14.0)
+            self.assertEqual(vision.OpenAIVisionOcr("k", timeout_sec=0)._timeout, 14.0)
+            self.assertEqual(vision.OpenAIVisionOcr("k", timeout_sec=-2)._timeout, 14.0)
+
+        with patch.dict(os.environ, {"OPENAI_MODEL": "gpt-6-alt"}):
+            self.assertEqual(vision.OpenAIVisionOcr("k")._model, "gpt-6-alt")
+
+        with patch.dict(os.environ, {"OPENAI_BASE_URL": "https://compat.example/v1"}):
+            compat_ocr = vision.OpenAIVisionOcr("k", luna_fallback=False)
+            self.assertEqual(compat_ocr._base_url, "https://compat.example/v1")
+
+        image = Image.new("RGB", (32, 32), "white")
+        luna_ocr = vision.OpenAIVisionOcr("k", luna_fallback=True)
+        with patch.object(backend, "_OPENAI_URL_OPENER") as opener:
+            opener.open.return_value = _completion("猫がいる")
+            self.assertEqual(luna_ocr.ocr(image), "猫がいる")
+            payload = json.loads(opener.open.call_args.args[0].data)
+        self.assertEqual(payload["model"], "gpt-6-luna")
+        self.assertEqual(payload["temperature"], 0.0)
+        self.assertEqual(payload["reasoning_effort"], "none")
+        self.assertEqual(payload["max_completion_tokens"], 2048)
