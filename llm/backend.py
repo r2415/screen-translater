@@ -36,7 +36,6 @@ from pathlib import Path
 
 from config import (
     DEFAULT_GEMINI_MODEL,
-    DEFAULT_OPENAI_MODEL,
     FREE_KEY_COOLDOWN_SEC,
     GEMINI_TIMEOUT_MS,
     LUNA_FALLBACK_MODEL,
@@ -45,6 +44,8 @@ from config import (
     VISION_WEBP_QUALITY,
     get_llm_backend,
     get_luna_fallback_key,
+    get_openai_model,
+    get_openai_timeout_ms,
 )
 from morph.tokenizer import (
     Morpheme,
@@ -432,11 +433,11 @@ def post_openai_chat(
     return (msg.get("content") or "").strip()
 
 
-LUNA_SCENE_MAX_COMPLETION_TOKENS = 4096
-LUNA_TEXT_MAX_COMPLETION_TOKENS = 2048
-LUNA_REFINE_MAX_COMPLETION_TOKENS = 8192
+OPENAI_SCENE_MAX_COMPLETION_TOKENS = 4096
+OPENAI_TEXT_MAX_COMPLETION_TOKENS = 2048
+OPENAI_REFINE_MAX_COMPLETION_TOKENS = 8192
 
-LUNA_SCENE_RESPONSE_FORMAT: dict[str, object] = {
+SCENE_RESPONSE_FORMAT: dict[str, object] = {
     "type": "json_schema",
     "json_schema": {
         "name": "scene_analysis",
@@ -472,13 +473,19 @@ LUNA_SCENE_RESPONSE_FORMAT: dict[str, object] = {
     },
 }
 
+# 세션 2에서 제거할 임시 호환 별칭
+LUNA_SCENE_MAX_COMPLETION_TOKENS = OPENAI_SCENE_MAX_COMPLETION_TOKENS
+LUNA_TEXT_MAX_COMPLETION_TOKENS = OPENAI_TEXT_MAX_COMPLETION_TOKENS
+LUNA_REFINE_MAX_COMPLETION_TOKENS = OPENAI_REFINE_MAX_COMPLETION_TOKENS
+LUNA_SCENE_RESPONSE_FORMAT = SCENE_RESPONSE_FORMAT
+
 
 def openai_chat_payload(
     model: str,
     messages: list[dict],
     *,
     temperature: float,
-    luna_fallback: bool,
+    luna_fallback: bool = True,
     max_completion_tokens: int | None = None,
     response_format: dict | None = None,
 ) -> dict:
@@ -1067,7 +1074,7 @@ class _CachedTextExplainer(Explainer):
                 raw = self._call_text_llm(
                     prompt,
                     json_mode=True,
-                    max_completion_tokens=LUNA_REFINE_MAX_COMPLETION_TOKENS,
+                    max_completion_tokens=OPENAI_REFINE_MAX_COMPLETION_TOKENS,
                     raise_on_truncated=True,
                 )
             return parse_refine_json(raw)
@@ -1099,7 +1106,7 @@ class _CachedTextExplainer(Explainer):
                 prompt,
                 json_mode=True,
                 is_cancelled=is_cancelled,
-                response_format=LUNA_SCENE_RESPONSE_FORMAT,
+                response_format=SCENE_RESPONSE_FORMAT,
             )
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
@@ -1319,8 +1326,8 @@ class GeminiExplainer(_CachedTextExplainer):
         return scene
 
 
-class OpenAICompatExplainer(_CachedTextExplainer):
-    """OpenAI 호환 API 백엔드 (gpt-5.4-nano, Groq qwen/qwen3.8-27b, DeepSeek, Ollama 등)."""
+class OpenAIExplainer(_CachedTextExplainer):
+    """공식 OpenAI API 1급 백엔드 (기본 모델: gpt-6-luna)."""
 
     def __init__(
         self,
@@ -1328,23 +1335,18 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         base_url: str | None = None,
         model: str | None = None,
         timeout_sec: float | None = None,
-        *,
-        luna_fallback: bool = False,
     ):
         super().__init__()
         self._api_key = api_key.strip()
-        self._luna_fallback = luna_fallback
-        if luna_fallback:
-            self._base_url = OPENAI_API_BASE_URL
-            self._model = LUNA_FALLBACK_MODEL
-        else:
-            self._base_url = validate_openai_base_url(
-                base_url or os.environ.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL)
-            )
-            self._model = (
-                model or os.environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
-            )
-        self._timeout = timeout_sec or (GEMINI_TIMEOUT_MS / 1000.0)
+        self._base_url = validate_openai_base_url(
+            OPENAI_API_BASE_URL if base_url is None else base_url
+        )
+        self._model = (model or "").strip() or get_openai_model()
+        self._timeout = (
+            float(timeout_sec)
+            if (timeout_sec is not None and timeout_sec > 0)
+            else (get_openai_timeout_ms() / 1000.0)
+        )
 
     def _call_text_llm(
         self,
@@ -1386,7 +1388,11 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         limit = (
             max_completion_tokens
             if max_completion_tokens is not None
-            else (LUNA_SCENE_MAX_COMPLETION_TOKENS if json_mode else LUNA_TEXT_MAX_COMPLETION_TOKENS)
+            else (
+                OPENAI_SCENE_MAX_COMPLETION_TOKENS
+                if json_mode
+                else OPENAI_TEXT_MAX_COMPLETION_TOKENS
+            )
         )
         effective_response_format = (
             response_format
@@ -1397,38 +1403,20 @@ class OpenAICompatExplainer(_CachedTextExplainer):
             self._model,
             messages,
             temperature=0.2,
-            luna_fallback=self._luna_fallback,
             max_completion_tokens=limit,
             response_format=effective_response_format,
         )
-        if not self._luna_fallback and json_mode:
-            payload["response_format"] = {"type": "json_object"}
         post_kwargs = {"raise_on_truncated": True} if raise_on_truncated else {}
-        if self._luna_fallback:
-            if is_cancelled is not None and is_cancelled():
-                return ""
-            return post_openai_chat(
-                self._base_url,
-                self._api_key,
-                payload,
-                self._timeout,
-                require_complete=True,
-                **post_kwargs,
-            )
-
-        try:
-            return post_openai_chat(
-                self._base_url, self._api_key, payload, self._timeout, **post_kwargs
-            )
-        except urllib.error.HTTPError as e:
-            if is_cancelled is not None and is_cancelled():
-                return ""
-            if json_mode and e.code == 400:
-                payload.pop("response_format", None)
-                return post_openai_chat(
-                    self._base_url, self._api_key, payload, self._timeout, **post_kwargs
-                )
-            raise
+        if is_cancelled is not None and is_cancelled():
+            return ""
+        return post_openai_chat(
+            self._base_url,
+            self._api_key,
+            payload,
+            self._timeout,
+            require_complete=True,
+            **post_kwargs,
+        )
 
     def analyze_image(self, image, *, is_cancelled=None) -> SceneAnalysis:
         if is_cancelled is not None and is_cancelled():
@@ -1462,7 +1450,7 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                 messages,
                 json_mode=True,
                 is_cancelled=is_cancelled,
-                response_format=LUNA_SCENE_RESPONSE_FORMAT,
+                response_format=SCENE_RESPONSE_FORMAT,
             )
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
@@ -1501,13 +1489,10 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                 },
             ],
             temperature=0.2,
-            luna_fallback=self._luna_fallback,
-            max_completion_tokens=LUNA_SCENE_MAX_COMPLETION_TOKENS,
-            response_format=LUNA_SCENE_RESPONSE_FORMAT,
+            max_completion_tokens=OPENAI_SCENE_MAX_COMPLETION_TOKENS,
+            response_format=SCENE_RESPONSE_FORMAT,
         )
         payload["stream"] = True
-        if not self._luna_fallback:
-            payload["response_format"] = {"type": "json_object"}
         chunks: list[str] = []
         last_sent, last_trans = "", ""
         finish_reason = None
@@ -1533,8 +1518,178 @@ class OpenAICompatExplainer(_CachedTextExplainer):
                         choice = (obj.get("choices") or [{}])[0]
                         finish_reason = choice.get("finish_reason") or finish_reason
                         delta_obj = choice.get("delta") or {}
-                        if self._luna_fallback and delta_obj.get("refusal"):
+                        if delta_obj.get("refusal"):
                             return SceneAnalysis()
+                        delta = delta_obj.get("content") or ""
+                    except (ValueError, AttributeError, IndexError, TypeError, RecursionError):
+                        delta = ""
+                    if delta:
+                        chunks.append(delta)
+                        sent, trans = extract_partial_scene("".join(chunks))
+                        trans = strip_english_glosses(trans) if trans else ""
+                        if (sent or trans) and (sent != last_sent or trans != last_trans):
+                            last_sent, last_trans = sent, trans
+                            on_partial(sent, trans)
+        except Exception:
+            if is_cancelled is not None and is_cancelled():
+                return SceneAnalysis()
+            raise
+
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
+        if not done or finish_reason != "stop":
+            return SceneAnalysis()
+        raw = "".join(chunks).strip()
+        if not raw:
+            return SceneAnalysis()
+        scene = parse_scene_json(raw, require_sentence=True)
+        self._store_cached_scene(image, img_hash, scene)
+        self._warm_cache(scene)
+        return scene
+
+
+class OpenAICompatExplainer(OpenAIExplainer):
+    """세션 2 제거 예정 임시 호환 서브클래스 (luna_fallback=False 레거시 계약 격리)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str | None = None,
+        model: str | None = None,
+        timeout_sec: float | None = None,
+        *,
+        luna_fallback: bool = False,
+    ):
+        self._luna_fallback = luna_fallback
+        if luna_fallback:
+            super().__init__(
+                api_key,
+                base_url=OPENAI_API_BASE_URL,
+                model=LUNA_FALLBACK_MODEL,
+                timeout_sec=timeout_sec,
+            )
+        else:
+            resolved_base_url = (
+                base_url
+                if base_url is not None
+                else os.environ.get("OPENAI_BASE_URL", OPENAI_API_BASE_URL)
+            )
+            resolved_model = (model or "").strip() or get_openai_model()
+            resolved_timeout = (
+                float(timeout_sec)
+                if (timeout_sec is not None and timeout_sec > 0)
+                else (GEMINI_TIMEOUT_MS / 1000.0)
+            )
+            super().__init__(
+                api_key,
+                base_url=resolved_base_url,
+                model=resolved_model,
+                timeout_sec=resolved_timeout,
+            )
+
+    def _chat(
+        self,
+        messages: list[dict],
+        json_mode: bool = False,
+        *,
+        is_cancelled=None,
+        max_completion_tokens: int | None = None,
+        response_format: dict | None = None,
+        raise_on_truncated: bool = False,
+    ) -> str:
+        if self._luna_fallback:
+            return super()._chat(
+                messages,
+                json_mode=json_mode,
+                is_cancelled=is_cancelled,
+                max_completion_tokens=max_completion_tokens,
+                response_format=response_format,
+                raise_on_truncated=raise_on_truncated,
+            )
+        if is_cancelled is not None and is_cancelled():
+            return ""
+        payload = openai_chat_payload(
+            self._model,
+            messages,
+            temperature=0.2,
+            luna_fallback=False,
+        )
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        post_kwargs = {"raise_on_truncated": True} if raise_on_truncated else {}
+        try:
+            return post_openai_chat(
+                self._base_url, self._api_key, payload, self._timeout, **post_kwargs
+            )
+        except urllib.error.HTTPError as e:
+            if is_cancelled is not None and is_cancelled():
+                return ""
+            if json_mode and e.code == 400:
+                payload.pop("response_format", None)
+                return post_openai_chat(
+                    self._base_url, self._api_key, payload, self._timeout, **post_kwargs
+                )
+            raise
+
+    def analyze_image_stream(self, image, on_partial=None, *, is_cancelled=None) -> SceneAnalysis:
+        if self._luna_fallback:
+            return super().analyze_image_stream(
+                image, on_partial=on_partial, is_cancelled=is_cancelled
+            )
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
+        img_bytes, mime_type = encode_image_for_vision(image)
+        if not img_bytes:
+            return SceneAnalysis()
+        img_hash = hashlib.md5(img_bytes).hexdigest()
+        cached = self._lookup_cached_scene(img_hash)
+        if cached is not None:
+            return cached
+        if "_chat" in self.__dict__ or on_partial is None:
+            return self.analyze_image(image, is_cancelled=is_cancelled)
+
+        b64 = base64.b64encode(img_bytes).decode("ascii")
+        payload = openai_chat_payload(
+            self._model,
+            [
+                {"role": "system", "content": SYSTEM_INSTRUCTION},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": ONE_SHOT_VISION_PROMPT},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime_type};base64,{b64}"},
+                        },
+                    ],
+                },
+            ],
+            temperature=0.2,
+            luna_fallback=False,
+        )
+        payload["stream"] = True
+        payload["response_format"] = {"type": "json_object"}
+        chunks: list[str] = []
+        last_sent, last_trans = "", ""
+        if is_cancelled is not None and is_cancelled():
+            return SceneAnalysis()
+        try:
+            with _open_openai_request(
+                self._base_url, self._api_key, payload, self._timeout
+            ) as resp:
+                for raw_line in resp:
+                    if is_cancelled is not None and is_cancelled():
+                        return SceneAnalysis()
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data_str)
+                        choice = (obj.get("choices") or [{}])[0]
+                        delta_obj = choice.get("delta") or {}
                         delta = delta_obj.get("content") or ""
                     except (ValueError, AttributeError, IndexError, TypeError, RecursionError):
                         delta = ""
@@ -1548,8 +1703,6 @@ class OpenAICompatExplainer(_CachedTextExplainer):
         except Exception as e:
             if is_cancelled is not None and is_cancelled():
                 return SceneAnalysis()
-            if self._luna_fallback:
-                raise
             if isinstance(e, urllib.error.HTTPError):
                 if e.code == 400 and not (_is_auth_error(e) or _is_quota_error(e)):
                     return self.analyze_image(image, is_cancelled=is_cancelled)
@@ -1565,12 +1718,8 @@ class OpenAICompatExplainer(_CachedTextExplainer):
 
         if is_cancelled is not None and is_cancelled():
             return SceneAnalysis()
-        if self._luna_fallback and (not done or finish_reason != "stop"):
-            return SceneAnalysis()
         raw = "".join(chunks).strip()
         if not raw:
-            if self._luna_fallback:
-                return SceneAnalysis()
             return self.analyze_image(image, is_cancelled=is_cancelled)
         scene = parse_scene_json(raw, require_sentence=True)
         self._store_cached_scene(image, img_hash, scene)
