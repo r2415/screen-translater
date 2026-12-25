@@ -397,7 +397,7 @@ class TestAutoRefinePipeline(unittest.TestCase):
                     }
                 return io.BytesIO(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
 
-            explainer = backend.OpenAICompatExplainer(api_key="luna-key", luna_fallback=True)
+            explainer = backend.OpenAIExplainer(api_key="luna-key")
             with patch.object(backend, "_OPENAI_URL_OPENER") as opener:
                 opener.open.side_effect = _fake_open
                 win = ReviewWindow(store, explainer=explainer)

@@ -1,4 +1,4 @@
-"""OpenAI 호환 API URL 검증 및 HTTP 리다이렉트 차단 보안 회귀 테스트."""
+"""OpenAI API URL 검증 및 HTTP 리다이렉트 차단 보안 회귀 테스트."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from PIL import Image
 
 import llm.backend as llm_backend
 from llm.backend import (
-    OpenAICompatExplainer,
+    OpenAIExplainer,
     post_openai_chat,
     validate_openai_base_url,
 )
@@ -88,11 +88,15 @@ class TestOpenAIUrlSecurity(unittest.TestCase):
 
     def test_constructors_fail_fast_on_remote_http_and_accept_loopback(self):
         with self.assertRaises(ValueError):
-            OpenAICompatExplainer(api_key="k", base_url="http://example.com/v1")
+            OpenAIExplainer(api_key="k", base_url="")
+        with self.assertRaises(ValueError):
+            OpenAIVisionOcr(api_key="k", base_url="")
+        with self.assertRaises(ValueError):
+            OpenAIExplainer(api_key="k", base_url="http://example.com/v1")
         with self.assertRaises(ValueError):
             OpenAIVisionOcr(api_key="k", base_url="http://example.com/v1")
 
-        exp = OpenAICompatExplainer(api_key="k", base_url="http://127.0.0.1:11434/v1")
+        exp = OpenAIExplainer(api_key="k", base_url="http://127.0.0.1:11434/v1")
         ocr = OpenAIVisionOcr(api_key="k", base_url="http://127.0.0.1:11434/v1")
         self.assertEqual(exp._base_url, "http://127.0.0.1:11434/v1")
         self.assertEqual(ocr._base_url, "http://127.0.0.1:11434/v1")
@@ -101,7 +105,7 @@ class TestOpenAIUrlSecurity(unittest.TestCase):
         with self.assertRaises(ValueError):
             post_openai_chat("http://example.com/v1", "k", {"model": "m"}, 1.0)
 
-        explainer = OpenAICompatExplainer(api_key="k", base_url="http://127.0.0.1:11434/v1")
+        explainer = OpenAIExplainer(api_key="k", base_url="http://127.0.0.1:11434/v1")
         explainer._base_url = "http://example.com/v1"
         img = Image.new("RGB", (32, 32), "white")
         with (
@@ -148,7 +152,7 @@ class TestOpenAIUrlSecurity(unittest.TestCase):
                     self.assertEqual(seen_paths, ["/v1/chat/completions"])
 
                     seen_paths.clear()
-                    explainer = OpenAICompatExplainer(api_key="secret-key", base_url=srv.base_url)
+                    explainer = OpenAIExplainer(api_key="secret-key", base_url=srv.base_url)
                     img = Image.new("RGB", (32, 32), "white")
                     with (
                         patch.object(
@@ -176,7 +180,7 @@ class TestOpenAIUrlSecurity(unittest.TestCase):
                         ensure_ascii=False,
                     )
                     chunk = json.dumps(
-                        {"choices": [{"delta": {"content": scene}}]},
+                        {"choices": [{"delta": {"content": scene}, "finish_reason": "stop"}]},
                         ensure_ascii=False,
                     )
                     payload = f"data: {chunk}\n\ndata: [DONE]\n\n".encode()
@@ -188,7 +192,11 @@ class TestOpenAIUrlSecurity(unittest.TestCase):
                     return
 
                 resp = json.dumps(
-                    {"choices": [{"message": {"content": "안녕하세요"}}]},
+                    {
+                        "choices": [
+                            {"message": {"content": "안녕하세요"}, "finish_reason": "stop"}
+                        ]
+                    },
                     ensure_ascii=False,
                 ).encode("utf-8")
                 self.send_response(200)
@@ -205,7 +213,7 @@ class TestOpenAIUrlSecurity(unittest.TestCase):
             self.assertEqual(reply, "안녕하세요")
 
             partials: list[tuple[str, str]] = []
-            explainer = OpenAICompatExplainer(api_key="local-key", base_url=srv.base_url)
+            explainer = OpenAIExplainer(api_key="local-key", base_url=srv.base_url)
             img = Image.new("RGB", (32, 32), "white")
             scene = explainer.analyze_image_stream(
                 img, on_partial=lambda s, t: partials.append((s, t))
