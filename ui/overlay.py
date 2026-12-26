@@ -967,7 +967,7 @@ class Overlay(QWidget):
             if brief:
                 self._render_detail_text(brief, kanji_text)
             else:
-                self._d_llm.setText("한국어 설명: .env 에 GEMINI_API_KEY 또는 OPENAI_API_KEY 를 넣으면 표시됨")
+                self._d_llm.setText("한국어 설명: .env 에 OPENAI_API_KEY 를 넣으면 표시됨")
         else:
             if brief:
                 self._d_llm.setText(f"{brief}\n⏳ 상세 문맥 설명 불러오는 중…")
@@ -1094,7 +1094,7 @@ class Overlay(QWidget):
             self._trans_btn.hide()
             return
         if self._explainer is None:
-            self._show_translation("문장 번역: .env 에 API 키를 넣으면 표시됨")
+            self._show_translation("문장 번역: .env 에 OPENAI_API_KEY 를 넣으면 표시됨")
             return
         self._trans_btn.setEnabled(False)
         self._trans_btn.setText("번역 중…")

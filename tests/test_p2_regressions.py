@@ -84,24 +84,6 @@ def test_dictionary_recovers_after_startup_database_lock(tmp_path):
         lock.close()
 
 
-def test_ocr_cancelled_during_local_model_load_skips_inference():
-    from ocr.fallback import OcrWithFallback
-
-    primary = Mock()
-    primary.ocr.return_value = ""
-    fallback = Mock()
-    cancelled = False
-
-    def load():
-        nonlocal cancelled
-        cancelled = True
-        return fallback
-
-    engine = OcrWithFallback(primary, load)
-    engine.ocr(object(), is_cancelled=lambda: cancelled)
-    fallback.ocr.assert_not_called()
-
-
 def test_installer_rejects_character_only_database(tmp_path):
     from tools.setup_jamdict_db import verify_jamdict_db
 
@@ -124,20 +106,21 @@ def test_installer_rejects_character_only_database(tmp_path):
         conn.close()
 
 
-def test_openai_stream_http_400_falls_back_to_nonstreaming(monkeypatch):
+def test_openai_stream_http_400_propagates_without_nonstreaming_fallback(monkeypatch):
     from PIL import Image
 
     from llm import backend
 
-    explainer = backend.OpenAICompatExplainer("test-key")
-    expected = backend.SceneAnalysis(translation="번역")
-    fallback = Mock(return_value=expected)
+    explainer = backend.OpenAIExplainer("test-key")
+    fallback = Mock(side_effect=AssertionError("must not fall back"))
+    request = Mock(side_effect=HTTPError("", 400, "Bad Request", None, None))
     monkeypatch.setattr(explainer, "analyze_image", fallback)
-    monkeypatch.setattr(
-        backend, "_open_openai_request", Mock(side_effect=HTTPError("", 400, "Bad Request", None, None)),
-    )
-    assert explainer.analyze_image_stream(Image.new("RGB", (10, 10)), on_partial=Mock()) is expected
-    fallback.assert_called_once()
+    monkeypatch.setattr(backend, "_open_openai_request", request)
+    with pytest.raises(HTTPError) as exc_info:
+        explainer.analyze_image_stream(Image.new("RGB", (10, 10)), on_partial=Mock())
+    assert exc_info.value.code == 400
+    request.assert_called_once()
+    fallback.assert_not_called()
 
 
 def test_legacy_one_shot_can_be_explicitly_enabled_for_batch_refine(tmp_path, review_window):
@@ -257,10 +240,10 @@ def test_watch_captures_under_overlapping_overlay_and_restores_it(review_window)
 
 
 def test_batch_refine_timeout_stops_remaining_chunks_and_reports_it(review_window, monkeypatch):
-    from llm.backend import OpenAICompatExplainer
+    from llm.backend import OpenAIExplainer
 
     window, store, _, finish = review_window
-    explainer = OpenAICompatExplainer("test-key")
+    explainer = OpenAIExplainer("test-key")
     request = Mock(side_effect=TimeoutError("request timed out"))
     monkeypatch.setattr(explainer, "_call_text_llm", request)
     window._explainer = explainer
@@ -318,7 +301,7 @@ def test_empty_vision_image_never_reaches_openai(monkeypatch):
     monkeypatch.setattr(backend, "_open_openai_request", request)
     monkeypatch.setattr(vision, "post_openai_chat", request)
     image = Image.new("RGB", (0, 10))
-    client = backend.OpenAICompatExplainer("test-key")
+    client = backend.OpenAIExplainer("test-key")
     assert client.analyze_image(image) == backend.SceneAnalysis()
     assert client.analyze_image_stream(image, on_partial=Mock()) == backend.SceneAnalysis()
     assert vision.OpenAIVisionOcr("test-key").ocr(image) == ""

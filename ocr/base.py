@@ -13,7 +13,7 @@ class OcrEngine(ABC):
 
 def call_ocr(engine, image, *, is_cancelled=None) -> str:
     """엔진이 is_cancelled 를 명시적으로 지원할 때만 전달해 하위 호환성을 유지한다."""
-    if is_cancelled is not None and is_cancelled():
+    if engine is None or (is_cancelled is not None and is_cancelled()):
         return ""
     fn = engine.ocr
     if is_cancelled is not None:

@@ -2,9 +2,10 @@
 
 동작 흐름:
     핫키(Alt+C) → 화면 영역 드래그 캡처
-    → [원샷 모드] 비전 LLM(gemini-3.5-flash-lite 등) 단 1회 호출로
+    → [원샷 모드] OpenAI GPT 비전 LLM(기본 gpt-6-luna) 단 1회 호출로
        (원문 전사 + 한국어 번역 + 단어별 읽기·기본형·품사·문맥뜻) 동시 추출
-    → [폴백 모드] 실패/오프라인 시 manga-ocr + fugashi 활용형 병합 토크나이저 + 오프라인 사전
+    → [보조 경로] ONE_SHOT_MODE=false 또는 원샷 비전 미인식 시 OpenAI GPT 비전 OCR +
+       텍스트 분석(또는 로컬 fugashi 활용형 병합 토크나이저 + 오프라인 사전)
     → 반투명 FlowLayout 오버레이에 즉시 표시 (단어장 추가 및 SRS 복습 연동)
 
 핫키 (기본값, .env 로 변경 가능):
@@ -47,12 +48,17 @@ from config import (
     QUIT_HOTKEY,
     RECAPTURE_HOTKEY,
     REVIEW_HOTKEY,
+    get_legacy_env_warning,
+    get_openai_model,
     is_supabase_configured,
 )
 from dictionary.lookup import Dictionary
 from llm.backend import (
     Explainer,
     _accepts_is_cancelled,
+    _is_auth_error,
+    _is_quota_error,
+    _is_timeout_or_network_error,
     build_explainer,
     compute_dhash,
     hamming_distance,
@@ -160,30 +166,32 @@ from ui.overlay import Overlay
 
 
 def _selftest() -> int:
-    """frozen exe 검증: 무거운 의존성(torch/manga-ocr/fugashi/jamdict) 및 핵심 모듈 검증."""
+    """frozen exe 검증: 핵심 런타임(PySide6/fugashi/jamdict/OpenAI 비전·LLM/단어장) 검증."""
     import os
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    QApplication([])
-    import manga_ocr  # noqa: F401  (폴백 OCR 번들 검증)
-    import torch
+    _app = getattr(QApplication, "instance", lambda: None)() or QApplication([])
 
     from ocr.vision import build_vision_ocr  # 비전 OCR 번들 검증
 
     toks = [m.surface for m in tokenize("食べました")]
     d = Dictionary()
     vocab = VocabStore()           # frozen DB 경로 쓰기 검증
+    overlay = None
     try:
         explainer = build_explainer()  # .env 로드 검증
         vision = build_vision_ocr()    # 비전 OCR 구성 검증 (.env 키)
-        Overlay(d, explainer, vocab)   # GUI 위젯 생성 검증
+        overlay = Overlay(d, explainer, vocab)   # GUI 위젯 생성 검증
         print(
-            f"SELFTEST OK | torch {torch.__version__} | tokens {toks} | "
+            f"SELFTEST OK | tokens {toks} | "
             f"dict {d.available()} | vocab {vocab.count()} | llm {'O' if explainer else 'X'} | "
             f"vision {'cfg' if vision else 'X'} | supabase {'cfg' if is_supabase_configured() else 'X'}"
         )
     finally:
+        if overlay is not None and hasattr(overlay, "close"):
+            overlay.close()
         vocab.close()
+    del _app
     return 0
 
 
@@ -558,13 +566,24 @@ def _setup_tray(
         return None
 
 
+def _should_abort_one_shot_fallback(exc: Exception) -> bool:
+    """동일 GPT 엔드포인트에 대한 연쇄 재호출을 막아야 하는 오류인지 판별."""
+    return bool(
+        _is_auth_error(exc)
+        or _is_quota_error(exc)
+        or _is_timeout_or_network_error(exc)
+    )
+
+
 def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, is_cancelled=lambda: False):
     """워커 스레드용 분석 파이프라인: (text, morphs, translation) 반환.
 
     1순위: one_shot=True 이고 explainer 가 있으면 analyze_image_stream(또는 analyze_image)
           1회 호출로 원문 + 번역 + 단어 리스트를 한 번에 가져온다.
-    2순위: 비전 원샷이 실패하거나 텍스트 전용 백엔드면 ocr.ocr(image) 로 원문을 읽은 뒤,
-          one_shot 텍스트 분석(analyze_text) 또는 로컬 fugashi tokenize(text) 로 폴백한다.
+          인증/할당량/타임아웃/네트워크 오류 시 동일 GPT API 연쇄 재호출을 막기 위해 즉시 빈 결과를 반환한다.
+    2순위: one_shot=False 이거나 원샷이 빈 sentence/비-인프라 오류를 반환한 경우에만
+          call_ocr(ocr, image) 로 원문을 읽은 뒤 analyze_text 또는 로컬 tokenize(text) 로 폴백한다.
+          ocr 가 None 이면 call_ocr() 를 호출하지 않고 안전하게 빈 결과를 반환한다.
     """
     if is_cancelled():
         return "", [], ""
@@ -586,9 +605,23 @@ def _analyze_capture(image, ocr, explainer, one_shot: bool, on_partial=None, *, 
                 morphs = scene.morphs if scene.morphs else tokenize(scene.sentence)
                 return scene.sentence, morphs, scene.translation
         except Exception as e:  # noqa: BLE001
+            if is_cancelled():
+                return "", [], ""
+            if _should_abort_one_shot_fallback(e):
+                print(f"원샷 비전 분석 실패(동일 API 재호출 중단): {e}", file=sys.stderr)
+                return "", [], ""
+            if ocr is None:
+                print(f"원샷 비전 분석 실패(OCR 엔진 없음): {e}", file=sys.stderr)
+                return "", [], ""
             print(f"원샷 비전 분석 실패 → OCR 폴백 전환: {e}", file=sys.stderr)
 
     if is_cancelled():
+        return "", [], ""
+    if ocr is None:
+        print(
+            "OCR 엔진 없음: .env 에 OPENAI_API_KEY 를 설정하세요.",
+            file=sys.stderr,
+        )
         return "", [], ""
     try:
         text = (call_ocr(ocr, image, is_cancelled=is_cancelled) or "").strip()
@@ -718,6 +751,25 @@ def _shutdown_resources(
                 pass
 
 
+def _emit_legacy_env_warning(stream=None) -> bool:
+    """OPENAI_API_KEY 미설정 상태에서 레거시 키가 남아 있으면 stderr에 1회 경고 출력."""
+    warning = get_legacy_env_warning()
+    if not warning:
+        return False
+    print(f"[경고] {warning}", file=sys.stderr if stream is None else stream)
+    return True
+
+
+def _format_llm_status(explainer) -> str:
+    """시작 콘솔용 LLM 상태 문자열(모델명 또는 OPENAI_API_KEY 안내)."""
+    if not explainer:
+        return "X(.env OPENAI_API_KEY 설정)"
+    model = getattr(explainer, "_model", None)
+    if not isinstance(model, str) or not model.strip():
+        model = get_openai_model()
+    return f"O({model.strip()})"
+
+
 def main() -> int:
     if "--selftest" in sys.argv:
         return _selftest()
@@ -735,8 +787,9 @@ def main() -> int:
         app = QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)  # 오버레이 닫아도 앱 유지
         app.setFont(QFont("Yu Gothic UI", 10))
+        _emit_legacy_env_warning()
 
-        # 비전 키 있으면 Gemini 비전 주력(+manga-ocr 지연 폴백), 없으면 manga-ocr 단독
+        # OPENAI_API_KEY 있으면 OpenAI GPT 비전 OCR, 없으면 None (화면 캡처 번역 비활성)
         ocr = build_ocr()
 
         # 오프라인 사전 (JMdict + KANJIDIC2 + 내장 한국어 한자 훈음 테이블)
@@ -753,7 +806,7 @@ def main() -> int:
                 "(한자 음독/훈독 생략, 내장 한국어 훈음만 사용)"
             )
 
-        # LLM 백엔드 (Gemini 3.5 Flash-Lite / OpenAI 호환) + SQLite 영속 캐시 연결
+        # OpenAI GPT LLM 백엔드 (기본 gpt-6-luna) + SQLite 영속 캐시 연결
         explainer = build_explainer()
         if explainer is not None and hasattr(explainer, "enable_persistent_cache"):
             try:
@@ -771,7 +824,12 @@ def main() -> int:
                 sync_manager = SupabaseSyncManager(vocab, sync_config)
                 vocab.set_change_listener(sync_manager.schedule_sync)
 
-        mode_str = "원샷(1회호출)" if (ONE_SHOT_MODE and explainer) else "온디맨드/오프라인"
+        if ONE_SHOT_MODE and explainer:
+            mode_str = "원샷(1회호출)"
+        elif ocr is not None:
+            mode_str = "비전OCR+온디맨드"
+        else:
+            mode_str = "단어장/사전 전용"
         dict_str = (
             "O"
             if (dictionary and dictionary.available())
@@ -779,7 +837,7 @@ def main() -> int:
         )
         print(
             f"준비 완료.  사전:{dict_str}  "
-            f"LLM:{'O' if explainer else 'X(.env API_KEY 설정)'}  "
+            f"LLM:{_format_llm_status(explainer)}  "
             f"모드:{mode_str}  단어장:{vocab.count()}개  Supabase:{'O' if sync_manager else 'X'}"
         )
         print(

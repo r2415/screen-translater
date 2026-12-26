@@ -5,7 +5,7 @@
 ## 핵심 특징 & 동작 흐름
 ```text
 Alt+C (영역 드래그) / Alt+R (직전 영역 재캡처) / 자동 감시(W)
-  └─> [원샷 비전 LLM 스트리밍 1회 호출] (실패·미설정 시 manga-ocr + fugashi 오프라인 폴백)
+  └─> [OpenAI GPT 원샷 비전 스트리밍 1회 호출 (기본 gpt-6-luna)] (ONE_SHOT_MODE=false 또는 원샷 미인식 시 GPT 비전 OCR + 텍스트 분석/fugashi)
         ├─ 상단: 일본어 원문(후리가나 토글 지원) + 한국어 번역 (스트리밍 조기 표시)
         ├─ 중단: 자동 줄바꿈(FlowLayout) 단어 칩 (저장된 단어는 ★ 표시, Shift+클릭으로 연어 병합)
         └─ 하단: 단어 선택 시 [한국어 한자 훈음·음독·훈독] + [문맥 뜻] 즉시 표시
@@ -21,8 +21,8 @@ Alt+C (영역 드래그) / Alt+R (직전 영역 재캡처) / 자동 감시(W)
 ## 기술 스택
 | 레이어 | 선택 |
 |---|---|
-| 원샷 비전 / LLM | **Gemini 3.5 Flash-Lite (`gemini-3.5-flash-lite`)** 주력, **GPT-6 Luna** 또는 유료 Gemini 폴백, **OpenAI 호환 API** (`gpt-5.4-nano`, Groq `qwen/qwen3.8-27b`, DeepSeek, Ollama 등) |
-| 오프라인 폴백 OCR | [manga-ocr](https://github.com/kha-white/manga-ocr) (키 없음/오프라인/실패 시 지연 로드, 업스케일·대비 보정·세로/가로 줄 분할 전처리 포함) |
+| 원샷 비전 / LLM | 공식 OpenAI API (**GPT-6 Luna (`gpt-6-luna`)** 기본, `OPENAI_MODEL`로 타 GPT 모델 변경 가능) |
+| 비전 OCR (보조 경로) | 공식 OpenAI GPT 비전 OCR (`ocr/vision.py`, `ONE_SHOT_MODE=false` 또는 원샷 미인식 시 원문 전사) |
 | 오프라인 형태소 분석 | `fugashi` + `unidic-lite` (용언+조동사·보조동사·접미사·`名詞+する` 활용형 자동 병합) |
 | 오프라인 사전 & 한자 | `jamdict` (JMdict + KANJIDIC2 SQLite) + 내장 한국어 한자 훈음 테이블 (`dictionary/hanja_kr.json`) |
 | 화면 캡처 / GUI | `PySide6` (DPI 보정 Spotlight 영역 선택, 반투명·리사이즈 가능 오버레이, 카드형 단어장) |
@@ -31,7 +31,7 @@ Alt+C (영역 드래그) / Alt+R (직전 영역 재캡처) / 자동 감시(W)
 
 ## 요구사항
 - **Windows 10/11** (권장 및 공식 지원 대상)
-- **Python 3.11** (python.org 64bit — Microsoft Store 빌드는 PyTorch DLL 로드 실패)
+- **Python 3.11** (python.org 64bit 권장)
 
 ## 설치 및 실행
 ```powershell
@@ -42,7 +42,7 @@ pip install -r requirements.txt
 # 오프라인 사전 DB(JMdict+KANJIDIC2 ~325MB) 1회 설치 (jamdict-data Windows 빌드 실패 우회)
 python tools\setup_jamdict_db.py
 
-# LLM 설정 (.env 생성 후 GEMINI_API_KEY 또는 OPENAI_API_KEY 입력)
+# LLM 설정 (.env 생성 후 OPENAI_API_KEY 입력)
 copy .env.example .env
 
 # 실행 (또는 run.bat 실행)
@@ -55,17 +55,9 @@ python main.py
 ## 환경변수 (`.env`)
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `GEMINI_API_KEY` | - | Google AI Studio 무료 키 (원샷 비전 OCR+번역+단어풀이 주력) |
-| `GEMINI_API_KEY_PAID` | - | 무료키 429 할당량 초과·일시 오류 시 쿨다운 동안 전환할 유료 Gemini 키 |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | 기본 Gemini 모델 (`gemini-3.8-flash`, `gemini-3.1-flash-lite` 등 지정 가능) |
-| `GEMINI_VISION_MODEL` | `GEMINI_MODEL` | 비전 분석만 별도 모델로 지정할 때 사용 |
-| `FREE_KEY_COOLDOWN_SEC` | `60.0` | 무료키 실패 후 유료키 유지 및 무료키 재시도까지의 쿨다운(초) |
-| `GEMINI_VISION_TIMEOUT_MS` | `30000` | 네트워크 요청 타임아웃(ms). OpenAI 호환 백엔드 기본 타임아웃에도 적용 |
-| `LLM_BACKEND` | `auto` | `auto`(Gemini 우선, 설정에 따라 Luna 또는 일반 호환 API로 폴백), `gemini`, `openai` |
-| `OPENAI_FALLBACK_API_KEY` | - | `auto` 모드에서 무료 Gemini 실패 시 `gpt-6-luna`로 전환할 공식 OpenAI API 키 |
-| `OPENAI_API_KEY` | - | OpenAI / Groq / DeepSeek / OpenRouter API 키 (로컬 Ollama는 임의 문자열) |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI 호환 엔드포인트 (원격은 `https://`만 허용, `http://`는 `localhost`/`127.0.0.1`/`::1` 등 루프백만 허용) |
-| `OPENAI_MODEL` | `gpt-5.4-nano` | OpenAI 호환 모델명 (예: Groq `qwen/qwen3.8-27b`, DeepSeek `deepseek-chat`) |
+| `OPENAI_API_KEY` | - | 공식 OpenAI API 키 (비워 두면 화면 캡처 번역 비활성 — 단어장/사전만 사용 가능) |
+| `OPENAI_MODEL` | `gpt-6-luna` | 사용할 OpenAI GPT 모델명 (생략 시 `gpt-6-luna` 기본 사용) |
+| `OPENAI_TIMEOUT_MS` | `30000` | 네트워크 요청 타임아웃(ms) |
 | `ONE_SHOT_MODE` | `true` | 캡처 1회 호출로 원문+번역+단어풀이를 동시 수신 (`0`/`false`/`no`/`off`로 비활성화) |
 | `VISION_MAX_DIM` | `1080` | 비전 LLM 전송 이미지 긴 변 최대 픽셀(리사이즈) |
 | `VISION_WEBP_QUALITY` | `80` | 비전 LLM 전송 WebP 압축 품질 (작은 캡처 `max(w, h) < 400`은 샤프닝 및 최소 품질 `92` 적용) |
@@ -76,15 +68,9 @@ python main.py
 
 > **참고**: 기본 단축키는 게임 스킵 키(`Ctrl`)와 Windows 입력기 전환(`Alt+Shift`)을 피하도록 구성되어 있습니다.
 >
-> ⚠️ Gemini 무료 티어는 입력이 학습에 쓰일 수 있습니다. 개인정보 입력을 피하세요(미연시·만화 대사는 저위험).
+> 🔒 모든 API 요청은 API 키·캡처 이미지·원문 보호를 위해 공식 OpenAI 엔드포인트(`https://api.openai.com/v1`)로 고정되며, HTTPS 강제 및 HTTP 리다이렉트(3xx) 차단을 적용합니다.
 >
-> 🔒 OpenAI 호환 API 요청은 API 키·캡처 이미지·원문 보호를 위해 원격 `http://` 연결(루프백 주소 제외)과 HTTP 리다이렉트(3xx)를 차단합니다. 또한 `OPENAI_BASE_URL`에 인증정보(`user:pass@`), 쿼리(`?`), 프래그먼트(`#`)를 포함할 수 없습니다.
-
-### GPT-6 Luna 유료 폴백 (선택)
-
-`.env`에 `LLM_BACKEND=auto`, `GEMINI_API_KEY`, `OPENAI_FALLBACK_API_KEY`를 설정하고 앱을 재시작합니다. 무료 Gemini를 먼저 호출하고 할당량 초과나 일시 오류가 나면 원샷 번역과 단독 OCR이 쿨다운을 공유하며 Luna로 전환합니다. 쿨다운이 지나면 Gemini를 다시 시도합니다. Gemini 인증 오류로 전환한 경우에는 앱을 재시작할 때 Gemini를 다시 시도합니다.
-
-Luna 전용 키는 `https://api.openai.com/v1`의 `gpt-6-luna` 요청에만 사용합니다. 유료 Gemini 키를 함께 설정했으면 Luna가 우선합니다. 기존 경로로 돌아가려면 `OPENAI_FALLBACK_API_KEY`를 비우고 앱을 재시작합니다.
+> ℹ️ `OPENAI_API_KEY`가 비어 있고 `.env`에 이전 API 키 환경변수가 남아 있으면 앱 시작 시 1회 마이그레이션 안내 경고가 출력됩니다.
 
 ### Supabase 단어장 양방향 동기화 (선택)
 
@@ -164,22 +150,22 @@ Luna 전용 키는 `https://api.openai.com/v1`의 `gpt-6-luna` 요청에만 사�
 | 경로 | 설명 |
 |---|---|
 | `~/.screen-translater/userdata.db` | 단어장·복습 기록 SQLite DB (WAL 모드) |
+| `~/.screen-translater/llm_cache.db` | LLM 번역·풀이·비전 응답 SQLite 영속 캐시 |
 | `~/.screen-translater/supabase_session.json` | 선택적 Supabase 인증 세션 캐시 |
 | `~/.jamdict/data/jamdict.db` | 오프라인 JMdict / KANJIDIC2 사전 DB (`tools\setup_jamdict_db.py` 설치) |
 | `dictionary/hanja_kr.json` | 내장 한국어 한자 훈음 테이블 (`tools\build_hanja_kr.py`로 재생성 가능) |
-| `~/.cache/huggingface` | `manga-ocr` 오프라인 모델 캐시 (비전 폴백/오프라인 모드 최초 사용 시 ~400MB 자동 다운로드) |
 
 ## 개발·테스트 및 배포 (`.exe` 빌드)
 ```powershell
 # 개발 도구 설치 (pytest, ruff, pyinstaller)
 pip install -r requirements-dev.txt
 
-# 런타임 통합 자체검증 (PyTorch / PySide6 / 토크나이저 / 사전 DB / 단어장 DB / LLM 설정)
+# 런타임 통합 자체검증 (PySide6 / fugashi 토크나이저 / 사전 DB / 단어장 DB / OpenAI LLM·비전 / Supabase 설정)
 .venv\Scripts\python.exe main.py --selftest
 
 # 단위 테스트 (헤드리스)
 $env:QT_QPA_PLATFORM='offscreen'
-.venv\Scripts\python.exe -m unittest discover -s tests -v
+.venv\Scripts\python.exe -m pytest -q
 
 # 린트 확인
 .venv\Scripts\ruff.exe check .
@@ -189,7 +175,7 @@ $env:QT_QPA_PLATFORM='offscreen'
 dist\screen-translater\screen-translater.exe --selftest
 ```
 - **참고 유틸리티**: `tools/make_test_image.py`는 저작권 걱정 없는 테스트용 일본어 이미지(`docs/sample.png`)를 생성합니다.
-- **빌드 제외 항목**: `manga-ocr` 모델(~400MB)과 `jamdict.db`(~325MB)는 실행 파일 번들에 포함되지 않으며 사용자 홈 경로를 참조합니다. `dictionary/hanja_kr.json`은 번들에 포함됩니다.
+- **빌드 제외 항목**: `jamdict.db`(~325MB)는 실행 파일 번들에 포함되지 않으며 사용자 홈 경로를 참조합니다. `dictionary/hanja_kr.json`은 번들에 포함됩니다.
 
 ## 라이선스 / 출처
 - 코드: **MIT** (see [LICENSE](LICENSE))
