@@ -170,7 +170,7 @@ class TestSupabaseSecurityAuthAndRest(unittest.TestCase):
         rows = [
             {"lemma": str(i), "first_seen": "2026-12-20T09:00:00+09:00",
              "last_seen": "2026-12-20T10:00:00+09:00", "dirty": 1, "id": i,
-             "starred": 1, "manual_edited": 0, "srs_due": ""}
+             "starred": 1, "srs_due": ""}
             for i in range(3)
         ]
         self.assertEqual(rest.upsert_words(rows, "user-a", batch_size=2), 3)
@@ -183,7 +183,6 @@ class TestSupabaseSecurityAuthAndRest(unittest.TestCase):
         for row in batches[0] + batches[1]:
             self.assertEqual(row["user_id"], "user-a")
             self.assertIs(row["starred"], True)
-            self.assertIs(row["manual_edited"], False)
             self.assertEqual(row["first_seen"], "2026-12-20T00:00:00.000Z")
             self.assertEqual(row["last_seen"], "2026-12-20T01:00:00.000Z")
             self.assertIsNone(row["srs_due"])
@@ -245,8 +244,10 @@ class TestSupabaseSyncManager(unittest.TestCase):
         SupabaseRestClient(self.config, auth, opener).upsert_words(rows, "user-a")
         payload = json.loads(opener.requests[0].data)
         old, current = payload
-        for col in ("surface", "reading", "pos", "gloss", "explanation", "context", "jlpt"):
+        for col in ("surface", "reading", "pos", "gloss", "kanji", "context", "context_translation", "jlpt"):
             self.assertEqual(old[col], "")
+        for dropped in ("explanation", "manual_edited", "refine_policy_updated_at"):
+            self.assertNotIn(dropped, old)
         for col in ("first_seen", "last_seen"):
             self.assertEqual(old[col], old["updated_at"])
         self.assertEqual(old["seen_count"], 1)
@@ -424,10 +425,7 @@ class TestSupabaseSyncManager(unittest.TestCase):
         self.assertEqual(self.store.get_saved_lemmas(), {"鳥", "猫"})
         self.assertEqual(self.store.get_sync_meta("last_pulled_revision"), "42")
 
-    def test_refine_permission_survives_another_devices_star_and_review(self):
-        from PySide6.QtWidgets import QApplication
-
-        app = QApplication.instance() or QApplication([])
+    def test_explicit_word_edit_survives_another_devices_star_and_review(self):
         server_row = {}
 
         def open_request(request, *, timeout):
@@ -452,38 +450,52 @@ class TestSupabaseSyncManager(unittest.TestCase):
             store_a.save(Saved(lemma="鳥", surface="鳥"))
             id_a = store_a.get_by_lemma("鳥")["id"]
             with patch("review.store._now_utc", return_value="2026-12-20T09:00:01Z"):
-                store_a.update_word(id_a, explanation="수동 설명")
+                store_a.update_word(
+                    id_a,
+                    gloss="새(조류)",
+                    kanji="鳥  새 조",
+                    context="鳥が鳴く。",
+                    context_translation="새가 운다.",
+                    jlpt="N5",
+                )
             self.assertTrue(device_a.sync_now().ok)
             self.assertTrue(device_b.sync_now().ok)
             id_b = self.store.get_by_lemma("鳥")["id"]
 
             with patch("review.store._now_utc", return_value="2026-12-20T09:00:02Z"):
-                store_a.allow_automatic_refine(id_a)
-            original = store_a.get_by_lemma("鳥")
-            with patch("review.store._now_utc", return_value="2026-12-20T09:00:03Z"):
-                self.assertTrue(store_a.update_refined_if_unchanged(original, "N5", "[핵심] AI 정제 설명"))
-            self.assertTrue(device_a.sync_now().ok)
-
-            with patch("review.store._now_utc", return_value="2026-12-20T09:00:04Z"):
                 self.store.set_star(id_b, True)
                 self.store.update_srs(id_b, "2027-01-01", 3, 2.5, 2, 0)
-                self.store.save(Saved(lemma="鳥", surface="鳥", reading="とり"))
+                self.assertFalse(
+                    self.store.save(
+                        Saved(
+                            lemma="鳥",
+                            surface="鳥",
+                            reading="다른읽기",
+                            gloss="덮어쓰기",
+                            context="다른 예문",
+                            context_translation="다른 번역",
+                        )
+                    )
+                )
             self.assertTrue(device_b.sync_now().ok)
             self.assertTrue(device_a.sync_now().ok)
             for row in (server_row, store_a.get_by_lemma("鳥"), self.store.get_by_lemma("鳥")):
-                self.assertEqual(row["explanation"], "[핵심] AI 정제 설명")
-                self.assertEqual(row["manual_edited"], 0)
-                self.assertEqual(row["refine_policy_updated_at"], "2026-12-20T09:00:02Z")
+                self.assertEqual(row["gloss"], "새(조류)")
+                self.assertEqual(row["kanji"], "鳥  새 조")
+                self.assertEqual(row["context"], "鳥が鳴く。")
+                self.assertEqual(row["context_translation"], "새가 운다.")
+                self.assertEqual(row["jlpt"], "N5")
                 self.assertEqual(row["starred"], 1)
                 self.assertEqual(row["srs_reps"], 2)
+            for removed_col in ("explanation", "manual_edited", "refine_policy_updated_at"):
+                self.assertNotIn(removed_col, server_row)
         finally:
             device_a.stop(flush=False)
             store_a.close()
-            app.processEvents()
 
     def test_manager_requires_new_server_schema_before_push(self):
         self.store.save(Saved(lemma="水", surface="水"))
-        server = _Opener(HTTPError("", 400, "unknown column refine_policy_updated_at", None, None))
+        server = _Opener(HTTPError("", 400, "unknown column kanji", None, None))
         auth = SupabaseAuthClient(self.config, _Opener(_token()))
         manager = self.make_manager(auth=auth, rest=SupabaseRestClient(self.config, auth, server))
         result = manager.sync_now()
@@ -491,7 +503,12 @@ class TestSupabaseSyncManager(unittest.TestCase):
         self.assertIn("supabase/schema.sql", result.error)
         self.assertEqual([request.get_method() for request in server.requests], ["GET"])
         query = parse_qs(urlsplit(server.requests[0].full_url).query)
-        self.assertIn("refine_policy_updated_at", query["select"][0].split(","))
+        select_cols = query["select"][0].split(",")
+        self.assertIn("server_revision", select_cols)
+        self.assertIn("kanji", select_cols)
+        self.assertIn("context_translation", select_cols)
+        for removed_col in ("explanation", "manual_edited", "refine_policy_updated_at"):
+            self.assertNotIn(removed_col, select_cols)
         self.assertEqual(len(self.store.get_dirty_rows()), 1)
 
     def test_same_timestamp_cursor_and_local_utc_roundtrip(self):
@@ -529,7 +546,11 @@ class TestSupabaseSyncManager(unittest.TestCase):
 
             def edit_during_push(rows, user_id, **kwargs):
                 self.store.delete(self.store.get_by_lemma("水")["id"])
-                self.store.save(Saved(lemma="鳥", surface="鳥", context="추가 예문"))
+                self.store.update_word(
+                    self.store.get_by_lemma("鳥")["id"],
+                    context="수정 예문",
+                    context_translation="수정 번역",
+                )
                 return self.acknowledge_batch(rows, user_id, **kwargs)
 
             self.rest.upsert_words.side_effect = edit_during_push
@@ -537,7 +558,8 @@ class TestSupabaseSyncManager(unittest.TestCase):
         remaining = {row["lemma"]: row for row in self.store.get_dirty_rows()}
         self.assertEqual(set(remaining), {"水", "鳥"})
         self.assertEqual(remaining["水"]["deleted_at"], stamp)
-        self.assertEqual(remaining["鳥"]["context"], "추가 예문")
+        self.assertEqual(remaining["鳥"]["context"], "수정 예문")
+        self.assertEqual(remaining["鳥"]["context_translation"], "수정 번역")
         self.assertIsNotNone(remaining["鳥"]["last_pushed_revision"])
 
     def test_debounce_coalesces_burst_and_stop_flushes(self):

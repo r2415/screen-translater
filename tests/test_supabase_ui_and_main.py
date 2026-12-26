@@ -52,6 +52,11 @@ class TestSupabaseConfigAndSchema(unittest.TestCase):
         for token in (
             "CREATE TABLE IF NOT EXISTS public.saved_words",
             "saved_words_user_lemma_unique UNIQUE (user_id, lemma)",
+            "kanji",
+            "context_translation",
+            "DROP COLUMN IF EXISTS explanation",
+            "DROP COLUMN IF EXISTS manual_edited",
+            "DROP COLUMN IF EXISTS refine_policy_updated_at",
             "srs_updated_at",
             "starred_updated_at",
             "meta_updated_at",
@@ -66,6 +71,9 @@ class TestSupabaseConfigAndSchema(unittest.TestCase):
             "idx_saved_words_user_due",
         ):
             self.assertIn(token, sql)
+        create_block = sql.split("CREATE TABLE IF NOT EXISTS public.saved_words", 1)[1].split(");", 1)[0]
+        for dropped in ("explanation", "manual_edited", "refine_policy_updated_at"):
+            self.assertNotIn(dropped, create_block)
 
 
 class TestReviewWindowAndMainSupabaseIntegration(unittest.TestCase):

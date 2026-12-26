@@ -10,28 +10,27 @@ CREATE TABLE IF NOT EXISTS public.saved_words (
   surface            TEXT NOT NULL DEFAULT '',
   reading            TEXT NOT NULL DEFAULT '',
   pos                TEXT NOT NULL DEFAULT '',
-  gloss              TEXT NOT NULL DEFAULT '',
-  explanation        TEXT NOT NULL DEFAULT '',
-  context            TEXT NOT NULL DEFAULT '',
-  seen_count         INTEGER NOT NULL DEFAULT 1,
-  first_seen         TIMESTAMPTZ NOT NULL DEFAULT now(),
-  last_seen          TIMESTAMPTZ NOT NULL DEFAULT now(),
-  starred            BOOLEAN NOT NULL DEFAULT false,
-  srs_due            DATE,
-  srs_interval       INTEGER NOT NULL DEFAULT 0,
-  srs_ease           DOUBLE PRECISION NOT NULL DEFAULT 2.5,
-  srs_reps           INTEGER NOT NULL DEFAULT 0,
-  srs_lapses         INTEGER NOT NULL DEFAULT 0,
-  jlpt               TEXT NOT NULL DEFAULT '',
-  manual_edited      BOOLEAN NOT NULL DEFAULT false,
-  refine_policy_updated_at TIMESTAMPTZ,
-  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-  srs_updated_at     TIMESTAMPTZ,
-  starred_updated_at TIMESTAMPTZ,
-  meta_updated_at    TIMESTAMPTZ,
-  deleted_at         TIMESTAMPTZ,
-  reset_at           TIMESTAMPTZ,
-  server_updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  gloss                TEXT NOT NULL DEFAULT '',
+  kanji                TEXT NOT NULL DEFAULT '',
+  context              TEXT NOT NULL DEFAULT '',
+  context_translation  TEXT NOT NULL DEFAULT '',
+  seen_count           INTEGER NOT NULL DEFAULT 1,
+  first_seen           TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_seen            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  starred              BOOLEAN NOT NULL DEFAULT false,
+  srs_due              DATE,
+  srs_interval         INTEGER NOT NULL DEFAULT 0,
+  srs_ease             DOUBLE PRECISION NOT NULL DEFAULT 2.5,
+  srs_reps             INTEGER NOT NULL DEFAULT 0,
+  srs_lapses           INTEGER NOT NULL DEFAULT 0,
+  jlpt                 TEXT NOT NULL DEFAULT '',
+  updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+  srs_updated_at       TIMESTAMPTZ,
+  starred_updated_at   TIMESTAMPTZ,
+  meta_updated_at      TIMESTAMPTZ,
+  deleted_at           TIMESTAMPTZ,
+  reset_at             TIMESTAMPTZ,
+  server_updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   CONSTRAINT saved_words_user_lemma_unique UNIQUE (user_id, lemma)
 );
 
@@ -47,7 +46,11 @@ CREATE INDEX IF NOT EXISTS idx_saved_words_user_due
   WHERE deleted_at IS NULL;
 
 CREATE SEQUENCE IF NOT EXISTS public.saved_words_server_revision_seq AS BIGINT CACHE 1;
-ALTER TABLE public.saved_words ADD COLUMN IF NOT EXISTS refine_policy_updated_at TIMESTAMPTZ;
+ALTER TABLE public.saved_words ADD COLUMN IF NOT EXISTS kanji TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.saved_words ADD COLUMN IF NOT EXISTS context_translation TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.saved_words DROP COLUMN IF EXISTS explanation;
+ALTER TABLE public.saved_words DROP COLUMN IF EXISTS manual_edited;
+ALTER TABLE public.saved_words DROP COLUMN IF EXISTS refine_policy_updated_at;
 ALTER TABLE public.saved_words ADD COLUMN IF NOT EXISTS server_revision BIGINT;
 DROP TRIGGER IF EXISTS trg_saved_words_server_updated_at ON public.saved_words;
 UPDATE public.saved_words

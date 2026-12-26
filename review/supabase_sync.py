@@ -251,7 +251,6 @@ def _word_payload(row, user_id):
     word["first_seen"] = first_seen or last_seen or word["updated_at"]
     word["last_seen"] = last_seen or first_seen or word["updated_at"]
     word["starred"] = bool(word["starred"])
-    word["manual_edited"] = bool(word["manual_edited"])
     return {**{col: value for col, value in word.items() if col in source}, "user_id": user_id}
 
 

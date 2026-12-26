@@ -20,7 +20,7 @@ import threading
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,56 +29,96 @@ from config import APP_DIR
 # 사용자 홈에 저장 — frozen exe 에선 __file__ 이 번들 내부(쓰기 불가)라 거기 못 만듦
 DB_PATH = APP_DIR / "userdata.db"
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS saved_words (
-  id          INTEGER PRIMARY KEY,
-  lemma       TEXT UNIQUE,     -- 중복제거 키 (구절은 표면 구절 문자열)
-  surface     TEXT,            -- 처음 본 표면형
-  reading     TEXT,
-  pos         TEXT,
-  gloss       TEXT,            -- 사전 뜻
-  explanation TEXT,            -- LLM 한국어 설명(있으면)
-  context     TEXT,            -- 원문 문장(문맥)
-  seen_count  INTEGER DEFAULT 1,
-  first_seen  TEXT,            -- ISO 타임스탬프
-  last_seen   TEXT,
-  starred     INTEGER DEFAULT 0,
-  -- SRS(간격반복) 스케줄. due NULL = 신규 = 즉시 복습 대상.
-  srs_due      TEXT,
-  srs_interval INTEGER DEFAULT 0,
-  srs_ease     REAL DEFAULT 2.5,
-  srs_reps     INTEGER DEFAULT 0,
-  srs_lapses   INTEGER DEFAULT 0,
-  jlpt               TEXT DEFAULT '',
-  manual_edited      INTEGER DEFAULT 0,
-  refine_policy_updated_at TEXT,
-  updated_at         TEXT,
-  srs_updated_at     TEXT,
-  starred_updated_at TEXT,
-  meta_updated_at    TEXT,
-  deleted_at         TEXT,
-  reset_at           TEXT,
-  last_pushed_revision INTEGER,
-  dirty              INTEGER DEFAULT 1
-);
 
+def _saved_words_table_sql(table_name: str = "saved_words", *, if_not_exists: bool = True) -> str:
+    exists_clause = "IF NOT EXISTS " if if_not_exists else ""
+    return f"""
+CREATE TABLE {exists_clause}{table_name} (
+  id                   INTEGER PRIMARY KEY,
+  lemma                TEXT UNIQUE,     -- 중복제거 키 (사전식 기본형, 구절은 표면 구절 문자열)
+  surface              TEXT,            -- 처음 본 표면형
+  reading              TEXT,            -- 사전식 읽기(히라가나)
+  pos                  TEXT,
+  gloss                TEXT,            -- 사전 뜻 (1개는 단일 줄, 2~3개는 1./2./3.)
+  kanji                TEXT DEFAULT '', -- 사전식 표제어 한자풀이
+  context              TEXT,            -- 최초 저장 원문 문장(중복 시 불변)
+  context_translation  TEXT DEFAULT '', -- 예문 한국어 뜻
+  seen_count           INTEGER DEFAULT 1,
+  first_seen           TEXT,            -- ISO 타임스탬프
+  last_seen            TEXT,
+  starred              INTEGER DEFAULT 0,
+  -- SRS(간격반복) 스케줄. due NULL = 신규 = 즉시 복습 대상.
+  srs_due              TEXT,
+  srs_interval         INTEGER DEFAULT 0,
+  srs_ease             REAL DEFAULT 2.5,
+  srs_reps             INTEGER DEFAULT 0,
+  srs_lapses           INTEGER DEFAULT 0,
+  jlpt                 TEXT DEFAULT '',
+  updated_at           TEXT,
+  srs_updated_at       TEXT,
+  starred_updated_at   TEXT,
+  meta_updated_at      TEXT,
+  deleted_at           TEXT,
+  reset_at             TEXT,
+  last_pushed_revision INTEGER,
+  dirty                INTEGER DEFAULT 1
+);
+"""
+
+
+_SCHEMA = (
+    _saved_words_table_sql("saved_words", if_not_exists=True)
+    + """
 CREATE TABLE IF NOT EXISTS sync_meta (
   key   TEXT PRIMARY KEY,
   value TEXT
 );
 """
+)
 
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
+
+_DROPPED_LEGACY_COLUMNS = ("explanation", "manual_edited", "refine_policy_updated_at")
+
+_TABLE_COLUMNS = (
+    "id",
+    "lemma",
+    "surface",
+    "reading",
+    "pos",
+    "gloss",
+    "kanji",
+    "context",
+    "context_translation",
+    "seen_count",
+    "first_seen",
+    "last_seen",
+    "starred",
+    "srs_due",
+    "srs_interval",
+    "srs_ease",
+    "srs_reps",
+    "srs_lapses",
+    "jlpt",
+    "updated_at",
+    "srs_updated_at",
+    "starred_updated_at",
+    "meta_updated_at",
+    "deleted_at",
+    "reset_at",
+    "last_pushed_revision",
+    "dirty",
+)
 
 _SRS_COLUMNS = [
+    ("kanji", "TEXT DEFAULT ''"),
+    ("context_translation", "TEXT DEFAULT ''"),
     ("srs_due", "TEXT"),
     ("srs_interval", "INTEGER DEFAULT 0"),
     ("srs_ease", "REAL DEFAULT 2.5"),
     ("srs_reps", "INTEGER DEFAULT 0"),
     ("srs_lapses", "INTEGER DEFAULT 0"),
     ("jlpt", "TEXT DEFAULT ''"),
-    ("manual_edited", "INTEGER DEFAULT 0"),
-    ("refine_policy_updated_at", "TEXT"),
     ("updated_at", "TEXT"),
     ("srs_updated_at", "TEXT"),
     ("starred_updated_at", "TEXT"),
@@ -107,8 +147,9 @@ class Saved:
     reading: str = ""
     pos: str = ""
     gloss: str = ""
-    explanation: str = ""
+    kanji: str = ""
     context: str = ""
+    context_translation: str = ""
     jlpt: str = ""
 
 
@@ -155,7 +196,6 @@ def utc_iso_to_local(value: str | None) -> str:
     return dt.astimezone().replace(tzinfo=None).isoformat()
 
 
-_MAX_CONTEXTS = 3
 LEECH_LAPSE_THRESHOLD = 4
 
 
@@ -217,33 +257,15 @@ def _atomic_write_text(path: Path | str, writer_fn, *, encoding: str, newline: s
                 pass
 
 
-def _is_structured_explanation(text: str | None) -> bool:
-    return any(tag in (text or "") for tag in ("[핵심]", "[문맥]", "[한자]"))
-
-
-def _merge_contexts(existing: str, incoming: str, limit: int = _MAX_CONTEXTS) -> str:
-    """기존 예문과 새 예문을 중복 없이 최대 limit개까지 줄바꿈(\\n)으로 누적."""
-    items: list[str] = []
-    seen: set[str] = set()
-    for block in (existing or "", incoming or ""):
-        for line in block.splitlines():
-            clean = line.strip()
-            if clean and clean not in seen:
-                seen.add(clean)
-                items.append(clean)
-                if len(items) >= limit:
-                    return "\n".join(items)
-    return "\n".join(items)
-
-
 _SYNC_COLUMNS = (
     "lemma",
     "surface",
     "reading",
     "pos",
     "gloss",
-    "explanation",
+    "kanji",
     "context",
+    "context_translation",
     "seen_count",
     "first_seen",
     "last_seen",
@@ -254,8 +276,6 @@ _SYNC_COLUMNS = (
     "srs_reps",
     "srs_lapses",
     "jlpt",
-    "manual_edited",
-    "refine_policy_updated_at",
     "updated_at",
     "srs_updated_at",
     "starred_updated_at",
@@ -264,17 +284,25 @@ _SYNC_COLUMNS = (
     "reset_at",
 )
 
-_SYNC_TEXT_COLUMNS = ("surface", "reading", "pos", "gloss", "explanation", "context", "jlpt")
+_SYNC_TEXT_COLUMNS = (
+    "surface",
+    "reading",
+    "pos",
+    "gloss",
+    "kanji",
+    "context",
+    "context_translation",
+    "jlpt",
+)
 _SYNC_TS_COLUMNS = (
     "updated_at",
-    "refine_policy_updated_at",
     "srs_updated_at",
     "starred_updated_at",
     "meta_updated_at",
     "deleted_at",
     "reset_at",
 )
-_SYNC_META_FILL_COLUMNS = ("surface", "reading", "pos", "gloss", "jlpt")
+_SYNC_META_FILL_COLUMNS = ("surface", "reading", "pos", "gloss", "kanji", "jlpt")
 _SYNC_SRS_COLUMNS = (
     "srs_due",
     "srs_interval",
@@ -306,14 +334,6 @@ def _clean_opt_ts(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text if text else None
-
-
-def _next_refine_policy_stamp(now: str, previous: str | None) -> str:
-    last = _parse_utc_ts(previous)
-    current = _parse_utc_ts(now)
-    if last is not None and current is not None and last >= current:
-        return (last + timedelta(milliseconds=1)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    return now
 
 
 def _normalize_seen_ts(value: Any, *, assume_utc_if_naive: bool) -> str:
@@ -354,7 +374,6 @@ def _normalize_word_row(
         "srs_ease": 2.5 if ease_val is None else float(ease_val),
         "srs_reps": int(raw.get("srs_reps") or 0),
         "srs_lapses": int(raw.get("srs_lapses") or 0),
-        "manual_edited": int(bool(raw.get("manual_edited"))),
         **{col: _clean_opt_ts(raw.get(col)) for col in _SYNC_TS_COLUMNS},
     }
 
@@ -490,39 +509,32 @@ def merge_word_rows(
         meta_newer, meta_older = newer, older
         merged_meta_ts = None
 
-    l_manual = bool(loc["manual_edited"])
-    r_manual = bool(rem["manual_edited"])
-    l_policy_dt = _parse_utc_ts(loc["refine_policy_updated_at"])
-    r_policy_dt = _parse_utc_ts(rem["refine_policy_updated_at"])
-    if _ts_gt(l_policy_dt, r_policy_dt):
-        exp_winner = loc
-    elif _ts_gt(r_policy_dt, l_policy_dt):
-        exp_winner = rem
-    elif l_manual != r_manual:
-        exp_winner = loc if l_manual else rem
-    elif l_manual:
-        exp_winner = meta_newer
-    else:
-        l_struct = _is_structured_explanation(loc["explanation"])
-        r_struct = _is_structured_explanation(rem["explanation"])
-        if l_struct and not r_struct:
-            exp_winner = loc
-        elif r_struct and not l_struct:
-            exp_winner = rem
+    newer_ctx = meta_newer["context"]
+    older_ctx = meta_older["context"]
+    newer_ctx_tr = meta_newer["context_translation"]
+    older_ctx_tr = meta_older["context_translation"]
+    if newer_ctx.strip():
+        merged_context = newer_ctx
+        if newer_ctx_tr.strip() or older_ctx.strip() != newer_ctx.strip():
+            merged_context_tr = newer_ctx_tr
         else:
-            exp_winner = meta_newer
+            merged_context_tr = older_ctx_tr
+    elif older_ctx.strip():
+        merged_context = older_ctx
+        merged_context_tr = older_ctx_tr
+    else:
+        merged_context = ""
+        merged_context_tr = newer_ctx_tr if newer_ctx_tr.strip() else older_ctx_tr
 
     merged: dict[str, Any] = {
         "lemma": loc["lemma"] or rem["lemma"],
-        "explanation": exp_winner["explanation"],
-        "context": _merge_contexts(newer["context"], older["context"], limit=_MAX_CONTEXTS),
+        "context": merged_context,
+        "context_translation": merged_context_tr,
         "seen_count": max(loc["seen_count"], rem["seen_count"]),
         "first_seen": _pick_seen_ts(loc["first_seen"], rem["first_seen"], pick_later=False),
         "last_seen": _pick_seen_ts(loc["last_seen"], rem["last_seen"], pick_later=True),
         "starred": star_winner["starred"],
         "starred_updated_at": star_winner["starred_updated_at"],
-        "manual_edited": exp_winner["manual_edited"],
-        "refine_policy_updated_at": exp_winner["refine_policy_updated_at"],
         "updated_at": _max_ts_str(loc["updated_at"], rem["updated_at"]),
         "meta_updated_at": merged_meta_ts,
         "deleted_at": None,
@@ -563,31 +575,12 @@ class VocabStore:
             cb()
 
     def _migrate(self) -> None:
-        """기존 DB에 SRS/동기화 컬럼이 없으면 추가(멱등). 기존 행·데이터 보존."""
+        """기존 DB에 SRS/동기화/사전식 컬럼을 반영하고 구 설명 컬럼을 제거(멱등)."""
         have = {r["name"] for r in self.conn.execute("PRAGMA table_info(saved_words)")}
         for name, decl in _SRS_COLUMNS:
             if name not in have:
                 self.conn.execute(f"ALTER TABLE saved_words ADD COLUMN {name} {decl}")
         user_version = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
-        if user_version < 2:
-            # v1은 기존 비구조화 설명과 이후 수동 편집을 이미 표시했다.
-            # 그 뒤 저장된 비구조화 AI 설명(manual_edited=0)은 JLPT와 무관하게 정제 대상으로 유지한다.
-            # 편집 여부를 알 수 없는 구버전 설명은 사용자가 정제를 허용할 때까지 보호한다.
-            self.conn.execute(
-                """
-                UPDATE saved_words
-                SET manual_edited = 1
-                WHERE COALESCE(manual_edited, 0) = 0
-                  AND (
-                    ? != 1 OR COALESCE(TRIM(explanation), '') = ''
-                    OR explanation LIKE '%[핵심]%'
-                    OR explanation LIKE '%[문맥]%'
-                    OR explanation LIKE '%[한자]%'
-                  )
-                """,
-                (user_version if "manual_edited" in have else 0,),
-            )
-            self.conn.execute("PRAGMA user_version = 2")
         if user_version < 3:
             fallback_now = _now_utc()
             rows = self.conn.execute(
@@ -623,65 +616,92 @@ class VocabStore:
                     """,
                     (updated_at, updated_at, starred_ts, srs_ts, r["id"]),
                 )
+        if have & set(_DROPPED_LEGACY_COLUMNS):
+            cols_csv = ", ".join(_TABLE_COLUMNS)
+            if self.conn.in_transaction:
+                self.conn.commit()
+            self.conn.execute("BEGIN")
+            try:
+                self.conn.execute("DROP TABLE IF EXISTS saved_words_v5_new")
+                self.conn.execute(
+                    _saved_words_table_sql("saved_words_v5_new", if_not_exists=False)
+                )
+                self.conn.execute(
+                    f"INSERT INTO saved_words_v5_new ({cols_csv}) "
+                    f"SELECT {cols_csv} FROM saved_words"
+                )
+                self.conn.execute("DROP TABLE saved_words")
+                self.conn.execute("ALTER TABLE saved_words_v5_new RENAME TO saved_words")
+                if user_version < _SCHEMA_VERSION:
+                    self.conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+            return
         if user_version < _SCHEMA_VERSION:
             self.conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
         self.conn.commit()
 
-    def save(self, e: Saved, *, overwrite_explanation: bool = False) -> None:
-        """있으면 seen_count+1·last_seen 갱신 및 새 예문 누적(최대 3개), 없으면 삽입.
+    def save(self, e: Saved) -> bool:
+        """신규 단어를 저장하거나 soft-deleted 행을 부활시킨다.
 
-        soft-deleted 행이 존재하면 신규 단어로 부활시키고 reset_at을 기록한다.
-        수동 편집(manual_edited=1)되거나 이미 구조화 정제된 설명은 비구조화 요약으로 덮어쓰지 않는다.
+        동일 lemma가 활성 상태(deleted_at IS NULL)로 이미 존재하면
+        예문·예문 뜻을 포함한 어떤 컬럼도 변경하지 않고 False를 반환한다.
         """
         now = _now()
         now_utc = _now_utc()
         jlpt_val = getattr(e, "jlpt", "") or ""
-        new_exp = (e.explanation or "").strip()
+        gloss_val = (e.gloss or "").strip()
+        kanji_val = (e.kanji or "").strip()
+        context_val = (e.context or "").strip()
+        context_tr_val = (e.context_translation or "").strip()
         changed = False
         with self._lock:
             row = self.conn.execute(
-                "SELECT id, surface, reading, pos, gloss, explanation, context, jlpt, "
-                "manual_edited, deleted_at FROM saved_words WHERE lemma = ?",
+                "SELECT id, deleted_at FROM saved_words WHERE lemma = ?",
                 (e.lemma,),
             ).fetchone()
-            if row is not None and row["deleted_at"] is not None:
+            if row is not None and row["deleted_at"] is None:
+                return False
+            if row is not None:
                 cur = self.conn.execute(
                     """
                     UPDATE saved_words SET
-                        surface            = ?,
-                        reading            = ?,
-                        pos                = ?,
-                        gloss              = ?,
-                        explanation        = ?,
-                        context            = ?,
-                        seen_count         = 1,
-                        first_seen         = ?,
-                        last_seen          = ?,
-                        starred            = 0,
-                        srs_due            = NULL,
-                        srs_interval       = 0,
-                        srs_ease           = 2.5,
-                        srs_reps           = 0,
-                        srs_lapses         = 0,
-                        jlpt               = ?,
-                        manual_edited      = 0,
-                        refine_policy_updated_at = NULL,
-                        updated_at         = ?,
-                        srs_updated_at     = NULL,
-                        starred_updated_at = NULL,
-                        meta_updated_at    = ?,
-                        deleted_at         = NULL,
-                        reset_at           = ?,
-                        dirty              = 1
+                        surface             = ?,
+                        reading             = ?,
+                        pos                 = ?,
+                        gloss               = ?,
+                        kanji               = ?,
+                        context             = ?,
+                        context_translation = ?,
+                        seen_count          = 1,
+                        first_seen          = ?,
+                        last_seen           = ?,
+                        starred             = 0,
+                        srs_due             = NULL,
+                        srs_interval        = 0,
+                        srs_ease            = 2.5,
+                        srs_reps            = 0,
+                        srs_lapses          = 0,
+                        jlpt                = ?,
+                        updated_at          = ?,
+                        srs_updated_at      = NULL,
+                        starred_updated_at  = NULL,
+                        meta_updated_at     = ?,
+                        deleted_at          = NULL,
+                        reset_at            = ?,
+                        dirty               = 1
                     WHERE id = ?
                     """,
                     (
                         e.surface,
                         e.reading,
                         e.pos,
-                        e.gloss,
-                        new_exp,
-                        (e.context or "").strip(),
+                        gloss_val,
+                        kanji_val,
+                        context_val,
+                        context_tr_val,
                         now,
                         now,
                         jlpt_val,
@@ -692,83 +712,24 @@ class VocabStore:
                     ),
                 )
                 changed = cur.rowcount > 0
-            elif row is not None:
-                merged_context = _merge_contexts(row["context"] or "", e.context or "")
-                old_exp = (row["explanation"] or "").strip()
-                is_manual = bool(row["manual_edited"])
-                if overwrite_explanation:
-                    final_exp = new_exp or old_exp
-                elif is_manual or _is_structured_explanation(old_exp) and not _is_structured_explanation(
-                    new_exp
-                ):
-                    final_exp = old_exp
-                else:
-                    final_exp = new_exp or old_exp
-
-                old_gloss = row["gloss"] or ""
-                new_gloss = e.gloss if old_gloss == "" else old_gloss
-                old_reading = row["reading"] or ""
-                new_reading = e.reading if old_reading == "" else old_reading
-                old_jlpt = row["jlpt"] or ""
-                new_jlpt = jlpt_val if old_jlpt == "" else old_jlpt
-                final_context = merged_context if merged_context != "" else row["context"]
-                if final_exp != "":
-                    exp_changed = final_exp != old_exp
-                    exp_val = final_exp
-                else:
-                    exp_changed = False
-                    exp_val = row["explanation"]
-
-                meta_changed = (
-                    (old_gloss == "" and bool(e.gloss))
-                    or (old_reading == "" and bool(e.reading))
-                    or (old_jlpt == "" and bool(jlpt_val))
-                    or exp_changed
-                )
-                sql = (
-                    "UPDATE saved_words SET "
-                    "seen_count = seen_count + 1, "
-                    "last_seen = ?, "
-                    "gloss = ?, "
-                    "explanation = ?, "
-                    "reading = ?, "
-                    "context = ?, "
-                    "jlpt = ?, "
-                    "updated_at = ?, "
-                    "dirty = 1"
-                )
-                params: list = [
-                    now,
-                    new_gloss,
-                    exp_val,
-                    new_reading,
-                    final_context,
-                    new_jlpt,
-                    now_utc,
-                ]
-                if meta_changed:
-                    sql += ", meta_updated_at = ?"
-                    params.append(now_utc)
-                sql += " WHERE id = ? AND deleted_at IS NULL"
-                params.append(row["id"])
-                cur = self.conn.execute(sql, tuple(params))
-                changed = cur.rowcount > 0
             else:
                 cur = self.conn.execute(
                     """
                     INSERT INTO saved_words
-                        (lemma, surface, reading, pos, gloss, explanation, context,
-                         first_seen, last_seen, jlpt, updated_at, meta_updated_at, dirty)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        (lemma, surface, reading, pos, gloss, kanji, context,
+                         context_translation, first_seen, last_seen, jlpt,
+                         updated_at, meta_updated_at, dirty)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     """,
                     (
                         e.lemma,
                         e.surface,
                         e.reading,
                         e.pos,
-                        e.gloss,
-                        new_exp,
-                        (e.context or "").strip(),
+                        gloss_val,
+                        kanji_val,
+                        context_val,
+                        context_tr_val,
                         now,
                         now,
                         jlpt_val,
@@ -780,6 +741,7 @@ class VocabStore:
             self.conn.commit()
         if changed:
             self._notify_change()
+        return changed
 
     def has_lemma(self, lemma: str) -> bool:
         """해당 기본형(lemma)이 이미 단어장에 저장되어 있는지 확인."""
@@ -804,52 +766,32 @@ class VocabStore:
         self,
         row_id: int,
         reading: str | None = None,
-        explanation: str | None = None,
+        gloss: str | None = None,
+        kanji: str | None = None,
         context: str | None = None,
+        context_translation: str | None = None,
         jlpt: str | None = None,
-        *,
-        allow_ai_refine: bool = False,
     ) -> None:
-        """단어장 창에서 사용자가 직접 수정한 읽기·설명·예문·JLPT를 반영."""
+        """단어장 창에서 사용자가 직접 수정한 사전식 항목(읽기·뜻·한자풀이·예문·예문 뜻·JLPT)을 반영."""
         updates: list[str] = []
         params: list = []
-        meta_changed = False
-        if reading is not None:
-            updates.append("reading = ?")
-            params.append(reading.strip())
-            meta_changed = True
-        if explanation is not None:
-            updates.append("explanation = ?")
-            params.append(explanation.strip())
-            updates.append("manual_edited = ?")
-            params.append(0 if allow_ai_refine else 1)
-            meta_changed = True
-        if context is not None:
-            updates.append("context = ?")
-            params.append(context.strip())
-        if jlpt is not None:
-            updates.append("jlpt = ?")
-            params.append(jlpt.strip())
-            meta_changed = True
+        for col, val in (
+            ("reading", reading),
+            ("gloss", gloss),
+            ("kanji", kanji),
+            ("context", context),
+            ("context_translation", context_translation),
+            ("jlpt", jlpt),
+        ):
+            if val is not None:
+                updates.append(f"{col} = ?")
+                params.append(val.strip())
         if not updates:
             return
         now_utc = _now_utc()
-        updates.append("updated_at = ?")
-        params.append(now_utc)
-        if meta_changed:
-            updates.append("meta_updated_at = ?")
-            params.append(now_utc)
-        updates.append("dirty = 1")
+        updates.extend(("updated_at = ?", "meta_updated_at = ?", "dirty = 1"))
+        params.extend((now_utc, now_utc))
         with self._lock:
-            if explanation is not None:
-                row = self.conn.execute(
-                    "SELECT refine_policy_updated_at FROM saved_words WHERE id = ? AND deleted_at IS NULL",
-                    (row_id,),
-                ).fetchone()
-                if row is None:
-                    return
-                updates.append("refine_policy_updated_at = ?")
-                params.append(_next_refine_policy_stamp(now_utc, row["refine_policy_updated_at"]))
             cur = self.conn.execute(
                 f"UPDATE saved_words SET {', '.join(updates)} WHERE id = ? AND deleted_at IS NULL",
                 (*params, row_id),
@@ -858,117 +800,6 @@ class VocabStore:
             changed = cur.rowcount > 0
         if changed:
             self._notify_change()
-
-    def allow_automatic_refine(self, row_id: int) -> None:
-        """사용자가 선택한 단어의 설명을 자동 정제 대상으로 다시 허용한다."""
-        stamp = _now_utc()
-        with self._lock, self.conn:
-            row = self.conn.execute(
-                "SELECT refine_policy_updated_at FROM saved_words "
-                "WHERE id = ? AND deleted_at IS NULL AND manual_edited = 1",
-                (row_id,),
-            ).fetchone()
-            if row is None:
-                return
-            cur = self.conn.execute(
-                "UPDATE saved_words SET manual_edited = 0, refine_policy_updated_at = ?, "
-                "updated_at = ?, meta_updated_at = ?, dirty = 1 "
-                "WHERE id = ? AND deleted_at IS NULL AND manual_edited = 1",
-                (_next_refine_policy_stamp(stamp, row["refine_policy_updated_at"]), stamp, stamp, row_id),
-            )
-        if cur.rowcount:
-            self._notify_change()
-
-    def update_refined(self, row_id: int, jlpt: str, explanation: str) -> None:
-        """AI 단어 정밀화 결과(JLPT 등급, 문맥 기반 심층 설명)를 저장."""
-        norm_jlpt = (jlpt or "").strip().upper() or "기타"
-        now_utc = _now_utc()
-        with self._lock:
-            cur = self.conn.execute(
-                "UPDATE saved_words SET jlpt = ?, explanation = ?, "
-                "updated_at = ?, meta_updated_at = ?, dirty = 1 "
-                "WHERE id = ? AND deleted_at IS NULL",
-                (norm_jlpt, explanation.strip(), now_utc, now_utc, row_id),
-            )
-            self.conn.commit()
-            changed = cur.rowcount > 0
-        if changed:
-            self._notify_change()
-
-    def update_refined_by_lemma(self, lemma: str, jlpt: str, explanation: str) -> bool:
-        """lemma 기준으로 AI 단어 정밀화 결과(JLPT 등급, 문맥 기반 심층 설명)를 저장."""
-        if not lemma:
-            return False
-        norm_jlpt = (jlpt or "").strip().upper() or "기타"
-        now_utc = _now_utc()
-        with self._lock:
-            cur = self.conn.execute(
-                "UPDATE saved_words SET jlpt = ?, explanation = ?, "
-                "updated_at = ?, meta_updated_at = ?, dirty = 1 "
-                "WHERE lemma = ? AND deleted_at IS NULL",
-                (norm_jlpt, explanation.strip(), now_utc, now_utc, lemma),
-            )
-            self.conn.commit()
-            changed = cur.rowcount > 0
-        if changed:
-            self._notify_change()
-        return changed
-
-    def update_refined_if_unchanged(self, original: sqlite3.Row, jlpt: str, explanation: str) -> bool:
-        norm_jlpt = (jlpt or "").strip().upper() or "기타"
-        now_utc = _now_utc()
-        with self._lock:
-            cur = self.conn.execute(
-                """
-                UPDATE saved_words SET jlpt = ?, explanation = ?,
-                       updated_at = ?, meta_updated_at = ?, dirty = 1
-                WHERE id = ? AND lemma = ? AND first_seen IS ?
-                      AND context IS ? AND explanation IS ? AND jlpt IS ?
-                      AND refine_policy_updated_at IS ?
-                      AND COALESCE(manual_edited, 0) = 0
-                      AND deleted_at IS NULL
-                """,
-                (
-                    norm_jlpt,
-                    explanation.strip(),
-                    now_utc,
-                    now_utc,
-                    original["id"],
-                    original["lemma"],
-                    original["first_seen"],
-                    original["context"],
-                    original["explanation"],
-                    original["jlpt"],
-                    original["refine_policy_updated_at"],
-                ),
-            )
-            self.conn.commit()
-            changed = cur.rowcount > 0
-        if changed:
-            self._notify_change()
-        return changed
-
-    def get_unrefined_words(self, limit: int = 20) -> list[sqlite3.Row]:
-        """미정제(JLPT 누락 또는 비구조화 설명, 단 수동 편집 제외) 단어 목록을 반환."""
-        with self._lock:
-            sql = (
-                "SELECT * FROM saved_words "
-                "WHERE deleted_at IS NULL "
-                "AND COALESCE(manual_edited, 0) = 0 "
-                "AND ("
-                "  COALESCE(TRIM(jlpt), '') = '' "
-                "  OR ("
-                "    COALESCE(explanation, '') NOT LIKE '%[핵심]%' "
-                "    AND COALESCE(explanation, '') NOT LIKE '%[문맥]%' "
-                "    AND COALESCE(explanation, '') NOT LIKE '%[한자]%'"
-                "  )"
-                ") "
-                "ORDER BY last_seen DESC"
-            )
-            if limit > 0:
-                sql += " LIMIT ?"
-                return self.conn.execute(sql, (limit,)).fetchall()
-            return self.conn.execute(sql).fetchall()
 
     def all(
         self,
@@ -1011,10 +842,11 @@ class VocabStore:
             "deleted_at IS NULL",
             (
                 "(lemma LIKE ? OR surface LIKE ? OR reading LIKE ? "
-                "OR gloss LIKE ? OR explanation LIKE ? OR context LIKE ?)"
+                "OR gloss LIKE ? OR kanji LIKE ? OR context LIKE ? "
+                "OR context_translation LIKE ?)"
             ),
         ]
-        params: list = [like, like, like, like, like, like]
+        params: list = [like, like, like, like, like, like, like]
 
         if starred_only:
             conditions.append("starred = 1")
@@ -1243,9 +1075,9 @@ class VocabStore:
     def export_csv(self, path: Path | str) -> int:
         rows = self.all(order="first_seen ASC")
         cols = [
-            "lemma", "surface", "reading", "pos", "gloss",
-            "explanation", "context", "seen_count", "first_seen", "last_seen", "starred",
-            "jlpt",
+            "lemma", "surface", "reading", "pos", "gloss", "kanji",
+            "context", "context_translation", "seen_count", "first_seen", "last_seen",
+            "starred", "jlpt",
         ]
 
         def _write(f) -> None:
@@ -1266,13 +1098,29 @@ class VocabStore:
             surface = (r["surface"] or lemma).strip()
             reading = (r["reading"] or "").strip()
             pos = (r["pos"] or "").strip()
-            meaning = (r["explanation"] or r["gloss"] or "").strip()
+            meaning = (r["gloss"] or "").strip()
+            kanji = (r["kanji"] or "").strip()
             context = (r["context"] or "").strip()
+            context_tr = (r["context_translation"] or "").strip()
             jlpt = (r["jlpt"] or "").strip().upper()
 
-            front = f"{html.escape(surface)} ({html.escape(lemma)})" if lemma and lemma != surface else html.escape(surface)
+            front = html.escape(lemma or surface)
             meaning_html = html.escape(meaning).replace("\n", "<br>").replace("\t", " ")
+            if kanji:
+                kanji_html = html.escape(kanji).replace("\n", "<br>").replace("\t", " ")
+                meaning_html = (
+                    f"{meaning_html}<br><small>{kanji_html}</small>"
+                    if meaning_html
+                    else f"<small>{kanji_html}</small>"
+                )
             context_html = html.escape(context).replace("\n", "<br>").replace("\t", " ")
+            if context_tr:
+                context_tr_html = html.escape(context_tr).replace("\n", "<br>").replace("\t", " ")
+                context_html = (
+                    f"{context_html}<br><small>{context_tr_html}</small>"
+                    if context_html
+                    else f"<small>{context_tr_html}</small>"
+                )
             tags = ["screen-translater"]
             if jlpt:
                 tags.append(f"JLPT::{jlpt}")
@@ -1363,8 +1211,10 @@ class VocabStore:
             surface = (r["surface"] or lemma).strip()
             reading = (r["reading"] or "").strip()
             pos = (r["pos"] or "").strip()
-            meaning = (r["explanation"] or r["gloss"] or "").strip()
+            meaning = (r["gloss"] or "").strip()
+            kanji = (r["kanji"] or "").strip()
             context = (r["context"] or "").strip()
+            context_tr = (r["context_translation"] or "").strip()
             jlpt = (r["jlpt"] or "").strip().upper()
             lapses = r["srs_lapses"] or 0
 
@@ -1376,10 +1226,16 @@ class VocabStore:
             back_parts = []
             if meaning:
                 back_parts.append(html.escape(meaning).replace("\n", "<br>"))
-            if context:
-                back_parts.append(
-                    "<hr><small>" + html.escape(context).replace("\n", "<br>") + "</small>"
-                )
+            if kanji:
+                kanji_html = "<small>" + html.escape(kanji).replace("\n", "<br>") + "</small>"
+                back_parts.append(f"<br>{kanji_html}" if back_parts else kanji_html)
+            if context or context_tr:
+                ctx_parts = []
+                if context:
+                    ctx_parts.append(html.escape(context).replace("\n", "<br>"))
+                if context_tr:
+                    ctx_parts.append(html.escape(context_tr).replace("\n", "<br>"))
+                back_parts.append("<hr><small>" + "<br>".join(ctx_parts) + "</small>")
             back_html = "".join(back_parts) or "-"
 
             tags = [source_tag]
